@@ -1,6 +1,7 @@
 import { type ChildProcess, execFile, spawn } from 'node:child_process';
 import { sep } from 'node:path';
 import { promisify } from 'node:util';
+import { m } from '../i18n';
 import {
   type SteamInstall,
   readActiveSteamPid,
@@ -22,6 +23,7 @@ import { cleanSpawnEnv } from './spawn-env';
 
 const execFileAsync = promisify(execFile);
 const FLATPAK_APP = 'com.valvesoftware.Steam';
+const FLATPAK_STARTUP_GRACE_MS = 2000;
 
 type Logger = { info: (msg: string) => void; warn: (msg: string, err?: unknown) => void };
 
@@ -77,12 +79,28 @@ const spawnWin32ShellStart = (target: string): ChildProcess => {
   return child;
 };
 
-const waitForSpawn = (child: ChildProcess): Promise<void> => new Promise((resolve, reject) => {
-  child.once('error', reject);
-  child.once('spawn', () => {
+const waitForSpawn = (child: ChildProcess, startupGraceMs = 0): Promise<void> => new Promise((resolve, reject) => {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const finish = (err?: Error) => {
+    clearTimeout(timer);
+    child.off('error', finish);
+    child.off('spawn', onSpawn);
+    child.off('exit', onExit);
     child.unref();
-    resolve();
-  });
+    if (err) reject(err);
+    else resolve();
+  };
+  const onSpawn = () => {
+    if (startupGraceMs > 0) timer = setTimeout(finish, startupGraceMs);
+    else finish();
+  };
+  const onExit = (code: number | null, signal: NodeJS.Signals | null) => {
+    if (code === 0) finish();
+    else finish(new Error(m('Сбой запуска Steam через Flatpak: ', 'Steam Flatpak launcher failed: ') + (signal ?? code)));
+  };
+  child.once('error', finish);
+  child.once('spawn', onSpawn);
+  if (startupGraceMs > 0) child.once('exit', onExit);
 });
 
 const requestShellExit = (log: Logger): void => {
@@ -279,7 +297,8 @@ export const launchSteam = async (
     env: cleanSpawnEnv(),
   });
   try {
-    await waitForSpawn(child);
+    const startupGraceMs = install.layout.flavor === 'linux-flatpak' ? FLATPAK_STARTUP_GRACE_MS : 0;
+    await waitForSpawn(child, startupGraceMs);
   } catch (err) {
     log.warn('[steam] launcher failed to start', err);
     throw err;

@@ -3,7 +3,8 @@ import { m } from '../i18n';
 import { connectCacheKeys } from './connect-cache';
 import { shutdownSteam } from './control';
 import { findSteamInstall } from './paths';
-import { clearAutoLoginUser, readAutoLoginUser } from './registry';
+import { prepareAutoLoginUser, readAutoLoginUser } from './registry';
+import { applySteamEdits, prepareVdfEdit, type SteamEdit } from './steam-edits';
 import { readExisting, writeVdfFile } from './vdf';
 import { type VdfObject, findVdfKey, findVdfObject, writeVdfString } from './vdf-parse';
 
@@ -87,19 +88,25 @@ export const clearSteamSession = async (
     }
 
     const userIds = new Set([...userLogins].filter(([, name]) => name === login).map(([id]) => id));
+    const files: Array<Promise<SteamEdit>> = [];
     if (localDoc && deleteKeys(cache, cacheKeys)) {
-      await writeVdfFile(layout.localVdfPath, writeVdfString(localDoc));
+      files.push(prepareVdfEdit(layout.localVdfPath, () => writeVdfFile(layout.localVdfPath, writeVdfString(localDoc))));
     }
     if (configDoc && deleteKeys(accounts, new Set([login]))) {
-      await writeVdfFile(configPath, writeVdfString(configDoc));
+      files.push(prepareVdfEdit(configPath, () => writeVdfFile(configPath, writeVdfString(configDoc))));
     }
     if (usersDoc && deleteKeys(users, userIds)) {
-      await writeVdfFile(usersPath, writeVdfString(usersDoc));
+      files.push(prepareVdfEdit(usersPath, () => writeVdfFile(usersPath, writeVdfString(usersDoc))));
     }
-    await clearAutoLoginUser(layout);
-    if ((await readAutoLoginUser(layout))?.toLowerCase() === login) {
-      throw new Error(m('Сохранённый автологин остался включён', 'Saved auto-login is still enabled'));
-    }
+    const [fileEdits, autoLoginEdits] = await Promise.all([
+      Promise.all(files),
+      prepareAutoLoginUser(layout, null),
+    ]);
+    await applySteamEdits([...fileEdits, ...autoLoginEdits], async () => {
+      if ((await readAutoLoginUser(layout))?.toLowerCase() === login) {
+        throw new Error(m('Сохранённый автологин остался включён', 'Saved auto-login is still enabled'));
+      }
+    });
 
     return { ok: true };
   } catch (err) {

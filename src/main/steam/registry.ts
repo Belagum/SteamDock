@@ -3,8 +3,8 @@ import { promisify } from 'node:util';
 import type { SteamLayout } from './layout';
 import { readActiveSteamUser } from './paths';
 import { resolveWin32SystemExe } from './processes';
-import { prepareVdfUndo } from './vdf';
 import { patchSteamRegistryVdf, readRegistryVdfAutoLoginUser } from './registry-vdf';
+import { applySteamEdits, prepareVdfEdit, type SteamEdit } from './steam-edits';
 
 const execFileAsync = promisify(execFile);
 
@@ -26,11 +26,6 @@ const deleteValue = async (name: string): Promise<void> => {
 
 export const readAutoLoginUser = async (layout: SteamLayout): Promise<string | null> =>
   layout.registryVdfPath ? readRegistryVdfAutoLoginUser(layout.registryVdfPath) : readActiveSteamUser();
-
-interface RegistryEdit {
-  write: () => Promise<void>;
-  undo: () => Promise<void>;
-}
 
 const rememberNames = ['AutoLoginUser', 'RememberPassword'] as const;
 type RememberName = typeof rememberNames[number];
@@ -63,40 +58,31 @@ const readWindowsAutoLogin = async (): Promise<Partial<Record<RememberName, Wind
   return values;
 };
 
-export const prepareAutoLoginUser = async (layout: SteamLayout, login: string): Promise<RegistryEdit[]> => {
+export const prepareAutoLoginUser = async (layout: SteamLayout, login: string | null): Promise<SteamEdit[]> => {
   if (layout.registryVdfPath) {
     const path = layout.registryVdfPath;
-    return [{
-      undo: await prepareVdfUndo(path),
-      write: () => patchSteamRegistryVdf(path, { AutoLoginUser: login, RememberPassword: '1' }),
-    }];
+    const patch = { AutoLoginUser: login, RememberPassword: login === null ? null : '1' };
+    return [await prepareVdfEdit(path, () => patchSteamRegistryVdf(path, patch))];
   }
   if (process.platform !== 'win32') return [];
   const original = await readWindowsAutoLogin();
-  return rememberNames.map((name) => {
+  const edits: SteamEdit[] = [];
+  for (const name of rememberNames) {
     const previous = original[name];
-    return {
-      write: () => name === 'AutoLoginUser'
-        ? writeValue(name, 'REG_SZ', login)
-        : writeValue(name, 'REG_DWORD', '1'),
+    if (login === null && !previous) continue;
+    edits.push({
+      write: () => {
+        if (login === null) return deleteValue(name);
+        return name === 'AutoLoginUser' ? writeValue(name, 'REG_SZ', login) : writeValue(name, 'REG_DWORD', '1');
+      },
       undo: () => previous
         ? writeValue(name, previous.kind === 'String' ? 'REG_SZ' : 'REG_DWORD', previous.value)
         : deleteValue(name),
-    };
-  });
+    });
+  }
+  return edits;
 };
 
 export const clearAutoLoginUser = async (layout: SteamLayout): Promise<void> => {
-  if (layout.registryVdfPath) {
-    await patchSteamRegistryVdf(layout.registryVdfPath, {
-      AutoLoginUser: null,
-      RememberPassword: null,
-    });
-    return;
-  }
-  if (process.platform !== 'win32') return;
-  const original = await readWindowsAutoLogin();
-  for (const name of rememberNames) {
-    if (original[name]) await deleteValue(name);
-  }
+  await applySteamEdits(await prepareAutoLoginUser(layout, null));
 };

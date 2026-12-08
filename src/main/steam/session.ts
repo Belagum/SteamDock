@@ -56,6 +56,11 @@ export const acquireRefreshToken = async (params: AcquireTokenParams): Promise<S
   const onTimeout = () => finish(failed(m('Превышено время ожидания ответа от Steam', 'Timed out waiting for Steam')));
   const onError = (err: unknown) => finish(failed(err instanceof Error ? err.message : String(err)));
   const onAbort = () => finish(canceled);
+  const cancelPolling = () => {
+    try {
+      session.cancelLoginAttempt();
+    } catch {}
+  };
 
   session.on('authenticated', onAuthenticated);
   session.on('timeout', onTimeout);
@@ -84,6 +89,9 @@ export const acquireRefreshToken = async (params: AcquireTokenParams): Promise<S
         onError(err);
       }
       return;
+    } finally {
+      // Processing a late start response can re-enable polling after cancellation.
+      if (settled) cancelPolling();
     }
     if (settled || !start.actionRequired) return;
 
@@ -114,6 +122,8 @@ export const acquireRefreshToken = async (params: AcquireTokenParams): Promise<S
       finish(failed(totp
         ? m('Код Steam Guard отклонён: ', 'Steam Guard code rejected: ') + detail
         : m('Код из письма отклонён: ', 'Email code rejected: ') + detail));
+    } finally {
+      if (settled) cancelPolling();
     }
   };
 
@@ -122,11 +132,9 @@ export const acquireRefreshToken = async (params: AcquireTokenParams): Promise<S
   });
   const result = await completion;
   signal?.removeEventListener('abort', onAbort);
-  try {
-    session.cancelLoginAttempt();
-  } catch {}
+  cancelPolling();
   session.removeListener('authenticated', onAuthenticated);
   session.removeListener('timeout', onTimeout);
-  session.removeListener('error', onError);
+  // Keep the error listener until the session is collected. Pending library calls can still emit.
   return result;
 };

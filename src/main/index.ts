@@ -596,7 +596,7 @@ const registerIpc = () => {
         });
 
         if (result.ok) {
-          await markLastLogin(acc.id);
+          await markLastLogin(acc.id).catch((err) => console.warn('[steam] could not save last login', err));
         }
         return result;
       } finally {
