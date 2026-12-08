@@ -1,0 +1,76 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - '**'
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            name: windows
+            cmd: pnpm exec electron-builder --win nsis portable zip --x64 --publish never
+          - os: ubuntu-latest
+            name: linux
+            cmd: pnpm exec electron-builder --linux AppImage deb tar.gz --x64 --publish never
+          - os: macos-latest
+            name: macos
+            cmd: pnpm exec electron-builder --mac dmg zip --arm64 --x64 --publish never
+
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10.33.0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Typecheck
+        run: pnpm run typecheck
+
+      - name: Build Electron bundles
+        run: pnpm run build
+
+      - name: Package ${{ matrix.name }}
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+        run: ${{ matrix.cmd }}
+
+      - name: Collect build files
+        shell: bash
+        run: |
+          mkdir -p dist-assets
+          shopt -s nullglob
+          for f in release/*.exe release/*.zip release/*.AppImage release/*.deb release/*.tar.gz release/*.dmg; do
+            [[ "$f" == *.blockmap ]] && continue
+            cp "$f" dist-assets/
+          done
+          ls -lh dist-assets/
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-${{ matrix.name }}
+          path: dist-assets/*
+          if-no-files-found: error
+          retention-days: 14
