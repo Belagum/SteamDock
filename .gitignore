@@ -1,0 +1,27 @@
+# Dependencies
+node_modules/
+.pnpm-store/
+
+# Build outputs
+out/
+dist/
+release/
+*.tsbuildinfo
+
+# Local session / vault / secrets
+*.dat
+*.dat.tmp
+*.vdf
+*.maFile
+.env
+.env.*
+
+# Internal session handoff / scratch
+HANDOFF.md
+*.log
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

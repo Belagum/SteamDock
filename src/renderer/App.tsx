@@ -1,0 +1,1375 @@
+import {
+  describeCooldownReason,
+  detectLanguageFromLocale,
+  isCheckCanceledError,
+  localizeCheckError,
+} from '@shared/i18n';
+import type {
+  AppMode,
+  AppSettings,
+  GuardPromptRequest,
+  LoginStep,
+  PcSteamAccountView,
+  SteamAccountView,
+  SteamStatus,
+} from '@shared/types';
+import {
+  AlertCircle,
+  CheckCircle2,
+  EyeOff,
+  KeyRound,
+  ListPlus,
+  Lock,
+  Monitor,
+  RefreshCw,
+  Search,
+  Trash2,
+  X,
+} from 'lucide-react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { AccountRow } from './components/AccountRow';
+import { AddAccountModal } from './components/AddAccountModal';
+import { hasActiveBanOrCooldown, isCs2Banned, isInvalidCheck } from './components/BanBadge';
+import { GuardCodePrompt } from './components/GuardCodePrompt';
+import { ModeRail } from './components/ModeRail';
+import { PcAccountRow } from './components/PcAccountRow';
+import { SettingsModal } from './components/SettingsModal';
+import { SteamPathPopover } from './components/SteamPathPopover';
+import { TitleBar } from './components/TitleBar';
+import { Tooltip } from './components/Tooltip';
+import { I18nProvider, pluralAccounts } from './i18n';
+
+type FilterKind = 'all' | 'token' | 'password';
+
+interface ToastState {
+  id: number;
+  kind: 'ok' | 'err';
+  text: string;
+}
+
+const handleSpotlightMove = (e: React.MouseEvent<HTMLElement>) => {
+  const rect = e.currentTarget.getBoundingClientRect();
+  e.currentTarget.style.setProperty('--mx', `${e.clientX - rect.left}px`);
+  e.currentTarget.style.setProperty('--my', `${e.clientY - rect.top}px`);
+};
+
+const hasPcFlag = (acc: PcSteamAccountView): boolean => {
+  if (!acc.lastCheck) return false;
+  return hasActiveBanOrCooldown(acc.lastCheck);
+};
+
+export const App = () => {
+  const [mode, setMode] = useState<AppMode>('vault');
+  const [accounts, setAccounts] = useState<SteamAccountView[]>([]);
+  const [pcAccounts, setPcAccounts] = useState<PcSteamAccountView[]>([]);
+  const [scanningPc, setScanningPc] = useState(false);
+
+  const [settings, setSettings] = useState<AppSettings>(() => ({
+    steamPath: null,
+    steamPaths: [],
+    steamInvisible: false,
+    minimizeToTray: false,
+    language: detectLanguageFromLocale(typeof navigator !== 'undefined' ? navigator.language : 'en'),
+  }));
+  const lang = settings.language;
+  const l = useCallback((ruText: string, enText: string) => (lang === 'ru' ? ruText : enText), [lang]);
+
+  useEffect(() => {
+    document.documentElement.lang = lang;
+  }, [lang]);
+  const [steamStatus, setSteamStatus] = useState<SteamStatus | null>(null);
+  const [search, setSearch] = useState('');
+  const [filterKind, setFilterKind] = useState<FilterKind>('all');
+  const [onlyBanned, setOnlyBanned] = useState(false);
+  const [onlyInvalid, setOnlyInvalid] = useState(false);
+  const [selectedIndex, setSelectedIndex] = useState(0);
+
+  const [addModal, setAddModal] = useState<{
+    open: boolean;
+    tab: 'token' | 'password' | 'bulk';
+    initialLogin?: string;
+  }>({ open: false, tab: 'token' });
+  const [editing, setEditing] = useState<SteamAccountView | null>(null);
+  const [confirmRemovePc, setConfirmRemovePc] = useState<PcSteamAccountView | null>(null);
+  const [removingPcBusy, setRemovingPcBusy] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+
+  const [loggingInId, setLoggingInId] = useState<string | null>(null);
+  const [loginStep, setLoginStep] = useState<LoginStep | null>(null);
+  const [checkingIds, setCheckingIds] = useState<ReadonlySet<string>>(() => new Set());
+  const [checkingPhases, setCheckingPhases] = useState<Record<string, string>>({});
+  const [bulkCheck, setBulkCheck] = useState<{
+    scope: AppMode;
+    completed: number;
+    total: number;
+  } | null>(null);
+  const [deletingIds, setDeletingIds] = useState<ReadonlySet<string>>(() => new Set());
+  const [guardPrompt, setGuardPrompt] = useState<GuardPromptRequest | null>(null);
+  const [toast, setToast] = useState<ToastState | null>(null);
+
+  const searchRef = useRef<HTMLInputElement | null>(null);
+  const toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const toastSeq = useRef(0);
+
+  const showToast = useCallback((kind: 'ok' | 'err', text: string) => {
+    if (toastTimer.current) clearTimeout(toastTimer.current);
+    setToast({ id: ++toastSeq.current, kind, text });
+    toastTimer.current = setTimeout(() => setToast(null), 3400);
+  }, []);
+
+  const refreshAll = useCallback(async () => {
+    const [list, pcList, cfg, status] = await Promise.all([
+      window.steamDock.accounts.list(),
+      window.steamDock.pc.list(),
+      window.steamDock.settings.get(),
+      window.steamDock.steam.status(),
+    ]);
+    setAccounts(list);
+    setPcAccounts(pcList);
+    setSettings(cfg);
+    setSteamStatus(status);
+  }, []);
+
+  const rescanPc = useCallback(async (announce = false) => {
+    setScanningPc(true);
+    try {
+      const [pcList, status] = await Promise.all([
+        window.steamDock.pc.list(),
+        window.steamDock.steam.status(),
+      ]);
+      setPcAccounts(pcList);
+      setSteamStatus(status);
+      if (announce) {
+        showToast(
+          'ok',
+          l(
+            `Найдено на ПК: ${pluralAccounts(pcList.length, lang)}`,
+            `Found on PC: ${pluralAccounts(pcList.length, lang)}`,
+          ),
+        );
+      }
+    } finally {
+      setTimeout(() => setScanningPc(false), 260);
+    }
+  }, [lang, l, showToast]);
+
+  useEffect(() => {
+    void refreshAll();
+  }, [refreshAll]);
+
+  useEffect(() => {
+    const offProgress = window.steamDock.steam.onLoginProgress((evt) => {
+      setLoggingInId(evt.accountId);
+      setLoginStep(evt.step);
+    });
+    const offGuard = window.steamDock.steam.onGuardPrompt((req) => {
+      setGuardPrompt(req);
+    });
+    const offCheck = window.steamDock.steam.onCheckProgress((evt) => {
+      setCheckingIds((prev) => {
+        const next = new Set(prev);
+        if (evt.state === 'checking') next.add(evt.accountId);
+        else next.delete(evt.accountId);
+        return next;
+      });
+      setCheckingPhases((prev) => {
+        if (evt.state === 'checking') {
+          if (evt.phase && prev[evt.accountId] !== evt.phase) {
+            return { ...prev, [evt.accountId]: evt.phase };
+          }
+          return prev;
+        }
+        if (!(evt.accountId in prev)) return prev;
+        const next = { ...prev };
+        delete next[evt.accountId];
+        return next;
+      });
+      if (evt.bulk) {
+        setBulkCheck({ scope: evt.scope, completed: evt.completed, total: evt.total });
+      }
+      if (evt.result) {
+        const res = evt.result;
+        if (evt.scope === 'vault') {
+          setAccounts((prev) =>
+            prev.map((a) =>
+              a.id === evt.accountId
+                ? { ...a, steamId: res.steamId ?? a.steamId, lastCheck: res }
+                : a,
+            ),
+          );
+          if (res.steamId) {
+            setPcAccounts((prev) =>
+              prev.map((p) => (p.steamId === res.steamId ? { ...p, lastCheck: res } : p)),
+            );
+          }
+        } else {
+          setPcAccounts((prev) =>
+            prev.map((p) => (p.steamId === evt.accountId ? { ...p, lastCheck: res } : p)),
+          );
+          setAccounts((prev) =>
+            prev.map((a) =>
+              a.steamId === evt.accountId ? { ...a, lastCheck: res } : a,
+            ),
+          );
+        }
+      }
+    });
+    return () => {
+      offProgress();
+      offGuard();
+      offCheck();
+    };
+  }, []);
+
+  const vaultBannedCount = useMemo(
+    () => accounts.filter((a) => hasActiveBanOrCooldown(a.lastCheck)).length,
+    [accounts],
+  );
+  const pcBannedCount = useMemo(
+    () => pcAccounts.filter((p) => hasPcFlag(p)).length,
+    [pcAccounts],
+  );
+  const vaultInvalidCount = useMemo(
+    () => accounts.filter((a) => isInvalidCheck(a.lastCheck)).length,
+    [accounts],
+  );
+  const pcInvalidCount = useMemo(
+    () => pcAccounts.filter((p) => isInvalidCheck(p.lastCheck)).length,
+    [pcAccounts],
+  );
+  const activeBannedCount = mode === 'vault' ? vaultBannedCount : pcBannedCount;
+  const activeInvalidCount = mode === 'vault' ? vaultInvalidCount : pcInvalidCount;
+
+  useEffect(() => {
+    if (activeBannedCount === 0 && onlyBanned) setOnlyBanned(false);
+  }, [activeBannedCount, onlyBanned]);
+
+  useEffect(() => {
+    if (activeInvalidCount === 0 && onlyInvalid) setOnlyInvalid(false);
+  }, [activeInvalidCount, onlyInvalid]);
+
+  const switchMode = (next: AppMode) => {
+    if (next === mode) return;
+    setMode(next);
+    setSelectedIndex(0);
+    setOnlyBanned(false);
+    setOnlyInvalid(false);
+    if (next === 'pc') {
+      void rescanPc(false);
+    }
+  };
+
+  const filteredVault = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return accounts.filter((a) => {
+      if (filterKind !== 'all' && a.authKind !== filterKind) return false;
+      if (onlyBanned && !hasActiveBanOrCooldown(a.lastCheck)) return false;
+      if (onlyInvalid && !isInvalidCheck(a.lastCheck)) return false;
+      if (!q) return true;
+      return (
+        a.label.toLowerCase().includes(q) ||
+        a.login.toLowerCase().includes(q) ||
+        a.note.toLowerCase().includes(q) ||
+        (a.lastCheck?.nickname?.toLowerCase().includes(q) ?? false) ||
+        (a.steamId?.includes(q) ?? false)
+      );
+    });
+  }, [accounts, search, filterKind, onlyBanned, onlyInvalid]);
+
+  const filteredPc = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return pcAccounts.filter((p) => {
+      if (onlyBanned && !hasPcFlag(p)) return false;
+      if (onlyInvalid && !isInvalidCheck(p.lastCheck)) return false;
+      if (!q) return true;
+      return (
+        p.personaName.toLowerCase().includes(q) ||
+        p.login.toLowerCase().includes(q) ||
+        p.steamId.includes(q) ||
+        (p.lastCheck?.nickname?.toLowerCase().includes(q) ?? false)
+      );
+    });
+  }, [pcAccounts, search, onlyBanned, onlyInvalid]);
+
+  const currentListLen = mode === 'vault' ? filteredVault.length : filteredPc.length;
+
+  useEffect(() => {
+    if (selectedIndex >= currentListLen) {
+      setSelectedIndex(Math.max(0, currentListLen - 1));
+    }
+  }, [currentListLen, selectedIndex]);
+
+  const handleLoginVault = useCallback(
+    async (account: SteamAccountView) => {
+      if (loggingInId) return;
+      setLoggingInId(account.id);
+      setLoginStep(account.authKind === 'token' ? 'killing-steam' : 'acquiring-token');
+
+      try {
+        const res = await window.steamDock.steam.login(account.id);
+        if (res.ok) {
+          showToast('ok', l(`Вход выполнен: ${account.login}`, `Signed in: ${account.login}`));
+          await refreshAll();
+        } else {
+          showToast('err', res.error ?? l('Не удалось войти в аккаунт', 'Failed to sign in'));
+        }
+      } catch (err) {
+        showToast('err', err instanceof Error ? err.message : l('Ошибка входа', 'Sign-in error'));
+      } finally {
+        setLoggingInId(null);
+        setLoginStep(null);
+        setGuardPrompt(null);
+      }
+    },
+    [l, loggingInId, refreshAll, showToast],
+  );
+
+  const handleLoginPc = useCallback(
+    async (account: PcSteamAccountView) => {
+      if (loggingInId) return;
+      setLoggingInId(account.steamId);
+      setLoginStep('killing-steam');
+      try {
+        const res = await window.steamDock.pc.login(account.steamId, account.login);
+        if (res.ok) {
+          showToast(
+            'ok',
+            account.hasSavedSession
+              ? l(`Переключено на ${account.login}`, `Switched to ${account.login}`)
+              : l(`Открыт Steam для ${account.login}`, `Opened Steam for ${account.login}`),
+          );
+          await refreshAll();
+        } else {
+          showToast('err', res.error ?? l('Не удалось переключить Steam', 'Failed to switch Steam'));
+        }
+      } catch (err) {
+        showToast('err', err instanceof Error ? err.message : l('Ошибка переключения', 'Switch error'));
+      } finally {
+        setLoggingInId(null);
+        setLoginStep(null);
+      }
+    },
+    [l, loggingInId, refreshAll, showToast],
+  );
+
+  // Global keyboard shortcuts: Ctrl+K search, Ctrl+N add, Ctrl+1/2 mode, Up/Down/Enter switch
+  const modalOpen =
+    addModal.open || settingsOpen || guardPrompt !== null || confirmRemovePc !== null;
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        searchRef.current?.focus();
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'n') {
+        e.preventDefault();
+        setEditing(null);
+        setAddModal({ open: true, tab: 'token' });
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && e.key === '1') {
+        e.preventDefault();
+        switchMode('vault');
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && e.key === '2') {
+        e.preventDefault();
+        switchMode('pc');
+        return;
+      }
+      if (modalOpen || currentListLen === 0) return;
+
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        setSelectedIndex((i) => (i + 1) % currentListLen);
+      } else if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        setSelectedIndex((i) => (i - 1 + currentListLen) % currentListLen);
+      } else if (e.key === 'Enter' && !loggingInId) {
+        const active = document.activeElement;
+        if (active && active.tagName === 'BUTTON') return;
+        e.preventDefault();
+        if (mode === 'vault') {
+          const target = filteredVault[selectedIndex];
+          if (target) void handleLoginVault(target);
+        } else {
+          const target = filteredPc[selectedIndex];
+          if (target) void handleLoginPc(target);
+        }
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [
+    modalOpen,
+    mode,
+    currentListLen,
+    filteredVault,
+    filteredPc,
+    selectedIndex,
+    loggingInId,
+    handleLoginVault,
+    handleLoginPc,
+  ]);
+
+  const handleCancelLogin = () => {
+    void window.steamDock.steam.cancelLogin();
+    setGuardPrompt(null);
+  };
+
+  const handleCheckVaultOne = async (account: SteamAccountView) => {
+    if (checkingIds.has(account.id)) return;
+    try {
+      const res = await window.steamDock.steam.checkAccount(account.id);
+      if (!res) return;
+      if (res.status !== 'ok') {
+        showToast(
+          'err',
+          `${account.label}: ${localizeCheckError(lang, res.error) ?? l('ошибка проверки', 'check failed')}`,
+        );
+      } else if (res.cooldown && !res.cooldown.isCalibration && res.cooldown.expiresAt > Date.now()) {
+        const reason = describeCooldownReason(
+          lang,
+          res.cooldown.reasonCode,
+          res.cooldown.cheatingPenaltyLevel,
+        ).label;
+        showToast('err', `${account.label}: ${reason}`);
+      } else if (isCs2Banned(res)) {
+        showToast(
+          'err',
+          `${account.label}: ${l('перманентный бан в CS2', 'permanent CS2 ban')}`,
+        );
+      } else if (res.accountLocked) {
+        showToast(
+          'err',
+          `${account.label}: ${l('красная табличка (КТ)', 'account locked')}`,
+        );
+      } else {
+        showToast(
+          'ok',
+          `${account.label}: ${l('в CS2 активных банов нет', 'no active CS2 bans')}`,
+        );
+      }
+    } catch (err) {
+      showToast('err', err instanceof Error ? err.message : l('Ошибка проверки', 'Check error'));
+    }
+  };
+
+  const handleCheckPcOne = async (account: PcSteamAccountView) => {
+    if (checkingIds.has(account.steamId) || bulkCheck) return;
+    try {
+      const res = await window.steamDock.pc.check(account.steamId, account.login);
+      if (isInvalidCheck(res)) {
+        const errText =
+          localizeCheckError(lang, res.error) ?? l('сессия истекла', 'session expired');
+        showToast('err', `${account.login}: ${l('невалид', 'invalid')} (${errText})`);
+      } else if (res.status !== 'ok') {
+        if (isCheckCanceledError(res.error)) {
+          showToast(
+            'ok',
+            l(`Проверка ${account.login} отменена`, `Check canceled for ${account.login}`),
+          );
+        } else {
+          showToast(
+            'err',
+            `${account.login}: ${localizeCheckError(lang, res.error) ?? l('ошибка проверки', 'check failed')}`,
+          );
+        }
+      } else if (res.cooldown && !res.cooldown.isCalibration && res.cooldown.expiresAt > Date.now()) {
+        const reason = describeCooldownReason(
+          lang,
+          res.cooldown.reasonCode,
+          res.cooldown.cheatingPenaltyLevel,
+        ).label;
+        showToast('err', `${account.login}: ${reason}`);
+      } else if (isCs2Banned(res)) {
+        showToast(
+          'err',
+          `${account.login}: ${l('перманентный бан в CS2', 'permanent CS2 ban')}`,
+        );
+      } else if (!res.gcOk && !res.gcpdOk) {
+        showToast(
+          'err',
+          `${account.login}: ${l('CS2 GC не ответил', 'CS2 GC did not respond')}`,
+        );
+      } else {
+        showToast(
+          'ok',
+          `${account.login}: ${l('в CS2 активных банов нет', 'no active CS2 bans')}`,
+        );
+      }
+      const status = await window.steamDock.steam.status();
+      setSteamStatus(status);
+    } catch (err) {
+      showToast('err', err instanceof Error ? err.message : l('Ошибка проверки', 'Check error'));
+    }
+  };
+
+  const handleCheckAll = async () => {
+    if (bulkCheck) return;
+    if (mode === 'vault') {
+      if (accounts.length === 0) return;
+      setBulkCheck({ scope: 'vault', completed: 0, total: accounts.length });
+      try {
+        const summary = await window.steamDock.steam.checkAll();
+        const fresh = await window.steamDock.accounts.list();
+        setAccounts(fresh);
+        if (summary.canceled) {
+          showToast(
+            'ok',
+            l(
+              `Проверка остановлена (${summary.checked}/${summary.total})`,
+              `Check stopped (${summary.checked}/${summary.total})`,
+            ),
+          );
+        } else {
+          const foundBans = fresh.filter((a) => hasActiveBanOrCooldown(a.lastCheck)).length;
+          showToast(
+            foundBans > 0 ? 'err' : 'ok',
+            foundBans > 0
+              ? l(
+                  `Проверено ${summary.checked}: банов CS2 — ${foundBans}`,
+                  `Checked ${summary.checked}: ${foundBans} CS2 flagged`,
+                )
+              : l(
+                  `Проверено ${summary.checked}: в CS2 все чистые`,
+                  `Checked ${summary.checked}: all clean in CS2`,
+                ),
+          );
+        }
+      } catch (err) {
+        showToast('err', err instanceof Error ? err.message : l('Ошибка проверки', 'Check error'));
+      } finally {
+        setBulkCheck(null);
+        setCheckingIds(new Set());
+      }
+      return;
+    }
+
+    if (pcAccounts.length === 0) return;
+    setBulkCheck({ scope: 'pc', completed: 0, total: pcAccounts.length });
+    try {
+      const summary = await window.steamDock.pc.checkAll();
+      const [freshPc, status] = await Promise.all([
+        window.steamDock.pc.list(),
+        window.steamDock.steam.status(),
+      ]);
+      setPcAccounts(freshPc);
+      setSteamStatus(status);
+      if (summary.canceled) {
+        showToast(
+          'ok',
+          l(
+            `Проверка остановлена (${summary.checked}/${summary.total})`,
+            `Check stopped (${summary.checked}/${summary.total})`,
+          ),
+        );
+      } else {
+        const flagged = freshPc.filter((p) => hasPcFlag(p)).length;
+        const invalid = freshPc.filter((p) => isInvalidCheck(p.lastCheck)).length;
+        const parts: string[] = [];
+        if (flagged > 0) parts.push(l(`банов CS2 — ${flagged}`, `${flagged} CS2 flagged`));
+        if (invalid > 0) parts.push(l(`невалид — ${invalid}`, `${invalid} invalid`));
+        showToast(
+          flagged > 0 || invalid > 0 ? 'err' : 'ok',
+          parts.length > 0
+            ? l(
+                `Проверено ${summary.checked}: ${parts.join(', ')}`,
+                `Checked ${summary.checked}: ${parts.join(', ')}`,
+              )
+            : l(
+                `Проверено ${summary.checked}: все валидны и чисты в CS2`,
+                `Checked ${summary.checked}: all valid and clean in CS2`,
+              ),
+        );
+      }
+    } catch (err) {
+      showToast('err', err instanceof Error ? err.message : l('Ошибка проверки', 'Check error'));
+    } finally {
+      setBulkCheck(null);
+      setCheckingIds(new Set());
+      setCheckingPhases({});
+    }
+  };
+
+  const handleCancelCheck = () => {
+    void window.steamDock.steam.cancelCheck();
+  };
+
+  const handleDeleteVault = async (account: SteamAccountView) => {
+    setDeletingIds((prev) => new Set(prev).add(account.id));
+    await new Promise((r) => setTimeout(r, 195));
+    await window.steamDock.accounts.delete(account.id);
+    setDeletingIds((prev) => {
+      const next = new Set(prev);
+      next.delete(account.id);
+      return next;
+    });
+    await refreshAll();
+    showToast('ok', l(`Удалён: ${account.label}`, `Deleted: ${account.label}`));
+  };
+
+  const executeRemovePc = async () => {
+    if (!confirmRemovePc || removingPcBusy) return;
+    const target = confirmRemovePc;
+    setRemovingPcBusy(true);
+    try {
+      const res = await window.steamDock.pc.remove(target.steamId, target.login);
+      if (!res.ok) {
+        showToast('err', res.error ?? l('Не удалось удалить аккаунт с ПК', 'Failed to remove account from PC'));
+        return;
+      }
+      setConfirmRemovePc(null);
+      setDeletingIds((prev) => new Set(prev).add(target.steamId));
+      await new Promise((r) => setTimeout(r, 195));
+      setDeletingIds((prev) => {
+        const next = new Set(prev);
+        next.delete(target.steamId);
+        return next;
+      });
+      await refreshAll();
+      showToast('ok', l(`Убран из Steam: ${target.login}`, `Removed from Steam: ${target.login}`));
+    } finally {
+      setRemovingPcBusy(false);
+    }
+  };
+
+  const handleCopyLogin = (login: string) => {
+    void window.steamDock.copyText(login);
+    showToast('ok', l(`Логин скопирован: ${login}`, `Copied login: ${login}`));
+  };
+
+  const handleUpdateSettings = async (patch: Partial<AppSettings>) => {
+    const next = await window.steamDock.settings.update(patch);
+    setSettings(next);
+    const [status, pcList] = await Promise.all([
+      window.steamDock.steam.status(),
+      window.steamDock.pc.list(),
+    ]);
+    setSteamStatus(status);
+    setPcAccounts(pcList);
+  };
+
+  const handleSelectSteamPath = async (path: string | null) => {
+    await handleUpdateSettings({ steamPath: path });
+    showToast(
+      'ok',
+      path
+        ? l(`Папка Steam: ${path}`, `Steam folder: ${path}`)
+        : l('Включён автопоиск папки Steam', 'Steam folder auto-detect enabled'),
+    );
+  };
+
+  const handlePickSteamFolder = async () => {
+    const res = await window.steamDock.steam.pickDir();
+    if (res.canceled || !res.path) return;
+    if (!res.valid) {
+      showToast('err', l('В выбранной папке не найден Steam.exe', 'Steam.exe not found in selected folder'));
+      return;
+    }
+    await handleUpdateSettings({ steamPath: res.path });
+    showToast('ok', l(`Выбрана папка Steam: ${res.path}`, `Selected Steam folder: ${res.path}`));
+  };
+
+  const handleRemoveSavedSteamPath = async (dir: string) => {
+    const next = await window.steamDock.steam.removeSavedDir(dir);
+    setSettings(next);
+    const [status, pcList] = await Promise.all([
+      window.steamDock.steam.status(),
+      window.steamDock.pc.list(),
+    ]);
+    setSteamStatus(status);
+    setPcAccounts(pcList);
+  };
+
+  const handleClearSession = async () => {
+    const res = await window.steamDock.steam.clearSession();
+    if (res.ok) {
+      showToast('ok', l('Сессия Steam сброшена', 'Steam session cleared'));
+      await refreshAll();
+    } else {
+      showToast('err', res.message ?? l('Не удалось сбросить сессию', 'Failed to clear session'));
+    }
+  };
+
+  const activeUserLower = steamStatus?.activeUser?.toLowerCase() ?? null;
+  const hasBothKinds = useMemo(() => {
+    let tok = false;
+    let pwd = false;
+    for (const a of accounts) {
+      if (a.authKind === 'token') tok = true;
+      else pwd = true;
+    }
+    return tok && pwd;
+  }, [accounts]);
+
+  const activeCount = mode === 'vault' ? accounts.length : pcAccounts.length;
+
+  return (
+    <I18nProvider lang={lang}>
+    <div className="app-shell">
+      <TitleBar
+        mode={mode}
+        showCheckAll={activeCount > 0}
+        bulkCheck={bulkCheck}
+        checkDisabled={loggingInId !== null}
+        onCheckAll={() => void handleCheckAll()}
+        onCancelCheck={handleCancelCheck}
+        onAdd={() => {
+          setEditing(null);
+          setAddModal({ open: true, tab: 'token' });
+        }}
+        onOpenSettings={() => setSettingsOpen(true)}
+      />
+
+      <div className="workspace-body">
+        <ModeRail
+          mode={mode}
+          vaultCount={accounts.length}
+          pcCount={pcAccounts.length}
+          vaultBannedCount={vaultBannedCount}
+          pcBannedCount={pcBannedCount}
+          onChange={switchMode}
+        />
+
+        <main key={mode} className="main-content mode-pane-anim">
+          {mode === 'vault' ? (
+            accounts.length === 0 ? (
+              <div className="empty-state">
+                <div className="empty-emblem" aria-hidden="true">
+                  <svg width="20" height="20" viewBox="0 0 16 16" fill="none">
+                    <circle cx="8" cy="8" r="5.5" stroke="currentColor" strokeWidth="1.4" />
+                    <circle cx="8" cy="8" r="2" fill="currentColor" />
+                    <path
+                      d="M2.6 11.4L6.3 9.2"
+                      stroke="currentColor"
+                      strokeWidth="1.4"
+                      strokeLinecap="round"
+                    />
+                  </svg>
+                </div>
+                <h1 className="empty-title">
+                  {l('Добавьте первый аккаунт Steam', 'Add your first Steam account')}
+                </h1>
+                <p className="empty-desc">
+                  {l(
+                    'Вход в один клик и проверка CS2 на VAC Live и временные блокировки. Все секреты шифруются локально через Windows DPAPI.',
+                    'One-click Steam switching and CS2 VAC Live / cooldown checks. Credentials are encrypted locally with Windows DPAPI.',
+                  )}
+                </p>
+                <div className="empty-grid">
+                  <button
+                    type="button"
+                    className="empty-action-card accent"
+                    style={{ '--card-i': 0 } as React.CSSProperties}
+                    onMouseMove={handleSpotlightMove}
+                    onClick={() => {
+                      setEditing(null);
+                      setAddModal({ open: true, tab: 'token' });
+                    }}
+                  >
+                    <span className="empty-action-icon">
+                      <KeyRound size={15} />
+                    </span>
+                    <span className="empty-action-title">{l('По токену', 'Token')}</span>
+                    <span className="empty-action-sub">
+                      {l(
+                        'Вход по JWT без пароля и Steam Guard',
+                        'Sign in via JWT without password or Steam Guard',
+                      )}
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    className="empty-action-card"
+                    style={{ '--card-i': 1 } as React.CSSProperties}
+                    onMouseMove={handleSpotlightMove}
+                    onClick={() => {
+                      setEditing(null);
+                      setAddModal({ open: true, tab: 'password' });
+                    }}
+                  >
+                    <span className="empty-action-icon">
+                      <Lock size={15} />
+                    </span>
+                    <span className="empty-action-title">{l('Логин и пароль', 'Password')}</span>
+                    <span className="empty-action-sub">
+                      {l(
+                        'Поддержка maFile и живых кодов 2FA',
+                        'maFile support with live 2FA codes',
+                      )}
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    className="empty-action-card"
+                    style={{ '--card-i': 2 } as React.CSSProperties}
+                    onMouseMove={handleSpotlightMove}
+                    onClick={() => {
+                      setEditing(null);
+                      setAddModal({ open: true, tab: 'bulk' });
+                    }}
+                  >
+                    <span className="empty-action-icon">
+                      <ListPlus size={15} />
+                    </span>
+                    <span className="empty-action-title">{l('Списком', 'Bulk import')}</span>
+                    <span className="empty-action-sub">
+                      {l(
+                        'Импорт строк login:token и login:pass',
+                        'Import login:token and login:pass lines',
+                      )}
+                    </span>
+                  </button>
+                </div>
+                <div className="empty-hint-row">
+                  <span>{l('Быстрое добавление', 'Quick add')}</span>
+                  <kbd className="kbd">Ctrl N</kbd>
+                  {pcAccounts.length > 0 && (
+                    <>
+                      <span style={{ opacity: 0.4 }}>·</span>
+                      <button
+                        type="button"
+                        className="inline-link"
+                        onClick={() => switchMode('pc')}
+                      >
+                        {l(`Найдено на ПК: ${pcAccounts.length}`, `Found on PC: ${pcAccounts.length}`)}
+                      </button>
+                    </>
+                  )}
+                </div>
+              </div>
+            ) : (
+              <>
+                <div className="command-bar">
+                  <Search size={15} className="command-search-icon" />
+                  <input
+                    ref={searchRef}
+                    type="text"
+                    className="command-input"
+                    value={search}
+                    onChange={(e) => {
+                      setSearch(e.target.value);
+                      setSelectedIndex(0);
+                    }}
+                    placeholder={l(
+                      'Поиск по логину, нику, заметке или SteamID…',
+                      'Search by login, nickname, note, or SteamID…',
+                    )}
+                    aria-label={l('Поиск аккаунта', 'Search accounts')}
+                  />
+                  {search && (
+                    <button
+                      type="button"
+                      className="icon-btn"
+                      style={{ width: 24, height: 24 }}
+                      onClick={() => setSearch('')}
+                      aria-label={l('Очистить поиск', 'Clear search')}
+                    >
+                      <X size={13} />
+                    </button>
+                  )}
+                  {vaultBannedCount > 0 && (
+                    <button
+                      type="button"
+                      className={`ban-filter-pill ${onlyBanned ? 'active' : ''}`}
+                      onClick={() => {
+                        setOnlyBanned((v) => !v);
+                        setOnlyInvalid(false);
+                        setSelectedIndex(0);
+                      }}
+                    >
+                      <span className="ban-filter-dot" />
+                      <span>
+                        {l('С баном', 'Banned')} {vaultBannedCount}
+                      </span>
+                    </button>
+                  )}
+                  {vaultInvalidCount > 0 && (
+                    <button
+                      type="button"
+                      className={`ban-filter-pill invalid-pill ${onlyInvalid ? 'active' : ''}`}
+                      onClick={() => {
+                        setOnlyInvalid((v) => !v);
+                        setOnlyBanned(false);
+                        setSelectedIndex(0);
+                      }}
+                    >
+                      <span className="ban-filter-dot" />
+                      <span>
+                        {l('Невалид', 'Invalid')} {vaultInvalidCount}
+                      </span>
+                    </button>
+                  )}
+                  {hasBothKinds && (
+                    <div
+                      className="segment-group"
+                      role="tablist"
+                      aria-label={l('Фильтр типа входа', 'Auth type filter')}
+                    >
+                      <span
+                        className="segment-thumb"
+                        style={{
+                          transform: `translateX(${
+                            (filterKind === 'all' ? 0 : filterKind === 'token' ? 1 : 2) * 100
+                          }%)`,
+                        }}
+                        aria-hidden="true"
+                      />
+                      {(
+                        [
+                          ['all', l('Все', 'All')],
+                          ['token', l('Токен', 'Token')],
+                          ['password', l('Пароль', 'Password')],
+                        ] as const
+                      ).map(([id, label]) => (
+                        <button
+                          key={id}
+                          type="button"
+                          role="tab"
+                          aria-selected={filterKind === id}
+                          className={`segment-btn ${filterKind === id ? 'active' : ''}`}
+                          onClick={() => {
+                            setFilterKind(id);
+                            setSelectedIndex(0);
+                          }}
+                        >
+                          {label}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                  {!search && <kbd className="kbd">Ctrl K</kbd>}
+                </div>
+
+                {filteredVault.length === 0 ? (
+                  <div className="empty-state">
+                    <h2 className="empty-title" style={{ fontSize: 16 }}>
+                      {l('Ничего не найдено', 'Nothing found')}
+                    </h2>
+                    <p className="empty-desc" style={{ marginBottom: 16 }}>
+                      {l(
+                        'По текущему фильтру аккаунтов нет.',
+                        'No accounts match the current filter.',
+                      )}
+                    </p>
+                    <button
+                      type="button"
+                      className="btn btn-secondary"
+                      onClick={() => {
+                        setSearch('');
+                        setFilterKind('all');
+                        setOnlyBanned(false);
+                        setOnlyInvalid(false);
+                      }}
+                    >
+                      {l('Сбросить фильтр', 'Reset filter')}
+                    </button>
+                  </div>
+                ) : (
+                  <div className="account-list">
+                    {filteredVault.map((acc, idx) => (
+                      <AccountRow
+                        key={acc.id}
+                        index={idx}
+                        account={acc}
+                        isActiveSteamUser={activeUserLower === acc.login.toLowerCase()}
+                        isSelected={idx === selectedIndex}
+                        isDeleting={deletingIds.has(acc.id)}
+                        isChecking={checkingIds.has(acc.id)}
+                        loginStep={loggingInId === acc.id ? loginStep : null}
+                        anyBusy={loggingInId !== null}
+                        onSelect={() => setSelectedIndex(idx)}
+                        onLogin={(a) => void handleLoginVault(a)}
+                        onCancelLogin={handleCancelLogin}
+                        onCheck={(a) => void handleCheckVaultOne(a)}
+                        onEdit={(a) => {
+                          setEditing(a);
+                          setAddModal({ open: true, tab: a.authKind });
+                        }}
+                        onDelete={(a) => void handleDeleteVault(a)}
+                        onCopyLogin={handleCopyLogin}
+                      />
+                    ))}
+                  </div>
+                )}
+              </>
+            )
+          ) : pcAccounts.length === 0 ? (
+            <div className="empty-state">
+              <div className="empty-emblem" aria-hidden="true">
+                <Monitor size={20} />
+              </div>
+              <h1 className="empty-title">
+                {steamStatus?.found
+                  ? l('На этом ПК аккаунтов Steam нет', 'No Steam accounts on this PC')
+                  : l('Папка Steam не найдена', 'Steam folder not found')}
+              </h1>
+              <p className="empty-desc">
+                {steamStatus?.found
+                  ? l(
+                      'Файл loginusers.vdf пуст. Войдите в любой аккаунт в Steam и нажмите «Обновить».',
+                      'loginusers.vdf is empty. Sign in to any account in Steam and click Rescan.',
+                    )
+                  : l(
+                      'Выберите папку, где установлен Steam.exe, через нижнюю панель слева.',
+                      'Select the folder containing Steam.exe using the bottom-left bar.',
+                    )}
+              </p>
+              <div style={{ display: 'flex', gap: 8 }}>
+                {steamStatus?.found ? (
+                  <button
+                    type="button"
+                    className="btn btn-secondary"
+                    onClick={() => void rescanPc(true)}
+                  >
+                    <RefreshCw size={13.5} className={scanningPc ? 'spin' : ''} />
+                    <span>{l('Пересканировать', 'Rescan')}</span>
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    onClick={() => void handlePickSteamFolder()}
+                  >
+                    {l('Выбрать папку Steam', 'Select Steam folder')}
+                  </button>
+                )}
+              </div>
+            </div>
+          ) : (
+            <>
+              <div className="command-bar">
+                <Search size={15} className="command-search-icon" />
+                <input
+                  ref={searchRef}
+                  type="text"
+                  className="command-input"
+                  value={search}
+                  onChange={(e) => {
+                    setSearch(e.target.value);
+                    setSelectedIndex(0);
+                  }}
+                  placeholder={l(
+                    'Поиск среди аккаунтов Steam на этом ПК…',
+                    'Search Steam accounts on this PC…',
+                  )}
+                  aria-label={l('Поиск аккаунта на ПК', 'Search PC accounts')}
+                />
+                {search && (
+                  <button
+                    type="button"
+                    className="icon-btn"
+                    style={{ width: 24, height: 24 }}
+                    onClick={() => setSearch('')}
+                    aria-label={l('Очистить поиск', 'Clear search')}
+                  >
+                    <X size={13} />
+                  </button>
+                )}
+                {pcBannedCount > 0 && (
+                  <button
+                    type="button"
+                    className={`ban-filter-pill ${onlyBanned ? 'active' : ''}`}
+                    onClick={() => {
+                      setOnlyBanned((v) => !v);
+                      setOnlyInvalid(false);
+                      setSelectedIndex(0);
+                    }}
+                  >
+                    <span className="ban-filter-dot" />
+                    <span>
+                      {l('С баном', 'Banned')} {pcBannedCount}
+                    </span>
+                  </button>
+                )}
+                {pcInvalidCount > 0 && (
+                  <button
+                    type="button"
+                    className={`ban-filter-pill invalid-pill ${onlyInvalid ? 'active' : ''}`}
+                    onClick={() => {
+                      setOnlyInvalid((v) => !v);
+                      setOnlyBanned(false);
+                      setSelectedIndex(0);
+                    }}
+                  >
+                    <span className="ban-filter-dot" />
+                    <span>
+                      {l('Невалид', 'Invalid')} {pcInvalidCount}
+                    </span>
+                  </button>
+                )}
+                <Tooltip
+                  title={l('Пересканировать папку Steam', 'Rescan Steam folder')}
+                  placement="bottom"
+                  align="right"
+                >
+                  <button
+                    type="button"
+                    className="icon-btn"
+                    style={{ width: 26, height: 26 }}
+                    onClick={() => void rescanPc(true)}
+                    aria-label={l('Пересканировать папку Steam', 'Rescan Steam folder')}
+                  >
+                    <RefreshCw size={13.5} className={scanningPc ? 'spin' : ''} />
+                  </button>
+                </Tooltip>
+                {!search && <kbd className="kbd">Ctrl K</kbd>}
+              </div>
+
+              {filteredPc.length === 0 ? (
+                <div className="empty-state">
+                  <h2 className="empty-title" style={{ fontSize: 16 }}>
+                    {l('Ничего не найдено', 'Nothing found')}
+                  </h2>
+                  <p className="empty-desc" style={{ marginBottom: 16 }}>
+                    {l(
+                      'По текущему фильтру аккаунтов на ПК нет.',
+                      'No PC accounts match the current filter.',
+                    )}
+                  </p>
+                  <button
+                    type="button"
+                    className="btn btn-secondary"
+                    onClick={() => {
+                      setSearch('');
+                      setOnlyBanned(false);
+                      setOnlyInvalid(false);
+                    }}
+                  >
+                    {l('Сбросить фильтр', 'Reset filter')}
+                  </button>
+                </div>
+              ) : (
+                <div className="account-list">
+                  {filteredPc.map((acc, idx) => (
+                    <PcAccountRow
+                      key={acc.steamId}
+                      index={idx}
+                      account={acc}
+                      isActiveSteamUser={
+                        activeUserLower !== null
+                          ? activeUserLower === acc.login.toLowerCase()
+                          : acc.mostRecent
+                      }
+                      isSelected={idx === selectedIndex}
+                      isDeleting={deletingIds.has(acc.steamId)}
+                      isChecking={checkingIds.has(acc.steamId)}
+                      checkPhase={checkingPhases[acc.steamId]}
+                      showCancelCheck={!bulkCheck}
+                      loginStep={loggingInId === acc.steamId ? loginStep : null}
+                      anyBusy={loggingInId !== null}
+                      onSelect={() => setSelectedIndex(idx)}
+                      onLogin={(a) => void handleLoginPc(a)}
+                      onCancelLogin={handleCancelLogin}
+                      onCheck={(a) => void handleCheckPcOne(a)}
+                      onCancelCheck={handleCancelCheck}
+                      onLinkToken={(a) => {
+                        setEditing(null);
+                        setAddModal({ open: true, tab: 'token', initialLogin: a.login });
+                      }}
+                      onDelete={(a) => setConfirmRemovePc(a)}
+                      onCopyLogin={handleCopyLogin}
+                    />
+                  ))}
+                </div>
+              )}
+            </>
+          )}
+        </main>
+      </div>
+
+      <footer className="statusbar">
+        <SteamPathPopover
+          settings={settings}
+          status={steamStatus}
+          onSelectPath={handleSelectSteamPath}
+          onPickFolder={handlePickSteamFolder}
+          onRemoveSaved={handleRemoveSavedSteamPath}
+        />
+
+        <div className="status-right">
+          <Tooltip
+            title={
+              settings.steamInvisible
+                ? l('Невидимка: включена', 'Invisible: on')
+                : l('Невидимка: выключена', 'Invisible: off')
+            }
+            description={
+              settings.steamInvisible
+                ? l(
+                    'При входе Steam подключит чат друзей со статусом «Невидимый» — для друзей вы не в сети, но видите кто онлайн.',
+                    'Steam signs into Friends chat as Invisible — you appear offline while still seeing who is online.',
+                  )
+                : l(
+                    'При входе Steam не подключается к сети друзей. Нажмите, чтобы сразу входить в статусе «Невидимый».',
+                    'Steam will not change your Friends status on sign-in. Click to start Invisible automatically.',
+                  )
+            }
+            placement="top"
+            align="right"
+          >
+            <button
+              type="button"
+              className={`status-chip ${settings.steamInvisible ? 'on' : ''}`}
+              onClick={() =>
+                void handleUpdateSettings({ steamInvisible: !settings.steamInvisible })
+              }
+              aria-pressed={settings.steamInvisible}
+            >
+              <EyeOff size={12.5} />
+              <span>{l('Невидимка', 'Invisible')}</span>
+            </button>
+          </Tooltip>
+          <span className="status-count">
+            {mode === 'vault'
+              ? pluralAccounts(accounts.length, lang)
+              : l(
+                  `На ПК: ${pluralAccounts(pcAccounts.length, lang)}`,
+                  `On PC: ${pluralAccounts(pcAccounts.length, lang)}`,
+                )}
+          </span>
+        </div>
+      </footer>
+
+      {addModal.open && (
+        <AddAccountModal
+          initialTab={addModal.tab}
+          initialLogin={addModal.initialLogin}
+          editing={editing}
+          onClose={() => {
+            setAddModal((s) => ({ ...s, open: false, initialLogin: undefined }));
+            setEditing(null);
+          }}
+          onSaved={(msg) => {
+            setAddModal((s) => ({ ...s, open: false, initialLogin: undefined }));
+            setEditing(null);
+            void refreshAll();
+            showToast('ok', msg);
+          }}
+        />
+      )}
+
+      {confirmRemovePc && (
+        <div
+          className="modal-backdrop"
+          onMouseDown={(e) => {
+            if (e.target === e.currentTarget && !removingPcBusy) setConfirmRemovePc(null);
+          }}
+        >
+          <div className="modal" style={{ maxWidth: 410 }}>
+            <div className="modal-header">
+              <h2 className="modal-title" style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                <Trash2 size={15} style={{ color: 'var(--danger)' }} />
+                <span>{l('Удалить из Steam на ПК?', 'Remove from Steam on PC?')}</span>
+              </h2>
+              <button
+                type="button"
+                className="icon-btn"
+                onClick={() => setConfirmRemovePc(null)}
+                disabled={removingPcBusy}
+              >
+                <X size={15} />
+              </button>
+            </div>
+            <div className="modal-body">
+              <p style={{ fontSize: 13, color: 'var(--text-secondary)', lineHeight: 1.5 }}>
+                {lang === 'ru' ? (
+                  <>
+                    Аккаунт <strong style={{ color: 'var(--text-primary)' }}>{confirmRemovePc.login}</strong>{' '}
+                    будет удалён из списка входа Steam (
+                    <code className="mono">loginusers.vdf</code>,{' '}
+                    <code className="mono">config.vdf</code>) вместе с его сохранённой сессией. Steam
+                    при этом закроется.
+                  </>
+                ) : (
+                  <>
+                    Account <strong style={{ color: 'var(--text-primary)' }}>{confirmRemovePc.login}</strong>{' '}
+                    will be removed from Steam&apos;s login list (
+                    <code className="mono">loginusers.vdf</code>,{' '}
+                    <code className="mono">config.vdf</code>) along with its cached session. Steam
+                    will be closed.
+                  </>
+                )}
+              </p>
+              <p className="field-hint">
+                {lang === 'ru' ? (
+                  <>
+                    Конфиги игр (<code className="mono">userdata</code>) и сохранённая запись во вкладке
+                    «Токены» (если она есть) останутся нетронутыми.
+                  </>
+                ) : (
+                  <>
+                    Game configs (<code className="mono">userdata</code>) and any entry in the
+                    Tokens tab stay untouched.
+                  </>
+                )}
+              </p>
+            </div>
+            <div className="modal-footer">
+              <button
+                type="button"
+                className="btn btn-ghost"
+                onClick={() => setConfirmRemovePc(null)}
+                disabled={removingPcBusy}
+              >
+                {l('Отмена', 'Cancel')}
+              </button>
+              <button
+                type="button"
+                className="btn btn-danger"
+                onClick={() => void executeRemovePc()}
+                disabled={removingPcBusy}
+              >
+                {removingPcBusy
+                  ? l('Удаление…', 'Removing…')
+                  : l('Удалить с ПК', 'Remove from PC')}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {settingsOpen && (
+        <SettingsModal
+          settings={settings}
+          steamStatus={steamStatus}
+          onUpdate={handleUpdateSettings}
+          onPickFolder={handlePickSteamFolder}
+          onClearSession={handleClearSession}
+          onClose={() => setSettingsOpen(false)}
+        />
+      )}
+
+      {guardPrompt && (
+        <GuardCodePrompt
+          request={guardPrompt}
+          onSubmit={(code) => {
+            setGuardPrompt(null);
+            void window.steamDock.steam.replyGuard(code);
+          }}
+          onCancel={() => {
+            setGuardPrompt(null);
+            void window.steamDock.steam.replyGuard(null);
+          }}
+        />
+      )}
+
+      {toast && (
+        <div key={toast.id} className={`toast ${toast.kind}`} role="status">
+          {toast.kind === 'ok' ? (
+            <CheckCircle2 size={14.5} style={{ color: 'var(--ok)', flexShrink: 0 }} />
+          ) : (
+            <AlertCircle size={14.5} style={{ color: 'var(--danger)', flexShrink: 0 }} />
+          )}
+          <span>{toast.text}</span>
+          <span className="toast-progress" aria-hidden="true" />
+        </div>
+      )}
+    </div>
+    </I18nProvider>
+  );
+};
