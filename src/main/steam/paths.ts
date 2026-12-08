@@ -10,6 +10,7 @@ import {
   linuxNativeLayout,
   win32Layout,
 } from './layout';
+import { resolveWin32SystemExe } from './processes';
 
 const execFileAsync = promisify(execFile);
 
@@ -56,15 +57,18 @@ export const isValidSteamDir = (dir: string): boolean => {
   return existsSync(join(cleaned, 'steam.sh')) || existsSync(join(cleaned, 'config'));
 };
 
-const queryRegistryValue = async (name: string): Promise<string | null> => {
+const queryRegistryValue = async (
+  name: string,
+  subKey = 'HKCU\\Software\\Valve\\Steam',
+): Promise<string | null> => {
   if (process.platform !== 'win32') return null;
   try {
     const { stdout } = await execFileAsync(
-      'reg',
-      ['query', 'HKCU\\Software\\Valve\\Steam', '/v', name],
+      resolveWin32SystemExe('reg.exe'),
+      ['query', subKey, '/v', name],
       { windowsHide: true },
     );
-    const re = new RegExp(`${name}\\s+REG_\\w+\\s+(.+)`, 'i');
+    const re = new RegExp(`\\b${name}\\s+REG_\\w+\\s+(.+)`, 'i');
     const match = stdout.match(re);
     const raw = match?.[1]?.trim();
     return raw || null;
@@ -78,13 +82,30 @@ export const readActiveSteamUser = async (): Promise<string | null> => {
   return user && user.trim().length > 0 ? user.trim() : null;
 };
 
+export const readActiveSteamPid = async (): Promise<number | null> => {
+  const raw = await queryRegistryValue('pid', 'HKCU\\Software\\Valve\\Steam\\ActiveProcess');
+  if (!raw) return null;
+  const parsed = raw.toLowerCase().startsWith('0x')
+    ? Number.parseInt(raw.slice(2), 16)
+    : Number.parseInt(raw, 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+};
+
+export const readRegisteredSteamExe = async (): Promise<string | null> => {
+  const raw = await queryRegistryValue('SteamExe');
+  return raw ? normalizeSteamDir(raw) : null;
+};
+
 const win32InstallFromDir = (steamDir: string): SteamInstall | null => {
   const normalized = normalizeSteamDir(steamDir);
-  if (!existsSync(join(normalized, 'Steam.exe'))) return null;
+  const exeLower = join(normalized, 'steam.exe');
+  const exeCap = join(normalized, 'Steam.exe');
+  const steamExe = existsSync(exeLower) ? exeLower : existsSync(exeCap) ? exeCap : null;
+  if (!steamExe) return null;
   const localAppData = process.env.LOCALAPPDATA || join(homedir(), 'AppData', 'Local');
   return {
     layout: win32Layout(normalized, localAppData),
-    launcher: { command: 'cmd', args: ['/c', 'start', ''] },
+    launcher: { command: steamExe, args: [] },
   };
 };
 

@@ -44,8 +44,8 @@ export const clearSteamSession = async (
     return {
       ok: false,
       message: m(
-        'Не удалось закрыть Steam — закройте его вручную и повторите',
-        'Failed to close Steam — close it manually and try again',
+        'Не удалось закрыть Steam — нажмите Exit Steam вручную и повторите',
+        'Failed to close Steam — click Exit Steam manually and try again',
       ),
     };
   }

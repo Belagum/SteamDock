@@ -97,8 +97,8 @@ export const mergeLoginUsersVdf = async (
   for (const [otherSteamId, value] of Object.entries(users)) {
     if (otherSteamId === steamId64) continue;
     if (!value || typeof value !== 'object') continue;
-    if (linux) value.AutoLogin = '0';
-    else value.MostRecent = '0';
+    value.AutoLogin = '0';
+    if (!linux) value.MostRecent = '0';
   }
 
   const me = getObj(users, steamId64);
@@ -107,14 +107,18 @@ export const mergeLoginUsersVdf = async (
   me.RememberPassword = '1';
   me.WantsOfflineMode = '0';
   me.SkipOfflineModeWarning = '0';
-  if (linux) {
-    me.AutoLogin = '1';
-  } else {
+  me.AutoLogin = '1';
+  if (!linux) {
     me.AllowAutoLogin = '1';
     me.MostRecent = '1';
   }
-  if (!preserveTimestamp || typeof me.Timestamp !== 'string' || !me.Timestamp) {
-    me.Timestamp = String(ts);
+  const tsKey = 'timestamp' in me ? 'timestamp' : 'Timestamp';
+  const existingTs = me[tsKey];
+  if (!preserveTimestamp || typeof existingTs !== 'string' || !existingTs) {
+    me[tsKey] = String(ts);
+  }
+  if (tsKey === 'timestamp' && 'Timestamp' in me) {
+    delete me.Timestamp;
   }
 
   await writeFile(path, writeVdfString(existing));

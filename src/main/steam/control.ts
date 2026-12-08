@@ -1,10 +1,23 @@
 import { type ChildProcess, execFile, spawn } from 'node:child_process';
 import { sep } from 'node:path';
 import { promisify } from 'node:util';
-import type { SteamInstall } from './paths';
+import {
+  type SteamInstall,
+  readActiveSteamPid,
+  readRegisteredSteamExe,
+  samePath,
+} from './paths';
 import { findDarwinPids } from './proc-darwin';
 import { findLinuxPids, signalPids, waitUntilGone } from './proc-linux';
-import { killSteamProcesses, waitForSteamExit } from './process';
+import {
+  STEAM_WEBHELPER_IMAGE,
+  killSteamMainProcess,
+  killSteamWebHelpers,
+  listSteamPids,
+  waitForSteamExit,
+  waitForSteamWebHelpersExit,
+} from './process';
+import { isProcessRunning, resolveWin32SystemExe, sleepAbortable } from './processes';
 import { cleanSpawnEnv } from './spawn-env';
 
 const execFileAsync = promisify(execFile);
@@ -49,20 +62,150 @@ const flatpakKill = async (): Promise<void> => {
   await execFileAsync('flatpak', ['kill', FLATPAK_APP]).catch(() => {});
 };
 
-const requestShutdown = (install: SteamInstall, log: Logger): void => {
+const WIN32_EXIT_URI_DELAY_MS = 3500;
+const WIN32_POST_EXIT_SETTLE_MS = 250;
+
+const spawnWin32ShellStart = (target: string, log: Logger): void => {
+  const cmd = process.env.ComSpec || resolveWin32SystemExe('cmd.exe');
+  const child = spawn(cmd, ['/c', 'start', '', target], {
+    detached: true,
+    stdio: 'ignore',
+    windowsHide: true,
+    shell: false,
+    env: cleanSpawnEnv(),
+  });
+  child.on('error', (err) => log.warn(`[steam] cmd start failed for ${target}`, err));
+  child.unref();
+};
+
+const requestShutdown = (
+  install: SteamInstall,
+  log: Logger,
+  onError?: (err: Error) => void,
+): void => {
   const asker = spawn(install.launcher.command, [...install.launcher.args, '-shutdown'], {
     detached: true,
     stdio: 'ignore',
+    windowsHide: true,
+    shell: false,
     env: cleanSpawnEnv(),
   });
-  asker.on('error', (err) => log.warn('[steam] could not run the launcher for -shutdown', err));
+  asker.on('error', (err) => {
+    log.warn('[steam] could not run the launcher for -shutdown', err);
+    onError?.(err);
+  });
   asker.unref();
+};
+
+const requestWin32ExitUri = async (install: SteamInstall, log: Logger): Promise<void> => {
+  const registeredExe = await readRegisteredSteamExe();
+  if (registeredExe && !samePath(registeredExe, install.launcher.command)) {
+    const asker = spawn(install.launcher.command, ['--', 'steam://exit'], {
+      detached: true,
+      stdio: 'ignore',
+      windowsHide: true,
+      shell: false,
+      env: cleanSpawnEnv(),
+    });
+    asker.on('error', () => spawnWin32ShellStart('steam://exit', log));
+    asker.unref();
+    return;
+  }
+  spawnWin32ShellStart('steam://exit', log);
+};
+
+const finishWin32WebHelpers = async (signal?: AbortSignal): Promise<boolean> => {
+  const helpersRunning = await isProcessRunning(STEAM_WEBHELPER_IMAGE);
+  if (helpersRunning) {
+    const gone = await waitForSteamWebHelpersExit(3000, signal);
+    if (signal?.aborted) return false;
+    if (!gone) {
+      await killSteamWebHelpers();
+      await waitForSteamWebHelpersExit(1500, signal);
+    }
+  }
+  if (signal?.aborted) return false;
+  return sleepAbortable(WIN32_POST_EXIT_SETTLE_MS, signal);
+};
+
+const shutdownWin32 = async (
+  install: SteamInstall,
+  log: Logger,
+  timeoutMs: number,
+  signal?: AbortSignal,
+): Promise<boolean> => {
+  if (signal?.aborted) return false;
+  const initialPids = await listSteamPids();
+  if (initialPids !== null && initialPids.length === 0) {
+    // Steam is already closed; wait for/clean any lingering webhelpers without launching steam.exe.
+    const helpers = await isProcessRunning(STEAM_WEBHELPER_IMAGE);
+    if (helpers) {
+      const gone = await waitForSteamWebHelpersExit(1500, signal);
+      if (signal?.aborted) return false;
+      if (!gone) {
+        await killSteamWebHelpers();
+        await waitForSteamWebHelpersExit(1500, signal);
+      }
+    }
+    return !signal?.aborted;
+  }
+
+  // Graceful exit identical to "Exit Steam" in the tray (LogOff -> flush VDF -> Shutdown).
+  log.info('[steam] requesting graceful Windows shutdown (-shutdown)');
+  let shutdownSpawnFailed = false;
+  requestShutdown(install, log, () => {
+    shutdownSpawnFailed = true;
+  });
+
+  const start = Date.now();
+  const deadline = start + timeoutMs;
+  let exitUriSent = false;
+
+  while (true) {
+    if (signal?.aborted) return false;
+
+    const pids = await listSteamPids();
+    if (pids !== null && pids.length === 0) {
+      return finishWin32WebHelpers(signal);
+    }
+
+    const now = Date.now();
+    if (now >= deadline) break;
+
+    // Secondary graceful channel (`steam://exit` via ExecCommandLine IPC, which also reaches
+    // elevated Steam instances). Gate on ActiveProcess\pid matching a live steam.exe PID so we
+    // don't cold-launch Steam if it is already finishing exit.
+    if (!exitUriSent && (shutdownSpawnFailed || now - start >= WIN32_EXIT_URI_DELAY_MS)) {
+      const activePid = await readActiveSteamPid();
+      const shouldSendUri =
+        shutdownSpawnFailed || (activePid !== null && pids !== null && pids.includes(activePid));
+      if (shouldSendUri) {
+        exitUriSent = true;
+        log.info('[steam] requesting graceful Windows shutdown (steam://exit)');
+        await requestWin32ExitUri(install, log);
+      }
+    }
+
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) break;
+    if (!(await sleepAbortable(Math.min(200, remaining), signal))) return false;
+  }
+
+  // Graceful shutdown timed out — fall back to force-terminating steam.exe.
+  // Never kill steamwebhelper.exe while steam.exe stays alive (avoids "Tab Killed" on elevated Steam).
+  log.warn('[steam] graceful shutdown timed out, falling back to taskkill');
+  await killSteamMainProcess();
+  const exited = await waitForSteamExit(5000, signal);
+  if (!exited) return false;
+
+  return finishWin32WebHelpers(signal);
 };
 
 const shutdownPosix = async (
   install: SteamInstall,
   log: Logger,
   timeoutMs: number,
+  signal?: AbortSignal,
 ): Promise<boolean> => {
   const flatpak = install.layout.flavor === 'linux-flatpak';
   const steamDir = install.layout.steamDir;
@@ -73,12 +216,14 @@ const shutdownPosix = async (
 
   const running = flatpak ? flatpakRunning : async () => (await getPids()).length > 0;
 
+  if (signal?.aborted) return false;
   if (!(await running())) return true;
 
   log.info('[steam] requesting graceful shutdown');
   requestShutdown(install, log);
 
   if (await waitUntilGone(running, timeoutMs)) return true;
+  if (signal?.aborted) return false;
 
   if (flatpak) {
     await flatpakKill();
@@ -87,6 +232,7 @@ const shutdownPosix = async (
 
   signalPids(await getPids(), 'SIGTERM');
   if (await waitUntilGone(running, 5000)) return true;
+  if (signal?.aborted) return false;
 
   signalPids(await getPids(), 'SIGKILL');
   return waitUntilGone(running, 3000);
@@ -95,14 +241,13 @@ const shutdownPosix = async (
 export const shutdownSteam = async (
   install: SteamInstall,
   log: Logger = console,
-  timeoutMs = 20_000,
+  timeoutMs = 15_000,
+  signal?: AbortSignal,
 ): Promise<boolean> => {
   if (install.layout.flavor === 'win32') {
-    await killSteamProcesses();
-    await waitForSteamExit(5000);
-    return true;
+    return shutdownWin32(install, log, timeoutMs, signal);
   }
-  return shutdownPosix(install, log, timeoutMs);
+  return shutdownPosix(install, log, timeoutMs, signal);
 };
 
 export const launchSteam = (
@@ -111,15 +256,23 @@ export const launchSteam = (
   log: Logger = console,
   extraArgs: readonly string[] = [],
 ): ChildProcess => {
-  const args = [...install.launcher.args, ...extraArgs, ...(target ? [target] : [])];
+  const isWin = install.layout.flavor === 'win32';
+  const args = isWin
+    ? [...install.launcher.args, ...extraArgs, ...(target ? ['--', target] : [])]
+    : [...install.launcher.args, ...extraArgs, ...(target ? [target] : [])];
   const child = spawn(install.launcher.command, args, {
     detached: true,
     stdio: 'ignore',
-    windowsHide: true,
+    windowsHide: !isWin,
     shell: false,
     env: cleanSpawnEnv(),
   });
-  child.on('error', (err) => log.warn('[steam] launcher failed to start', err));
+  child.on('error', (err) => {
+    log.warn('[steam] launcher failed to start', err);
+    if (isWin) {
+      spawnWin32ShellStart(target ?? install.launcher.command, log);
+    }
+  });
   child.unref();
   return child;
 };

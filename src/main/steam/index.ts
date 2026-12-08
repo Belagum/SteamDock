@@ -95,17 +95,17 @@ export const loginSteamAccount = async (opts: LoginSteamOptions): Promise<LoginR
   const steamId32 = steam64ToSteam32(steamId);
 
   onProgress({ accountId: account.id, step: 'killing-steam' });
-  if (!(await shutdownSteam(install))) {
+  const closed = await shutdownSteam(install, console, 15_000, signal);
+  if (signal.aborted) return { ok: false, error: m('Вход отменён', 'Sign-in canceled') };
+  if (!closed) {
     return {
       ok: false,
       error: m(
-        'Не удалось закрыть Steam — закройте его вручную и повторите',
-        'Failed to close Steam — close it manually and try again',
+        'Не удалось закрыть Steam — нажмите Exit Steam вручную и повторите',
+        'Failed to close Steam — click Exit Steam manually and try again',
       ),
     };
   }
-
-  if (signal.aborted) return { ok: false, error: m('Вход отменён', 'Sign-in canceled') };
 
   onProgress({ accountId: account.id, step: 'writing-vdf' });
   try {
