@@ -114,11 +114,26 @@
   white-space: nowrap;
 }
 
+.guard-secret-input {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.guard-secret-input > .input {
+  min-width: 0;
+  flex: 1;
+}
+
 .guard-picker-meta {
   margin-left: auto;
   font-size: 11.5px;
   color: var(--text-secondary);
-  flex-shrink: 0;
+  min-width: 0;
+  max-width: 180px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .guard-cap-strip {
@@ -1432,6 +1447,21 @@
 
 .guard-acc-tag:hover {
   background: rgba(255, 255, 255, 0.14);
+}
+
+.guard-conf-security {
+  border-inline-start-color: var(--amber);
+}
+
+.guard-conf-details-trigger {
+  min-width: 0;
+  text-align: left;
+  cursor: pointer;
+}
+
+.guard-conf-details-trigger:focus-visible {
+  outline: 1px solid var(--indigo);
+  outline-offset: 2px;
 }
 
 .guard-conf-headline {

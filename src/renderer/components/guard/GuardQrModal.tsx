@@ -41,82 +41,101 @@ export const GuardQrModal = ({
   const [needsMobile, setNeedsMobile] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
-  const inspectUrl = useCallback(
-    async (raw: string) => {
-      const extracted = extractSteamQrUrl(raw);
-      if (!extracted) {
-        setError(
-          l(
-            'Не найдена ссылка QR Steam (формат https://s.team/q/...)',
-            'No Steam QR link found (expected https://s.team/q/...)',
-          ),
-        );
-        return;
-      }
-      setQrUrl(extracted);
-      setError(null);
-      setNeedsMobile(false);
-      setInspecting(true);
-      try {
-        const res = await window.steamDock.guard.inspectQr(entry.id, extracted);
-        if (res.ok) {
-          setSession(res.session);
-          setPersist(res.session.requestedPersistence === 'persistent');
-        } else {
-          setSession(null);
-          setError(res.error);
-          if (res.errorCode === 'NEEDS_MOBILE_SESSION' || res.errorCode === 'NO_SESSION') {
-            setNeedsMobile(true);
-          }
-        }
-      } catch (err) {
-        setError(err instanceof Error ? err.message : String(err));
-      } finally {
-        setInspecting(false);
-      }
-    },
-    [entry.id, l],
-  );
+  const inspectSeqRef = useRef(0);
+  const operationRef = useRef<'inspect' | 'submit' | null>(null);
+  const sessionRef = useRef<PendingLoginApprovalView | null>(null);
 
-  const handleImageBlob = useCallback(
-    async (blob: Blob) => {
-      setError(null);
-      setDecoding(true);
-      try {
-        const decoded = await decodeQrFromImageBlob(blob);
-        if (!decoded) {
-          setError(
-            l(
-              'QR-код на изображении не распознан. Попробуйте более чёткий скриншот области с QR.',
-              'Could not decode a QR code from this image. Try cropping closer to the QR code.',
-            ),
-          );
-          return;
-        }
-        if (!decoded.steamUrl) {
-          setError(
-            l(
-              `Распознан QR, но это не ссылка входа Steam: ${decoded.raw.slice(0, 60)}`,
-              `Decoded QR is not a Steam sign-in URL: ${decoded.raw.slice(0, 60)}`,
-            ),
-          );
-          return;
-        }
-        await inspectUrl(decoded.steamUrl);
-      } catch {
-        setError(l('Не удалось обработать изображение', 'Could not decode image file'));
-      } finally {
-        setDecoding(false);
+  useEffect(() => () => { inspectSeqRef.current++; }, []);
+
+  const beginInspection = useCallback(() => {
+    if (operationRef.current) return null;
+    operationRef.current = 'inspect';
+    sessionRef.current = null;
+    setSession(null);
+    setError(null);
+    setNeedsMobile(false);
+    return ++inspectSeqRef.current;
+  }, []);
+
+  const inspectUrl = useCallback(async (raw: string, seq: number) => {
+    const extracted = extractSteamQrUrl(raw);
+    if (!extracted) {
+      setError(l(
+        'Не найдена ссылка QR Steam (формат https://s.team/q/...)',
+        'No Steam QR link found (expected https://s.team/q/...)',
+      ));
+      return;
+    }
+    setQrUrl(extracted);
+    setInspecting(true);
+    try {
+      const res = await window.steamDock.guard.inspectQr(entry.id, extracted);
+      if (seq !== inspectSeqRef.current) return;
+      if (res.ok) {
+        sessionRef.current = res.session;
+        setSession(res.session);
+        setPersist(res.session.requestedPersistence === 'persistent');
+      } else {
+        setError(res.error);
+        setNeedsMobile(res.errorCode === 'NEEDS_MOBILE_SESSION' || res.errorCode === 'NO_SESSION');
       }
-    },
-    [inspectUrl, l],
-  );
+    } catch (err) {
+      if (seq === inspectSeqRef.current) {
+        sessionRef.current = null;
+        setSession(null);
+        setError(err instanceof Error ? err.message : String(err));
+      }
+    } finally {
+      if (seq === inspectSeqRef.current) setInspecting(false);
+    }
+  }, [entry.id, l]);
+
+  const handleInspectUrl = async () => {
+    const seq = beginInspection();
+    if (seq === null) return;
+    try {
+      await inspectUrl(qrUrl, seq);
+    } finally {
+      if (seq === inspectSeqRef.current) operationRef.current = null;
+    }
+  };
+
+  const handleImageBlob = useCallback(async (blob: Blob) => {
+    const seq = beginInspection();
+    if (seq === null) return;
+    setDecoding(true);
+    try {
+      const decoded = await decodeQrFromImageBlob(blob);
+      if (seq !== inspectSeqRef.current) return;
+      setDecoding(false);
+      if (!decoded) {
+        setError(l(
+          'QR-код на изображении не распознан. Попробуйте более чёткий скриншот области с QR.',
+          'Could not decode a QR code from this image. Try cropping closer to the QR code.',
+        ));
+      } else if (!decoded.steamUrl) {
+        setError(l('QR-код не содержит ссылку входа Steam.', 'The QR code does not contain a Steam sign-in link.'));
+      } else {
+        await inspectUrl(decoded.steamUrl, seq);
+      }
+    } catch {
+      if (seq === inspectSeqRef.current) {
+        setError(l('Не удалось обработать изображение', 'Could not decode image file'));
+      }
+    } finally {
+      if (seq === inspectSeqRef.current) {
+        setDecoding(false);
+        operationRef.current = null;
+      }
+    }
+  }, [beginInspection, inspectUrl, l]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !submitting) onClose();
+      if (e.key === 'Escape' && operationRef.current !== 'submit') onClose();
     };
     const onPaste = (e: ClipboardEvent) => {
+      if (operationRef.current) return;
       const items = e.clipboardData?.items;
       if (!items) return;
       for (const item of items) {
@@ -136,10 +155,11 @@ export const GuardQrModal = ({
       window.removeEventListener('keydown', onKey);
       window.removeEventListener('paste', onPaste);
     };
-  }, [handleImageBlob, onClose, submitting]);
+  }, [handleImageBlob, onClose]);
 
   const respond = async (approve: boolean) => {
-    if (!session || submitting) return;
+    if (!session || session !== sessionRef.current || operationRef.current) return;
+    operationRef.current = 'submit';
     setSubmitting(true);
     setError(null);
     try {
@@ -154,10 +174,13 @@ export const GuardQrModal = ({
         onApproved(approve);
       } else {
         setError(res.error);
-        setSubmitting(false);
       }
     } catch (err) {
+      sessionRef.current = null;
+      setSession(null);
       setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      operationRef.current = null;
       setSubmitting(false);
     }
   };
@@ -171,13 +194,13 @@ export const GuardQrModal = ({
         if (e.target === e.currentTarget && !submitting) onClose();
       }}
     >
-      <div className="modal" style={{ maxWidth: 460 }}>
+      <div className="modal" role="dialog" aria-modal="true" aria-labelledby="guard-qr-title" style={{ maxWidth: 460 }}>
         <div className="modal-header">
-          <h2 className="modal-title" style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+          <h2 id="guard-qr-title" className="modal-title" style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
             <QrCode size={16} style={{ color: 'var(--indigo)' }} />
             <span>{l('Подтвердить QR-вход', 'Approve QR sign-in')}</span>
           </h2>
-          <button type="button" className="icon-btn" onClick={onClose} disabled={submitting}>
+          <button type="button" className="icon-btn" onClick={onClose} disabled={submitting} aria-label={l('Закрыть', 'Close')}>
             <X size={16} />
           </button>
         </div>
@@ -189,16 +212,16 @@ export const GuardQrModal = ({
                 className={`guard-dropzone compact ${dragging ? 'is-dragging' : ''}`}
                 onDragOver={(e) => {
                   e.preventDefault();
-                  setDragging(true);
+                  if (!operationRef.current) setDragging(true);
                 }}
                 onDragLeave={() => setDragging(false)}
                 onDrop={(e) => {
                   e.preventDefault();
                   setDragging(false);
                   const file = e.dataTransfer.files?.[0];
-                  if (file) void handleImageBlob(file);
+                  if (file && !operationRef.current) void handleImageBlob(file);
                 }}
-                onClick={() => fileInputRef.current?.click()}
+                onClick={() => { if (!operationRef.current) fileInputRef.current?.click(); }}
               >
                 <input
                   ref={fileInputRef}
@@ -207,7 +230,7 @@ export const GuardQrModal = ({
                   style={{ display: 'none' }}
                   onChange={(e) => {
                     const file = e.target.files?.[0];
-                    if (file) void handleImageBlob(file);
+                    if (file && !operationRef.current) void handleImageBlob(file);
                     e.currentTarget.value = '';
                   }}
                 />
@@ -241,11 +264,12 @@ export const GuardQrModal = ({
                     id="qr-url-input"
                     className="input mono"
                     value={qrUrl}
+                    disabled={submitting || inspecting || decoding}
                     onChange={(e) => setQrUrl(e.target.value)}
                     onKeyDown={(e) => {
-                      if (e.key === 'Enter' && qrUrl.trim()) {
+                      if (e.key === 'Enter' && qrUrl.trim() && !operationRef.current) {
                         e.preventDefault();
-                        void inspectUrl(qrUrl);
+                        void handleInspectUrl();
                       }
                     }}
                     placeholder="https://s.team/q/1/..."
@@ -254,8 +278,8 @@ export const GuardQrModal = ({
                   <button
                     type="button"
                     className="btn btn-secondary"
-                    disabled={!qrUrl.trim() || inspecting || decoding}
-                    onClick={() => void inspectUrl(qrUrl)}
+                    disabled={!qrUrl.trim() || submitting || inspecting || decoding}
+                    onClick={() => void handleInspectUrl()}
                   >
                     {l('Проверить', 'Inspect')}
                   </button>

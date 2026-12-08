@@ -17,10 +17,10 @@ import {
   MOBILE_CLIENT_COOKIES,
   MOBILE_USER_AGENT,
   resolveMobileAccessToken,
-  sendUnifiedRpc,
-  withCmClient,
+  clearRevokedMobileSession,
+  guardSessionIdentityError,
 } from './guard-session';
-import { generateTokenRevokeSignature } from './mafile';
+import { generateMobileSessionSignature, generateTokenRevokeSignature } from './mafile';
 
 const AUTH_API_BASE = 'https://api.steampowered.com/IAuthenticationService';
 const QR_URL_RE = /^https?:\/\/s\.team\/q\/(\d+)\/(\d+)(\?|$)/;
@@ -140,28 +140,32 @@ const mapRawRefreshTokens = (
 };
 
 const callAuthWebApi = async (
-  method: string,
+  apiMethod: string,
   accessToken: string,
   inputJson?: Record<string, unknown>,
   signal?: AbortSignal,
+  method: 'GET' | 'POST' = 'POST',
 ): Promise<{ response: Record<string, unknown>; eresult: number; errorMessage?: string }> => {
-  const url = `${AUTH_API_BASE}/${method}/v1/?access_token=${encodeURIComponent(accessToken)}`;
+  const url = new URL(AUTH_API_BASE + '/' + apiMethod + '/v1/');
+  url.searchParams.set('access_token', accessToken);
   const form = new URLSearchParams();
-  if (inputJson && Object.keys(inputJson).length > 0) {
-    form.set('input_json', JSON.stringify(inputJson));
+  if (inputJson) {
+    (method === 'GET' ? url.searchParams : form).set('input_json', JSON.stringify(inputJson));
   }
 
-  const res = await fetch(url, {
-    method: 'POST',
+  const res = await fetch(url.toString(), {
+    method,
     headers: {
       'User-Agent': MOBILE_USER_AGENT,
       Cookie: MOBILE_CLIENT_COOKIES,
       Accept: 'application/json, text/plain, */*',
-      ...(form.size > 0
-        ? { 'Content-Type': 'application/x-www-form-urlencoded; charset=utf-8' }
-        : { 'Content-Length': '0' }),
+      ...(method === 'POST'
+        ? (form.size > 0
+            ? { 'Content-Type': 'application/x-www-form-urlencoded; charset=utf-8' }
+            : { 'Content-Length': '0' })
+        : {}),
     },
-    ...(form.size > 0 ? { body: form.toString() } : {}),
+    ...(method === 'POST' && form.size > 0 ? { body: form.toString() } : {}),
     signal: combineSignal(signal),
   });
 
@@ -210,6 +214,7 @@ export const listPendingLoginApprovals = async (
       tokenRes.value.accessToken,
       undefined,
       signal,
+      'GET',
     );
     if (res.eresult === 84) {
       return {
@@ -231,7 +236,7 @@ export const listPendingLoginApprovals = async (
     }
 
     const rawIds = Array.isArray(res.response.client_ids) ? res.response.client_ids : [];
-    const clientIds = rawIds.map((id) => String(id)).slice(0, MAX_PENDING_SESSIONS);
+    const clientIds = rawIds.map((id) => String(id)).filter(validClientId).slice(0, MAX_PENDING_SESSIONS);
     if (clientIds.length === 0) return { ok: true, items: [] };
 
     const approver = new LoginApprover(tokenRes.value.accessToken, target.guard.sharedSecret);
@@ -243,7 +248,7 @@ export const listPendingLoginApprovals = async (
         const info = await approver.getAuthSessionInfo(`https://s.team/q/1/${clientId}`);
         items.push({
           clientId,
-          version: typeof info.version === 'number' && info.version > 0 ? info.version : 1,
+          version: validQrVersion(info.version) ? info.version : 1,
           ip: info.ip || '',
           city: info.location?.city || '',
           state: info.location?.state || '',
@@ -274,12 +279,22 @@ export const listPendingLoginApprovals = async (
   }
 };
 
+const validQrVersion = (version: unknown): version is number =>
+  typeof version === 'number' && Number.isSafeInteger(version) && version > 0 && version <= 0xffff;
+
+const validClientId = (id: unknown): id is string =>
+  typeof id === 'string' && id === id.trim() && /^\d+$/.test(id) &&
+  id.replace(/^0+(?=\d)/, '').length <= 20 && BigInt(id) <= 0xffff_ffff_ffff_ffffn;
+
 export const parseSteamQrUrl = (raw: string): { version: number; clientId: string; url: string } | null => {
+  if (typeof raw !== 'string') return null;
   const trimmed = raw.trim();
   const match = trimmed.match(QR_URL_RE);
   if (!match) return null;
+  const version = Number(match[1]);
+  if (!validQrVersion(version) || !validClientId(match[2])) return null;
   return {
-    version: Number.parseInt(match[1]!, 10),
+    version,
     clientId: match[2]!,
     url: `https://s.team/q/${match[1]}/${match[2]}`,
   };
@@ -320,7 +335,7 @@ export const inspectQrLogin = async (
       ok: true,
       session: {
         clientId: parsed.clientId,
-        version: typeof info.version === 'number' && info.version > 0 ? info.version : parsed.version,
+        version: validQrVersion(info.version) ? info.version : parsed.version,
         ip: info.ip || '',
         city: info.location?.city || '',
         state: info.location?.state || '',
@@ -350,7 +365,7 @@ export const inspectQrLogin = async (
 
 export const respondLoginApproval = async (
   target: GuardTarget,
-  params: { clientId: string; version: number; approve: boolean; persist?: boolean },
+  params: { clientId: string; version?: number; approve: boolean; persist?: boolean },
   signal?: AbortSignal,
 ): Promise<{ ok: true } | { ok: false; error: string }> => {
   if (!target.guard?.sharedSecret) {
@@ -359,19 +374,30 @@ export const respondLoginApproval = async (
       error: m('К аккаунту не привязан Steam Guard', 'Steam Guard is not linked to this account'),
     };
   }
+  const { clientId } = params;
+  const version = params.version === undefined ? 1 : params.version;
+  if (!validClientId(clientId) || !validQrVersion(version) ||
+      typeof params.approve !== 'boolean' ||
+      (params.persist !== undefined && typeof params.persist !== 'boolean')) {
+    return { ok: false, error: m('Некорректный запрос входа Steam', 'Invalid Steam login request') };
+  }
   const tokenRes = await resolveMobileAccessToken(target, { signal });
   if (!tokenRes.ok) return { ok: false, error: tokenRes.error.message };
+  const { steamId, accessToken } = tokenRes.value;
+  const identityError = guardSessionIdentityError(target, steamId);
+  if (identityError) return { ok: false, error: identityError.message };
 
   try {
-    const approver = new LoginApprover(tokenRes.value.accessToken, target.guard.sharedSecret);
-    await approver.approveAuthSession({
-      qrChallengeUrl: `https://s.team/q/${params.version || 1}/${params.clientId}`,
-      approve: params.approve,
-      persistence:
-        params.persist === false
-          ? ESessionPersistence.Ephemeral
-          : ESessionPersistence.Persistent,
-    });
+    const sig = generateMobileSessionSignature(target.guard.sharedSecret, version, clientId, steamId);
+    const res = await callAuthWebApi('UpdateAuthSessionWithMobileConfirmation', accessToken, {
+      version,
+      client_id: clientId,
+      steamid: steamId,
+      signature: sig.toString('base64'),
+      confirm: params.approve,
+      persistence: params.persist === false ? 0 : 1,
+    }, signal);
+    if (res.eresult !== 1) throw new Error(res.errorMessage || 'EResult ' + res.eresult);
     return { ok: true };
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
@@ -389,46 +415,27 @@ export const listAuthorizedDevices = async (
   signal?: AbortSignal,
 ): Promise<{ ok: true; devices: AuthorizedDeviceView[] } | { ok: false; error: GuardFetchError }> => {
   const mobRes = await resolveMobileAccessToken(target, { signal });
-  if (mobRes.ok) {
-    try {
-      const api = await callAuthWebApi(
-        'EnumerateTokens',
-        mobRes.value.accessToken,
-        undefined,
-        signal,
-      );
-      if (api.eresult === 1) {
-        return { ok: true, devices: mapRawRefreshTokens(api.response) };
-      }
-      if (api.eresult === 84) {
-        return {
-          ok: false,
-          error: {
-            code: 'RATE_LIMITED',
-            message: m('Лимит запросов Steam — попробуйте позже', 'Steam rate limit — try again later'),
-          },
-        };
-      }
-    } catch {
-      // Fall through to CM session when possible.
-    }
-  }
+  if (!mobRes.ok) return mobRes;
 
-  const cmRes = await withCmClient(
-    target,
-    async (client) => {
-      const rpc = await sendUnifiedRpc(client, 'Authentication.EnumerateTokens#1', {});
-      if (rpc.eresult !== 1) {
-        throw Object.assign(new Error(rpc.errorMessage || `EResult ${rpc.eresult}`), {
-          eresult: rpc.eresult,
-        });
-      }
-      return mapRawRefreshTokens(rpc.body);
-    },
-    signal,
-  );
-  if (cmRes.ok) return { ok: true, devices: cmRes.value };
-  return { ok: false, error: cmRes.error };
+  try {
+    const api = await callAuthWebApi('EnumerateTokens', mobRes.value.accessToken, undefined, signal);
+    if (api.eresult === 1) return { ok: true, devices: mapRawRefreshTokens(api.response) };
+    return {
+      ok: false,
+      error: {
+        code: api.eresult === 84 ? 'RATE_LIMITED' : api.eresult === 15 ? 'TOKEN_EXPIRED' : 'STEAM_ERROR',
+        message: api.errorMessage || 'EResult ' + api.eresult,
+      },
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      error: {
+        code: /429/.test(String(err)) ? 'RATE_LIMITED' : 'STEAM_ERROR',
+        message: err instanceof Error ? err.message : String(err),
+      },
+    };
+  }
 };
 
 export const revokeAuthorizedDevice = async (
@@ -436,75 +443,38 @@ export const revokeAuthorizedDevice = async (
   tokenId: string,
   action: 'logout' | 'permanent',
   signal?: AbortSignal,
+  isCurrent?: boolean,
 ): Promise<{ ok: true } | { ok: false; error: string }> => {
-  if (!/^\d+$/.test(tokenId.trim())) {
+  if (!validClientId(tokenId)) {
     return { ok: false, error: m('Некорректный ID токена', 'Invalid token ID') };
   }
-  // Valve EAuthTokenRevokeAction: Logout = 0, Permanent = 1
-  const revokeAction = action === 'logout' ? 0 : 1;
-  const sigBuf = target.guard?.sharedSecret
-    ? generateTokenRevokeSignature(target.guard.sharedSecret, tokenId.trim())
-    : null;
-
-  const mobRes = await resolveMobileAccessToken(target, { signal });
-  if (mobRes.ok) {
-    const steamId = mobRes.value.steamId || target.steamId;
-    const basePayload: Record<string, unknown> = {
-      token_id: tokenId.trim(),
-      ...(steamId ? { steamid: steamId } : {}),
-      revoke_action: revokeAction,
-    };
-    try {
-      const first = await callAuthWebApi(
-        'RevokeRefreshToken',
-        mobRes.value.accessToken,
-        sigBuf ? { ...basePayload, signature: sigBuf.toString('base64') } : basePayload,
-        signal,
-      );
-      if (first.eresult === 1) return { ok: true };
-      // Retry without signature if Steam expects an unsigned own-account call.
-      if (sigBuf && (first.eresult === 8 || first.eresult === 15 || first.eresult === 24)) {
-        const second = await callAuthWebApi(
-          'RevokeRefreshToken',
-          mobRes.value.accessToken,
-          basePayload,
-          signal,
-        );
-        if (second.eresult === 1) return { ok: true };
-        return { ok: false, error: second.errorMessage || `EResult ${second.eresult}` };
-      }
-      return { ok: false, error: first.errorMessage || `EResult ${first.eresult}` };
-    } catch (err) {
-      return { ok: false, error: err instanceof Error ? err.message : String(err) };
-    }
+  if (action !== 'logout' && action !== 'permanent') {
+    return { ok: false, error: m('Некорректное действие с токеном', 'Invalid token action') };
   }
 
-  const cmRes = await withCmClient(
-    target,
-    async (client, steamId) => {
-      const basePayload: Record<string, unknown> = {
-        token_id: tokenId.trim(),
-        steamid: steamId,
-        revoke_action: revokeAction,
-      };
-      const first = await sendUnifiedRpc(
-        client,
-        'Authentication.RevokeRefreshToken#1',
-        sigBuf ? { ...basePayload, signature: sigBuf } : basePayload,
-      );
-      if (first.eresult === 1) return true;
-      if (sigBuf && (first.eresult === 8 || first.eresult === 15 || first.eresult === 24)) {
-        const second = await sendUnifiedRpc(
-          client,
-          'Authentication.RevokeRefreshToken#1',
-          basePayload,
-        );
-        if (second.eresult === 1) return true;
-        throw new Error(second.errorMessage || `EResult ${second.eresult}`);
-      }
-      throw new Error(first.errorMessage || `EResult ${first.eresult}`);
-    },
-    signal,
-  );
-  return cmRes.ok ? { ok: true } : { ok: false, error: cmRes.error.message };
+  const mobRes = await resolveMobileAccessToken(target, { signal });
+  if (!mobRes.ok) return { ok: false, error: mobRes.error.message };
+  const { steamId, accessToken, refreshToken } = mobRes.value;
+  const revokeAction = action === 'logout' ? 0 : 1;
+  const basePayload = { token_id: tokenId, steamid: steamId, revoke_action: revokeAction };
+
+  try {
+    const signature = target.guard?.sharedSecret
+      ? generateTokenRevokeSignature(target.guard.sharedSecret, tokenId).toString('base64')
+      : null;
+    let result = await callAuthWebApi(
+      'RevokeRefreshToken', accessToken,
+      signature ? { ...basePayload, signature } : basePayload, signal,
+    );
+    if (signature && [8, 15, 24].includes(result.eresult)) {
+      result = await callAuthWebApi('RevokeRefreshToken', accessToken, basePayload, signal);
+    }
+    if (result.eresult !== 1) {
+      return { ok: false, error: result.errorMessage || 'EResult ' + result.eresult };
+    }
+    await clearRevokedMobileSession(target, tokenId, isCurrent === true ? refreshToken : undefined);
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
 };

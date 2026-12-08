@@ -1,3 +1,4 @@
+import type { GuardCodesSnapshot, SteamTimeSyncInfo } from '@shared/types';
 import { useCallback, useEffect, useRef, useState } from 'react';
 
 export interface GuardClockState {
@@ -6,99 +7,132 @@ export interface GuardClockState {
   timeOffsetSec: number;
   timeSyncedAt: number | null;
   syncingTime: boolean;
+  getCurrentCode: (entryId: string) => string | null;
   refreshCodes: () => Promise<void>;
   syncTime: () => Promise<{ ok: boolean; offsetSec: number; error?: string }>;
 }
 
-const computeSlot = (offsetSec: number): { epochSlot: number; remainingSeconds: number } => {
+const EMPTY_CODES: Record<string, string> = {};
+const RETRY_DELAY_MS = 2_000;
+
+const computeSlot = (offsetSec: number) => {
   const unixSec = Math.floor(Date.now() / 1000) + offsetSec;
-  const epochSlot = Math.floor(unixSec / 30);
-  const mod = ((unixSec % 30) + 30) % 30;
-  return { epochSlot, remainingSeconds: 30 - mod };
+  return {
+    epochSlot: Math.floor(unixSec / 30),
+    remainingSeconds: 30 - (((unixSec % 30) + 30) % 30),
+  };
 };
 
-/**
- * Shared 30-second Steam Guard ticker.
- * Calls `guard.codesSnapshot()` once per 30s epoch (plus on mount/focus/list change/time sync),
- * updating only the local countdown between rotations so IPC stays flat at any account count.
- */
 export const useGuardClock = (activeCount: number): GuardClockState => {
-  const [codes, setCodes] = useState<Record<string, string>>({});
+  const [snapshot, setSnapshot] = useState<GuardCodesSnapshot | null>(null);
   const [timeOffsetSec, setTimeOffsetSec] = useState(0);
   const [timeSyncedAt, setTimeSyncedAt] = useState<number | null>(null);
-  const [remainingSeconds, setRemainingSeconds] = useState(() => computeSlot(0).remainingSeconds);
+  const [tick, setTick] = useState(() => computeSlot(0));
   const [syncingTime, setSyncingTime] = useState(false);
 
   const offsetRef = useRef(0);
-  const lastSlotRef = useRef<number | null>(null);
+  const snapshotRef = useRef<GuardCodesSnapshot | null>(null);
+  const codesSlotRef = useRef<number | null>(null);
+  const lastAttempt = useRef<{ slot: number; retryAt: number } | null>(null);
+  const requestSeq = useRef(0);
+  const pendingRequest = useRef<number | null>(null);
+
+  const updateClock = useCallback((offsetSec: number, syncedAt: number | null) => {
+    offsetRef.current = offsetSec;
+    setTimeOffsetSec(offsetSec);
+    setTimeSyncedAt(syncedAt);
+    setTick(computeSlot(offsetSec));
+  }, []);
 
   const refreshCodes = useCallback(async () => {
-    if (activeCount === 0) {
-      setCodes({});
-      return;
-    }
+    if (activeCount === 0) return;
+    const seq = ++requestSeq.current;
+    const slot = computeSlot(offsetRef.current).epochSlot;
+    pendingRequest.current = seq;
+    lastAttempt.current = { slot, retryAt: Date.now() + RETRY_DELAY_MS };
     try {
       const snap = await window.steamDock.guard.codesSnapshot();
-      offsetRef.current = snap.timeOffsetSec;
-      lastSlotRef.current = snap.epochSlot;
-      setCodes(snap.codes);
-      setTimeOffsetSec(snap.timeOffsetSec);
-      setTimeSyncedAt(snap.timeSyncedAt);
-      setRemainingSeconds(snap.remainingSeconds);
+      if (requestSeq.current !== seq) return;
+      snapshotRef.current = snap;
+      codesSlotRef.current = snap.epochSlot;
+      setSnapshot(snap);
+      updateClock(snap.timeOffsetSec, snap.timeSyncedAt);
     } catch {
-      // Keep last known snapshot on transient IPC failure
+      if (requestSeq.current === seq) {
+        lastAttempt.current = { slot, retryAt: Date.now() + RETRY_DELAY_MS };
+      }
+    } finally {
+      if (pendingRequest.current === seq) pendingRequest.current = null;
     }
-  }, [activeCount]);
+  }, [activeCount, updateClock]);
+
+  const applyTimeSync = useCallback((info: SteamTimeSyncInfo) => {
+    if (!info.ok) return;
+    updateClock(info.offsetSec, info.syncedAt);
+    return refreshCodes();
+  }, [refreshCodes, updateClock]);
 
   useEffect(() => {
+    const offTimeSynced = window.steamDock.guard.onTimeSynced((info) => { void applyTimeSync(info); });
     if (activeCount === 0) {
-      setCodes({});
-      lastSlotRef.current = null;
-      return;
+      snapshotRef.current = null;
+      codesSlotRef.current = null;
+      lastAttempt.current = null;
+      setSnapshot(null);
+      return offTimeSynced;
     }
 
     void refreshCodes();
 
-    const tick = () => {
-      const { epochSlot, remainingSeconds: rem } = computeSlot(offsetRef.current);
-      setRemainingSeconds(rem);
-      if (lastSlotRef.current !== null && epochSlot !== lastSlotRef.current) {
-        lastSlotRef.current = epochSlot;
+    let timer: ReturnType<typeof setTimeout>;
+    const updateTick = () => {
+      const current = computeSlot(offsetRef.current);
+      setTick((prev) => prev.epochSlot === current.epochSlot &&
+        prev.remainingSeconds === current.remainingSeconds ? prev : current);
+      const attempt = lastAttempt.current;
+      if (current.epochSlot !== codesSlotRef.current && pendingRequest.current === null &&
+        (!attempt || current.epochSlot !== attempt.slot || Date.now() >= attempt.retryAt)) {
         void refreshCodes();
       }
+      timer = setTimeout(updateTick, 1000 - (Date.now() % 1000));
     };
+    updateTick();
 
-    const timer = setInterval(tick, 500);
     const onFocus = () => void refreshCodes();
     window.addEventListener('focus', onFocus);
     return () => {
-      clearInterval(timer);
+      requestSeq.current++;
+      pendingRequest.current = null;
+      clearTimeout(timer);
+      offTimeSynced();
       window.removeEventListener('focus', onFocus);
     };
-  }, [activeCount, refreshCodes]);
+  }, [activeCount, applyTimeSync, refreshCodes]);
 
   const syncTime = useCallback(async () => {
     setSyncingTime(true);
     try {
       const res = await window.steamDock.guard.syncTime();
-      offsetRef.current = res.offsetSec;
-      setTimeOffsetSec(res.offsetSec);
-      setTimeSyncedAt(res.syncedAt);
-      if (activeCount > 0) {
-        await refreshCodes();
-      }
+      await applyTimeSync(res);
       return { ok: res.ok, offsetSec: res.offsetSec, error: res.error };
     } finally {
       setSyncingTime(false);
     }
-  }, [activeCount, refreshCodes]);
+  }, [applyTimeSync]);
 
+  const getCurrentCode = useCallback((entryId: string) => {
+    if (activeCount === 0 || computeSlot(offsetRef.current).epochSlot !== codesSlotRef.current) return null;
+    return snapshotRef.current?.codes[entryId] ?? null;
+  }, [activeCount]);
+
+  const currentSlot = computeSlot(timeOffsetSec).epochSlot;
   return {
-    codes,
-    remainingSeconds,
+    codes: activeCount > 0 && snapshot?.epochSlot === currentSlot ? snapshot.codes : EMPTY_CODES,
+    remainingSeconds: tick.remainingSeconds,
     timeOffsetSec,
     timeSyncedAt,
     syncingTime,
+    getCurrentCode,
     refreshCodes,
     syncTime,
   };

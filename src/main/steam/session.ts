@@ -226,6 +226,18 @@ export const acquireRefreshToken = async (params: AcquireTokenParams): Promise<S
     }
     finish(failed(msg));
   };
+  // steam-session 1.9.4 awaits this outside its poll error handler.
+  const refreshAccessToken = session.refreshAccessToken.bind(session);
+  session.refreshAccessToken = async () => {
+    try {
+      await refreshAccessToken();
+    } catch (err) {
+      if (settled) return;
+      if (session.refreshToken && session.steamID) onAuthenticated();
+      else onError(err);
+    }
+  };
+
   const onAbort = () => finish(canceled);
   const cancelPolling = () => {
     try {

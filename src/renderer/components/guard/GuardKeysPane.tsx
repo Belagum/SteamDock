@@ -16,7 +16,7 @@ import {
   Unlink,
   Upload,
 } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { useI18n } from '../../i18n';
 import { formatDateTime } from './guardAvatar';
 
@@ -78,6 +78,12 @@ export const GuardKeysPane = ({
   const [metaLabel, setMetaLabel] = useState(entry.label);
   const [metaNote, setMetaNote] = useState(entry.note);
   const [copiedField, setCopiedField] = useState<string | null>(null);
+  const entryIdRef = useRef<string | null>(null);
+
+  useLayoutEffect(() => {
+    entryIdRef.current = entry.id;
+    return () => { entryIdRef.current = null; };
+  }, [entry.id]);
 
   useEffect(() => {
     setRcode(null);
@@ -90,11 +96,31 @@ export const GuardKeysPane = ({
     setMetaNote(entry.note);
   }, [entry.id, entry.label, entry.note]);
 
-  const copyValue = (key: string, val: string, label: string) => {
-    void window.steamDock.copyText(val);
-    setCopiedField(key);
-    setTimeout(() => setCopiedField((c) => (c === key ? null : c)), 1300);
-    onToast('ok', l(`${label} скопирован`, `Copied ${label}`));
+  const copyValue = async (key: string, val: string, label: string) => {
+    if (entryIdRef.current !== entry.id) return;
+    try {
+      await window.steamDock.copyText(val, 30_000);
+      if (entryIdRef.current !== entry.id) return;
+      setCopiedField(key);
+      setTimeout(() => setCopiedField((c) => (c === key ? null : c)), 1300);
+      onToast('ok', l(`${label} скопирован`, `Copied ${label}`));
+    } catch (err) {
+      if (entryIdRef.current === entry.id) onToast('err', err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const readSecret = async (field: 'revocationCode' | 'uri') => {
+    try {
+      const secret = await window.steamDock.guard.revealSecret(entry.id, field);
+      if (entryIdRef.current !== entry.id) return null;
+      if (!secret) {
+        onToast('err', l('Секрет отсутствует в maFile', 'Secret not found in maFile'));
+      }
+      return secret;
+    } catch (err) {
+      if (entryIdRef.current === entry.id) onToast('err', err instanceof Error ? err.message : String(err));
+      return null;
+    }
   };
 
   const revealRcode = async () => {
@@ -102,20 +128,16 @@ export const GuardKeysPane = ({
       setRcodeVisible(false);
       return;
     }
-    const secret = rcode ?? (await window.steamDock.guard.revealSecret(entry.id, 'revocationCode'));
-    if (!secret) {
-      onToast('err', l('R-код отсутствует в maFile', 'Revocation code not found in maFile'));
-      return;
-    }
+    const secret = rcode ?? await readSecret('revocationCode');
+    if (!secret || entryIdRef.current !== entry.id) return;
     setRcode(secret);
     setRcodeVisible(true);
   };
 
   const copyRcode = async () => {
-    const secret = rcode ?? (await window.steamDock.guard.revealSecret(entry.id, 'revocationCode'));
-    if (!secret) return;
-    setRcode(secret);
-    copyValue('rcode', secret, l('R-код', 'R-code'));
+    const secret = rcode ?? await readSecret('revocationCode');
+    if (!secret || entryIdRef.current !== entry.id) return;
+    await copyValue('rcode', secret, l('R-код', 'R-code'));
   };
 
   const revealUri = async () => {
@@ -123,8 +145,8 @@ export const GuardKeysPane = ({
       setUriVisible(false);
       return;
     }
-    const secret = uri ?? (await window.steamDock.guard.revealSecret(entry.id, 'uri'));
-    if (!secret) return;
+    const secret = uri ?? await readSecret('uri');
+    if (!secret || entryIdRef.current !== entry.id) return;
     setUri(secret);
     setUriVisible(true);
   };
@@ -283,7 +305,7 @@ export const GuardKeysPane = ({
                   : l('Подключить MobileApp', 'Connect MobileApp')}
               </span>
             </button>
-            {entry.capabilities.hasMobileSession && entry.tokenPlatform !== 'mobile' && (
+            {entry.capabilities.hasCachedMobileSession && (
               <button
                 type="button"
                 className="icon-btn"
@@ -351,7 +373,8 @@ export const GuardKeysPane = ({
                 <button
                   type="button"
                   className="icon-btn"
-                  onClick={() => copyValue('uri', uri, 'otpauth URI')}
+                  onClick={() => void copyValue('uri', uri, 'otpauth URI')}
+                  aria-label={l('Скопировать otpauth URI', 'Copy otpauth URI')}
                 >
                   <Copy size={12.5} />
                 </button>

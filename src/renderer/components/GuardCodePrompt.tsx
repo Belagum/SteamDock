@@ -1,6 +1,6 @@
 import type { GuardPromptRequest } from '@shared/types';
 import { Shield, X } from 'lucide-react';
-import { type FormEvent, useState } from 'react';
+import { type FormEvent, useEffect, useState } from 'react';
 import { useI18n } from '../i18n';
 
 interface GuardCodePromptProps {
@@ -13,6 +13,16 @@ export const GuardCodePrompt = ({ request, onSubmit, onCancel }: GuardCodePrompt
   const { l } = useI18n();
   const [code, setCode] = useState('');
 
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      e.stopPropagation();
+      onCancel();
+    };
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
+  }, [onCancel]);
+
   const handleSubmit = (e: FormEvent) => {
     e.preventDefault();
     const cleaned = code.trim().toUpperCase();
@@ -21,14 +31,14 @@ export const GuardCodePrompt = ({ request, onSubmit, onCancel }: GuardCodePrompt
   };
 
   return (
-    <div className="modal-backdrop">
-      <form className="modal" style={{ maxWidth: 380 }} onSubmit={handleSubmit}>
+    <div className="modal-backdrop guard-code-prompt">
+      <form className="modal" role="dialog" aria-modal="true" aria-labelledby="steam-guard-code-title" style={{ maxWidth: 380 }} onSubmit={handleSubmit}>
         <div className="modal-header">
-          <h2 className="modal-title" style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+          <h2 id="steam-guard-code-title" className="modal-title" style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
             <Shield size={16} style={{ color: 'var(--indigo)' }} />
             <span>{l('Код Steam Guard', 'Steam Guard code')}</span>
           </h2>
-          <button type="button" className="icon-btn" onClick={onCancel}>
+          <button type="button" className="icon-btn" onClick={onCancel} aria-label={l('Отмена', 'Cancel')}>
             <X size={16} />
           </button>
         </div>

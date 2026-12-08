@@ -3,19 +3,20 @@ import { basename, join } from 'node:path';
 import type {
   GuardCodesSnapshot,
   GuardEntryConfirmationsResult,
+  GuardMafileExportResult,
   GuardRefreshProgressEvent,
   MafileImportRequestItem,
   PickedMafileItem,
 } from '@shared/types';
-import { type BrowserWindow, dialog, ipcMain } from 'electron';
+import { type BrowserWindow, dialog } from 'electron';
 import { getMainLanguage, m } from '../i18n';
+import { mainWindowIpcHandler } from '../ipc';
 import {
   getAllGuardTargets,
   getSettings,
   importMafiles,
   listGuardEntries,
   promoteStandaloneGuard,
-  saveGuardForEntry,
   updateStandaloneGuardMeta,
 } from '../store';
 import {
@@ -34,13 +35,19 @@ import {
 import {
   beginAddAuthenticator,
   beginRemoveOrTransferChallenge,
+  cancelPendingAuthenticator,
   finalizeAddAuthenticator,
+  findGuardRecovery,
   finishRemoveOrTransferChallenge,
+  getGuardRecovery,
   queryTwoFactorStatus,
   removeAuthenticatorByRevocationCode,
+  retryGuardRecovery,
   sendAuthenticatorActivationEmail,
+  unlinkGuardLocally,
 } from './guard-lifecycle';
 import {
+  clearVolatileMobileToken,
   connectMobileSessionWithPassword,
   connectMobileSessionWithToken,
   disconnectMobileSession,
@@ -52,7 +59,6 @@ import { scanPcSteamAccounts } from './local-scanner';
 import {
   formatMafileJson,
   generateSteamGuardCode,
-  getCachedTimeOffsetSec,
   getGuardEpochInfo,
   getTimeSyncInfo,
   previewGuardInput,
@@ -68,7 +74,8 @@ export interface GuardIpcContext {
     accountId: string;
     login: string;
     kind: 'totp' | 'email';
-  }) => Promise<string | null>;
+  }, operation: AbortSignal) => Promise<string | null>;
+  dismissGuardPrompts: (operation: AbortSignal) => void;
 }
 
 const sanitizeFilename = (raw: string): string => {
@@ -142,9 +149,28 @@ const fetchEntryConfirmationsAndLogins = async (
   };
 };
 
+const invalidRequest = () => m('Некорректные параметры запроса', 'Invalid request arguments');
+const isEntryId = (id: unknown): id is string => typeof id === 'string' && id.length > 0;
+const isConfirmationKey = (item: unknown): item is { id: string; nonce: string } =>
+  Boolean(item && typeof item === 'object' && 'id' in item && isEntryId(item.id) &&
+    'nonce' in item && isEntryId(item.nonce));
+
 export const registerGuardIpc = (ctx: GuardIpcContext): void => {
+  const handle = mainWindowIpcHandler(ctx.getWindow);
+  let initialTimeSync: Promise<void> | null = null;
+  let connectGeneration = 0;
   let activeRefreshAbort: AbortController | null = null;
   let activeConnectAbort: AbortController | null = null;
+
+  const cancelConnect = () => {
+    connectGeneration++;
+    const controller = activeConnectAbort;
+    activeConnectAbort = null;
+    if (controller) {
+      controller.abort();
+      ctx.dismissGuardPrompts(controller.signal);
+    }
+  };
 
   const sendRefreshProgress = (evt: GuardRefreshProgressEvent) => {
     const win = ctx.getWindow();
@@ -153,7 +179,7 @@ export const registerGuardIpc = (ctx: GuardIpcContext): void => {
     }
   };
 
-  ipcMain.handle('guard:list', async () => {
+  handle('guard:list', async () => {
     const [entries, settings] = await Promise.all([listGuardEntries(), getSettings()]);
     const scanned = await scanPcSteamAccounts(settings.steamPath).catch(() => []);
     if (scanned.length === 0) return entries;
@@ -175,13 +201,16 @@ export const registerGuardIpc = (ctx: GuardIpcContext): void => {
     });
   });
 
-  ipcMain.handle('guard:codes-snapshot', async (): Promise<GuardCodesSnapshot> => {
-    const syncInfo = getTimeSyncInfo();
-    // Kick off non-blocking initial time sync in background on first call.
-    if (syncInfo.syncedAt === null) {
-      void syncSteamTimeOffset(false);
+  handle('guard:codes-snapshot', async (): Promise<GuardCodesSnapshot> => {
+    const { offsetSec, syncedAt } = getTimeSyncInfo();
+    if (syncedAt === null && !initialTimeSync) {
+      initialTimeSync = syncSteamTimeOffset(false).then((result) => {
+        const window = ctx.getWindow();
+        if (result.ok && window && !window.isDestroyed()) {
+          window.webContents.send('guard:time-synced', result);
+        }
+      }).finally(() => { initialTimeSync = null; });
     }
-    const offsetSec = getCachedTimeOffsetSec();
     const nowMs = Date.now();
     const { epochSlot, remainingSeconds } = getGuardEpochInfo(nowMs, offsetSec);
     const targets = await getAllGuardTargets();
@@ -199,15 +228,15 @@ export const registerGuardIpc = (ctx: GuardIpcContext): void => {
       remainingSeconds,
       epochSlot,
       timeOffsetSec: offsetSec,
-      timeSyncedAt: getTimeSyncInfo().syncedAt,
+      timeSyncedAt: syncedAt,
     };
   });
 
-  ipcMain.handle('guard:sync-time', () => syncSteamTimeOffset(true));
+  handle('guard:sync-time', () => syncSteamTimeOffset(true));
 
-  ipcMain.handle('guard:preview', (_e, raw: string) => previewGuardInput(String(raw ?? '')));
+  handle('guard:preview', (_e, raw: string) => previewGuardInput(String(raw ?? '')));
 
-  ipcMain.handle(
+  handle(
     'guard:pick-files',
     async (_e, opts?: { multi?: boolean }): Promise<{ canceled: boolean; files: PickedMafileItem[]; errors: string[] }> => {
       const win = ctx.getWindow();
@@ -248,16 +277,17 @@ export const registerGuardIpc = (ctx: GuardIpcContext): void => {
     },
   );
 
-  ipcMain.handle('guard:import', async (_e, items: MafileImportRequestItem[]) => {
+  handle('guard:import', async (_e, items: MafileImportRequestItem[]) => {
     const safeItems = Array.isArray(items) ? items : [];
     const result = await importMafiles(safeItems);
     for (const id of result.entryIds) {
+      clearVolatileMobileToken(id);
       invalidateGuardSession(id);
     }
     return result;
   });
 
-  ipcMain.handle(
+  handle(
     'guard:export-one',
     async (
       _e,
@@ -291,7 +321,40 @@ export const registerGuardIpc = (ctx: GuardIpcContext): void => {
     },
   );
 
-  ipcMain.handle(
+  handle('guard:find-recovery', (_e, entryId: string) =>
+    isEntryId(entryId) ? findGuardRecovery(entryId) : null);
+
+  handle('guard:export-recovery', async (
+    _e, recoveryToken: string,
+  ): Promise<GuardMafileExportResult> => {
+    const window = ctx.getWindow();
+    if (!window) return { ok: false, canceled: true };
+    const recovery = typeof recoveryToken === 'string' ? getGuardRecovery(recoveryToken) : undefined;
+    if (!recovery) return { ok: false, error: m('Резервная запись не найдена', 'Recovery entry not found') };
+    const { target, guard } = recovery;
+    const base = sanitizeFilename(guard.steamId || target.login || target.label);
+    const saved = await dialog.showSaveDialog(window, {
+      title: m('Сохранить резервный maFile', 'Save recovery maFile'),
+      defaultPath: base + '_recovery.maFile',
+      filters: [{ name: 'Steam Guard (.maFile)', extensions: ['maFile'] }],
+    });
+    if (saved.canceled || !saved.filePath) return { ok: false, canceled: true };
+    try {
+      await fs.writeFile(saved.filePath, formatMafileJson(guard, { includeSession: false }), {
+        encoding: 'utf8', mode: 0o600,
+      });
+      return { ok: true, path: saved.filePath };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  });
+
+  handle('guard:retry-recovery-save', (_e, recoveryToken: string) => {
+    if (typeof recoveryToken !== 'string') return { ok: false, error: invalidRequest() };
+    return retryGuardRecovery(recoveryToken);
+  });
+
+  handle(
     'guard:export-all',
     async (
       _e,
@@ -310,39 +373,42 @@ export const registerGuardIpc = (ctx: GuardIpcContext): void => {
       if (picked.canceled || !picked.filePaths[0]) return { ok: false, canceled: true };
 
       const dir = picked.filePaths[0];
-      const used = new Set<string>();
       let count = 0;
       try {
         for (const t of targets) {
           if (!t.guard) continue;
           const base = sanitizeFilename(t.steamId || t.login || t.label);
-          let candidate = `${base}.maFile`;
-          let suffix = 2;
-          while (used.has(candidate.toLowerCase())) {
-            candidate = `${base}_${suffix++}.maFile`;
-          }
-          used.add(candidate.toLowerCase());
           const json = formatMafileJson(t.guard, {
             includeSession: Boolean(req?.includeSession),
             fallbackLogin: t.login,
             fallbackSteamId: t.steamId,
           });
-          await fs.writeFile(join(dir, candidate), json, { encoding: 'utf8', mode: 0o600 });
+          for (let suffix = 1; ; suffix++) {
+            const candidate = base + (suffix === 1 ? '' : '_' + suffix) + '.maFile';
+            try {
+              await fs.writeFile(join(dir, candidate), json, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+              break;
+            } catch (err) {
+              if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
+            }
+          }
           count++;
         }
         return { ok: true, count, dir };
       } catch (err) {
-        return { ok: false, error: err instanceof Error ? err.message : String(err) };
+        return { ok: false, count, dir, error: err instanceof Error ? err.message : String(err) };
       }
     },
   );
 
-  ipcMain.handle(
+  handle(
     'guard:reveal-secret',
     async (
       _e,
       req: { entryId: string; field: 'revocationCode' | 'uri' },
     ): Promise<string | null> => {
+      if (!req || !isEntryId(req.entryId) ||
+          (req.field !== 'revocationCode' && req.field !== 'uri')) return null;
       const target = await resolveGuardTarget(req.entryId);
       if (!target?.guard) return null;
       return req.field === 'revocationCode'
@@ -351,33 +417,42 @@ export const registerGuardIpc = (ctx: GuardIpcContext): void => {
     },
   );
 
-  ipcMain.handle(
+  handle(
     'guard:update-standalone',
     (_e, req: { id: string; label?: string; note?: string }) =>
       updateStandaloneGuardMeta(req.id, { label: req.label, note: req.note }),
   );
 
-  ipcMain.handle(
+  handle(
     'guard:promote-standalone',
     async (
       _e,
       req: { id: string; login: string; secret: string; label?: string; note?: string },
     ) => {
       const res = await promoteStandaloneGuard(req.id, req);
-      if (res.ok) invalidateGuardSession(req.id);
+      if (res.ok) {
+      clearVolatileMobileToken(req.id);
+      invalidateGuardSession(req.id);
+    }
       return res;
     },
   );
 
-  ipcMain.handle('guard:unlink-local', async (_e, entryId: string): Promise<void> => {
-    invalidateGuardSession(entryId);
-    await saveGuardForEntry(entryId, null);
+  handle('guard:unlink-local', async (_e, entryId: string): Promise<void> => {
+    const target = await resolveGuardTarget(entryId);
+    if (!target) return;
+    const result = await unlinkGuardLocally(target);
+    if (!result.ok) throw new Error(result.error);
   });
 
-  ipcMain.handle(
+  handle(
     'guard:connect-session-password',
     async (_e, req: { entryId: string; login?: string; password: string }) => {
-      activeConnectAbort?.abort();
+      if (!req || !isEntryId(req.entryId) || typeof req.password !== 'string' ||
+          (req.login !== undefined && typeof req.login !== 'string')) {
+        return { ok: false, error: invalidRequest() };
+      }
+      cancelConnect();
       const controller = new AbortController();
       activeConnectAbort = controller;
       try {
@@ -388,35 +463,40 @@ export const registerGuardIpc = (ctx: GuardIpcContext): void => {
           entryId: req.entryId,
           login,
           password: req.password,
-          askGuardCode: (kind) => ctx.askGuardCode({ accountId: target.id, login, kind }),
+          askGuardCode: (kind) =>
+            ctx.askGuardCode({ accountId: target.id, login, kind }, controller.signal),
           signal: controller.signal,
         });
       } finally {
+        ctx.dismissGuardPrompts(controller.signal);
         if (activeConnectAbort === controller) activeConnectAbort = null;
       }
     },
   );
 
-  ipcMain.handle('guard:cancel-connect', () => {
-    activeConnectAbort?.abort();
-    activeConnectAbort = null;
-  });
+  handle('guard:cancel-connect', cancelConnect);
 
-  ipcMain.handle(
+  handle(
     'guard:connect-session-token',
-    (_e, req: { entryId: string; token: string }) =>
-      connectMobileSessionWithToken(req.entryId, req.token),
+    (_e, req: { entryId: string; token: string }) => {
+      if (!req || !isEntryId(req.entryId) || typeof req.token !== 'string') {
+        return { ok: false, error: invalidRequest() };
+      }
+      cancelConnect();
+      const generation = connectGeneration;
+      return connectMobileSessionWithToken(req.entryId, req.token, () => connectGeneration === generation);
+    },
   );
 
-  ipcMain.handle('guard:disconnect-session', (_e, entryId: string) =>
+  handle('guard:disconnect-session', (_e, entryId: string) =>
     disconnectMobileSession(entryId),
   );
 
-  ipcMain.handle('guard:fetch-confirmations', (_e, entryId: string) =>
+  handle('guard:fetch-confirmations', (_e, entryId: string) =>
     fetchEntryConfirmationsAndLogins(entryId),
   );
 
-  ipcMain.handle(
+  handle(
     'guard:fetch-all-confirmations',
     async (): Promise<{
       results: GuardEntryConfirmationsResult[];
@@ -465,12 +545,12 @@ export const registerGuardIpc = (ctx: GuardIpcContext): void => {
     },
   );
 
-  ipcMain.handle('guard:cancel-refresh', () => {
+  handle('guard:cancel-refresh', () => {
     activeRefreshAbort?.abort();
     activeRefreshAbort = null;
   });
 
-  ipcMain.handle(
+  handle(
     'guard:confirmation-details',
     async (_e, req: { entryId: string; confirmationId: string }) => {
       const target = await resolveGuardTarget(req.entryId);
@@ -479,12 +559,16 @@ export const registerGuardIpc = (ctx: GuardIpcContext): void => {
     },
   );
 
-  ipcMain.handle(
+  handle(
     'guard:respond-confirmation',
     async (
       _e,
       req: { entryId: string; id: string; nonce: string; op: 'allow' | 'cancel' },
     ) => {
+      if (!req || !isEntryId(req.entryId) || !isConfirmationKey(req) ||
+          (req.op !== 'allow' && req.op !== 'cancel')) {
+        return { ok: false, error: invalidRequest() };
+      }
       const target = await resolveGuardTarget(req.entryId);
       if (!target) return { ok: false, error: m('Запись не найдена', 'Entry not found') };
       return respondConfirmation(
@@ -496,7 +580,7 @@ export const registerGuardIpc = (ctx: GuardIpcContext): void => {
     },
   );
 
-  ipcMain.handle(
+  handle(
     'guard:respond-confirmations-batch',
     async (
       _e,
@@ -506,6 +590,10 @@ export const registerGuardIpc = (ctx: GuardIpcContext): void => {
         op: 'allow' | 'cancel';
       },
     ) => {
+      if (!req || !isEntryId(req.entryId) || !Array.isArray(req.items) ||
+          !req.items.every(isConfirmationKey) || (req.op !== 'allow' && req.op !== 'cancel')) {
+        return { ok: false, processed: 0, error: invalidRequest() };
+      }
       const target = await resolveGuardTarget(req.entryId);
       if (!target) {
         return { ok: false, processed: 0, error: m('Запись не найдена', 'Entry not found') };
@@ -514,7 +602,7 @@ export const registerGuardIpc = (ctx: GuardIpcContext): void => {
     },
   );
 
-  ipcMain.handle(
+  handle(
     'guard:inspect-qr',
     async (_e, req: { entryId: string; qrUrl: string }) => {
       const target = await resolveGuardTarget(req.entryId);
@@ -523,25 +611,26 @@ export const registerGuardIpc = (ctx: GuardIpcContext): void => {
     },
   );
 
-  ipcMain.handle(
+  handle(
     'guard:respond-login-approval',
     async (
       _e,
       req: {
         entryId: string;
         clientId: string;
-        version: number;
+        version?: number;
         approve: boolean;
         persist?: boolean;
       },
     ) => {
+      if (!req || !isEntryId(req.entryId)) return { ok: false, error: invalidRequest() };
       const target = await resolveGuardTarget(req.entryId);
       if (!target) return { ok: false, error: m('Запись не найдена', 'Entry not found') };
       return respondLoginApproval(target, req);
     },
   );
 
-  ipcMain.handle('guard:devices', async (_e, entryId: string) => {
+  handle('guard:devices', async (_e, entryId: string) => {
     const target = await resolveGuardTarget(entryId);
     if (!target) {
       return {
@@ -552,16 +641,20 @@ export const registerGuardIpc = (ctx: GuardIpcContext): void => {
     return listAuthorizedDevices(target);
   });
 
-  ipcMain.handle(
+  handle(
     'guard:revoke-device',
-    async (_e, req: { entryId: string; tokenId: string; action: 'logout' | 'permanent' }) => {
+    async (_e, req: { entryId: string; tokenId: string; action: 'logout' | 'permanent'; isCurrent?: boolean }) => {
+      if (!req || !isEntryId(req.entryId) || (req.action !== 'logout' && req.action !== 'permanent') ||
+          (req.isCurrent !== undefined && typeof req.isCurrent !== 'boolean')) {
+        return { ok: false, error: invalidRequest() };
+      }
       const target = await resolveGuardTarget(req.entryId);
       if (!target) return { ok: false, error: m('Запись не найдена', 'Entry not found') };
-      return revokeAuthorizedDevice(target, req.tokenId, req.action);
+      return revokeAuthorizedDevice(target, req.tokenId, req.action, undefined, req.isCurrent);
     },
   );
 
-  ipcMain.handle('guard:status', async (_e, entryId: string) => {
+  handle('guard:status', async (_e, entryId: string) => {
     const target = await resolveGuardTarget(entryId);
     if (!target) {
       return {
@@ -572,19 +665,19 @@ export const registerGuardIpc = (ctx: GuardIpcContext): void => {
     return queryTwoFactorStatus(target);
   });
 
-  ipcMain.handle('guard:lifecycle-add-start', async (_e, entryId: string) => {
+  handle('guard:lifecycle-add-start', async (_e, entryId: string) => {
     const target = await resolveGuardTarget(entryId);
     if (!target) return { ok: false, error: m('Запись не найдена', 'Entry not found') };
     return beginAddAuthenticator(target);
   });
 
-  ipcMain.handle('guard:lifecycle-send-email', async (_e, entryId: string) => {
+  handle('guard:lifecycle-send-email', async (_e, entryId: string) => {
     const target = await resolveGuardTarget(entryId);
     if (!target) return { ok: false, error: m('Запись не найдена', 'Entry not found') };
     return sendAuthenticatorActivationEmail(target);
   });
 
-  ipcMain.handle(
+  handle(
     'guard:lifecycle-add-finalize',
     async (_e, req: { entryId: string; activationCode: string; validateSmsCode?: boolean }) => {
       const target = await resolveGuardTarget(req.entryId);
@@ -595,37 +688,47 @@ export const registerGuardIpc = (ctx: GuardIpcContext): void => {
     },
   );
 
-  ipcMain.handle('guard:lifecycle-add-cancel-pending', async (_e, entryId: string) => {
+  handle('guard:lifecycle-add-cancel-pending', async (
+    _e, req: string | { entryId: string; force?: boolean },
+  ) => {
+    const entryId = typeof req === 'string' ? req : req?.entryId;
+    if (!isEntryId(entryId)) return { ok: false, reason: 'STATUS_UNKNOWN', error: invalidRequest() };
     const target = await resolveGuardTarget(entryId);
-    if (!target?.guard?.pendingFinalize) return;
-    invalidateGuardSession(entryId);
-    await saveGuardForEntry(entryId, null);
+    return target ? cancelPendingAuthenticator(target, typeof req === 'object' && req.force === true) : { ok: true };
   });
 
-  ipcMain.handle(
+  handle(
     'guard:lifecycle-remove-rcode',
     async (
       _e,
       req: {
         entryId: string;
-        revocationCode: string;
+        revocationCode?: string;
+        useStoredRevocationCode?: boolean;
         targetScheme: 'email' | 'none';
         removeAllCookies: boolean;
       },
     ) => {
+      if (!req || !isEntryId(req.entryId) ||
+          (req.targetScheme !== 'email' && req.targetScheme !== 'none') ||
+          typeof req.removeAllCookies !== 'boolean' ||
+          (req.useStoredRevocationCode !== undefined && typeof req.useStoredRevocationCode !== 'boolean') ||
+          (req.useStoredRevocationCode !== true && typeof req.revocationCode !== 'string')) {
+        return { ok: false, error: invalidRequest() };
+      }
       const target = await resolveGuardTarget(req.entryId);
       if (!target) return { ok: false, error: m('Запись не найдена', 'Entry not found') };
       return removeAuthenticatorByRevocationCode(target, req);
     },
   );
 
-  ipcMain.handle('guard:lifecycle-challenge-start', async (_e, entryId: string) => {
+  handle('guard:lifecycle-challenge-start', async (_e, entryId: string) => {
     const target = await resolveGuardTarget(entryId);
     if (!target) return { ok: false, error: m('Запись не найдена', 'Entry not found') };
     return beginRemoveOrTransferChallenge(target);
   });
 
-  ipcMain.handle(
+  handle(
     'guard:lifecycle-challenge-continue',
     async (_e, req: { entryId: string; smsCode: string; generateNewToken: boolean }) => {
       const target = await resolveGuardTarget(req.entryId);

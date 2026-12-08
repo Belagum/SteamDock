@@ -2026,6 +2026,7 @@ button.ban-badge:active:not(:disabled) {
 
 /* Modal overlay + real exit animation */
 .modal-backdrop {
+  -webkit-app-region: no-drag;
   position: fixed;
   inset: 0;
   background: rgba(5, 5, 7, 0.7);
@@ -2037,9 +2038,12 @@ button.ban-badge:active:not(:disabled) {
   animation: backdrop-in 180ms var(--ease-out) both;
 }
 
+.modal-backdrop.guard-code-prompt {
+  z-index: 160;
+}
+
 .modal-backdrop.closing {
   animation: backdrop-out 140ms ease-in forwards;
-  pointer-events: none;
 }
 
 .modal {

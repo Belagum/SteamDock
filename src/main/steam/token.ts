@@ -15,6 +15,8 @@ export interface ParsedSteamToken {
 export interface InspectedSteamJwt {
   steamId: string | null;
   aud: string[];
+  iss: string | null;
+  jti: string | null;
   /** Expiration unix timestamp in milliseconds, if present. */
   expMs: number | null;
   isRefresh: boolean;
@@ -54,9 +56,9 @@ export const inspectSteamJwt = (jwt: string): InspectedSteamJwt | null => {
 
   const rawAud = payload.aud;
   const aud = Array.isArray(rawAud)
-    ? rawAud.filter((v): v is string => typeof v === 'string').map((v) => v.toLowerCase())
+    ? rawAud.filter((v): v is string => typeof v === 'string')
     : typeof rawAud === 'string'
-      ? [rawAud.toLowerCase()]
+      ? [rawAud]
       : [];
 
   const expMs =
@@ -68,7 +70,16 @@ export const inspectSteamJwt = (jwt: string): InspectedSteamJwt | null => {
   else if (aud.includes('client')) platform = 'client';
   else if (aud.includes('web')) platform = 'web';
 
-  return { steamId, aud, expMs, isRefresh, platform };
+  return {
+    steamId, aud, expMs, isRefresh, platform,
+    iss: typeof payload.iss === 'string' ? payload.iss : null,
+    jti: typeof payload.jti === 'string' ? payload.jti : null,
+  };
+};
+
+export const isCmClientRefreshToken = (jwt: string): boolean => {
+  const info = inspectSteamJwt(jwt);
+  return info?.iss === 'steam' && info.isRefresh && info.aud.includes('client');
 };
 
 const isValidJwtHeader = (jwt: string): boolean => {

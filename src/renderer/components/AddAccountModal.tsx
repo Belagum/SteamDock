@@ -3,6 +3,8 @@ import { Check, FileKey2, FolderOpen, Shield, X } from 'lucide-react';
 import { type FormEvent, useCallback, useEffect, useMemo, useState } from 'react';
 import { useI18n } from '../i18n';
 import { MafilePickerField } from './MafilePickerField';
+import { type LocalMafile, identifyMafiles, mergeMafiles } from './mafileInput';
+import { useMafilePreview } from './useMafilePreview';
 
 type Tab = 'token' | 'password' | 'bulk';
 
@@ -61,18 +63,22 @@ export const AddAccountModal = ({
   const { l } = useI18n();
   const [tab, setTab] = useState<Tab>(editing ? editing.authKind : initialTab);
   const [label, setLabel] = useState(editing?.label ?? '');
-  const [login, setLogin] = useState(editing?.login ?? initialLogin);
+  const [login, setLogin] = useState<string | null>(editing?.login ?? (initialLogin || null));
   const [secret, setSecret] = useState('');
   const [guard, setGuard] = useState('');
+  const [guardFileName, setGuardFileName] = useState<string | null>(null);
   const [clearGuard, setClearGuard] = useState(false);
   const [autoLinkStandalone, setAutoLinkStandalone] = useState(true);
   const [note, setNote] = useState(editing?.note ?? '');
   const [bulkText, setBulkText] = useState('');
-  const [bulkMafiles, setBulkMafiles] = useState<PickedMafileItem[]>([]);
+  const [bulkMafiles, setBulkMafiles] = useState<LocalMafile[]>([]);
   const [importUnmatchedStandalone, setImportUnmatchedStandalone] = useState(true);
   const [busy, setBusy] = useState(false);
   const [closing, setClosing] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const { info: guardPreview, setPreview: setGuardPreview } = useMafilePreview(guard, setError);
+  const suggestedLogin = guardPreview?.valid ? guardPreview.accountName : null;
+  const displayLogin = login ?? suggestedLogin ?? '';
 
   const requestClose = useCallback(() => {
     if (busy || closing) return;
@@ -104,54 +110,50 @@ export const AddAccountModal = ({
       const bySid = standaloneGuards.find((g) => g.steamId === effectiveSteamId);
       if (bySid) return bySid;
     }
-    const lower = login.trim().toLowerCase();
+    const lower = displayLogin.trim().toLowerCase();
     if (!lower) return null;
     return standaloneGuards.find((g) => g.login.trim().toLowerCase() === lower) ?? null;
-  }, [guard, editing, clearGuard, standaloneGuards, effectiveSteamId, login]);
+  }, [guard, editing, clearGuard, standaloneGuards, effectiveSteamId, displayLogin]);
 
   const handleTokenChange = (value: string) => {
     setSecret(value);
     const parsed = decodeSteamIdPreview(value);
-    if (parsed.login && !login.trim()) {
+    if (parsed.login && !displayLogin.trim()) {
       setLogin(parsed.login);
     }
   };
 
-  const handleDetectedGuardName = useCallback((name: string) => {
-    setLogin((prev) => (prev.trim() ? prev : name));
-  }, []);
-
   const pickBulkMafiles = async () => {
-    const res = await window.steamDock.guard.pickFiles({ multi: true });
-    if (res.canceled) return;
-    if (res.files.length > 0) {
-      setBulkMafiles((prev) => {
-        const seen = new Set(prev.map((f) => f.name.toLowerCase()));
-        return [...prev, ...res.files.filter((f) => !seen.has(f.name.toLowerCase()))];
-      });
+    try {
+      const res = await window.steamDock.guard.pickFiles({ multi: true });
+      if (res.canceled) return;
+      const incoming = identifyMafiles(res.files);
+      setBulkMafiles((prev) => mergeMafiles(prev, incoming));
+      if (res.errors.length > 0) setError(res.errors[0]!);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
     }
-    if (res.errors.length > 0) setError(res.errors[0]!);
   };
 
   const handleBulkDrop = async (e: React.DragEvent) => {
     const files = [...(e.dataTransfer.files ?? [])];
     if (files.length === 0) return;
     e.preventDefault();
-    const added: PickedMafileItem[] = [];
-    for (const file of files) {
-      if (file.size > 512 * 1024) continue;
-      const content = await file.text().catch(() => '');
-      if (!content.trim()) continue;
-      const preview = await window.steamDock.guard.preview(content);
-      if (preview.valid) {
-        added.push({ name: file.name, content, preview });
+    if (busy) return;
+
+    try {
+      const added: PickedMafileItem[] = [];
+      for (const file of files) {
+        if (file.size > 512 * 1024) continue;
+        const content = await file.text().catch(() => '');
+        if (!content.trim()) continue;
+        const preview = await window.steamDock.guard.preview(content);
+        if (preview.valid) added.push({ name: file.name, content, preview });
       }
-    }
-    if (added.length > 0) {
-      setBulkMafiles((prev) => {
-        const seen = new Set(prev.map((f) => f.name.toLowerCase()));
-        return [...prev, ...added.filter((f) => !seen.has(f.name.toLowerCase()))];
-      });
+      const incoming = identifyMafiles(added);
+      setBulkMafiles((prev) => mergeMafiles(prev, incoming));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
     }
   };
 
@@ -213,12 +215,20 @@ export const AddAccountModal = ({
         return;
       }
 
+      const rawGuard = guard.trim();
+      const preview = rawGuard ? guardPreview ?? await window.steamDock.guard.preview(rawGuard) : null;
+      if ((rawGuard || guardFileName !== null) && !preview?.valid) {
+        setError(l('Некорректный секрет Steam Guard', 'Invalid Steam Guard secret'));
+        setBusy(false);
+        return;
+      }
+
       const res = await window.steamDock.accounts.upsert({
         id: editing?.id,
         label: label.trim() || undefined,
-        login: login.trim(),
+        login: (login ?? preview?.accountName ?? '').trim(),
         secret: secret.trim(),
-        guard: guard.trim() || undefined,
+        guard: rawGuard || undefined,
         clearGuard,
         linkStandaloneGuardId:
           matchedStandalone && autoLinkStandalone
@@ -239,11 +249,16 @@ export const AddAccountModal = ({
         ? l(' (привязан maFile из Guard)', ' (linked maFile from Guard)')
         : '';
 
-      onSaved(
-        editing
-          ? l('Изменения сохранены', 'Changes saved') + linkedNote
-          : l(`Аккаунт ${res.account.label} добавлен`, `Added ${res.account.label}`) + linkedNote,
-      );
+      const preservedNote = res.preservedOldGuardAsStandalone
+        ? l(
+            ' Прежний .maFile сохранён как отдельная запись в Guard.',
+            ' The previous .maFile was preserved as a standalone entry in Guard.',
+          )
+        : '';
+
+      onSaved((editing
+        ? l('Изменения сохранены', 'Changes saved')
+        : l(`Аккаунт ${res.account.label} добавлен`, `Added ${res.account.label}`)) + linkedNote + preservedNote);
     } catch (err) {
       setError(err instanceof Error ? err.message : l('Неизвестная ошибка', 'Unknown error'));
       setBusy(false);
@@ -279,6 +294,7 @@ export const AddAccountModal = ({
             <button
               type="button"
               role="tab"
+              disabled={busy}
               aria-selected={tab === 'token'}
               className={`modal-tab ${tab === 'token' ? 'active' : ''}`}
               onClick={() => {
@@ -291,6 +307,7 @@ export const AddAccountModal = ({
             <button
               type="button"
               role="tab"
+              disabled={busy}
               aria-selected={tab === 'password'}
               className={`modal-tab ${tab === 'password' ? 'active' : ''}`}
               onClick={() => {
@@ -303,6 +320,7 @@ export const AddAccountModal = ({
             <button
               type="button"
               role="tab"
+              disabled={busy}
               aria-selected={tab === 'bulk'}
               className={`modal-tab ${tab === 'bulk' ? 'active' : ''}`}
               onClick={() => {
@@ -361,6 +379,14 @@ export const AddAccountModal = ({
 
                 {bulkMafiles.length > 0 && (
                   <div className="guard-bulk-files">
+                    {bulkMafiles.some((file) => file.preview.sessionTokenMismatch) && (
+                      <span className="guard-picker-warn" role="status">
+                        {l(
+                          'Некоторые .maFile содержат токен сессии другого аккаунта Steam.',
+                          'Some .maFile files contain a session token for a different Steam account.',
+                        )}
+                      </span>
+                    )}
                     <div className="guard-bulk-files-head">
                       <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
                         <FileKey2 size={13} style={{ color: 'var(--ok)' }} />
@@ -381,13 +407,13 @@ export const AddAccountModal = ({
                     </div>
                     <div className="guard-bulk-chips">
                       {bulkMafiles.slice(0, 8).map((f) => (
-                        <span key={f.name} className="guard-cap-chip">
+                        <span key={f.id} className="guard-cap-chip">
                           <span>{f.preview.accountName || f.name}</span>
                           <button
                             type="button"
                             className="guard-chip-x"
                             onClick={() =>
-                              setBulkMafiles((prev) => prev.filter((x) => x.name !== f.name))
+                              setBulkMafiles((prev) => prev.filter((x) => x.id !== f.id))
                             }
                             aria-label={l('Убрать', 'Remove')}
                           >
@@ -424,7 +450,8 @@ export const AddAccountModal = ({
                   <input
                     id="acc-login"
                     className="input"
-                    value={login}
+                    value={displayLogin}
+                    disabled={busy}
                     onChange={(e) => setLogin(e.target.value)}
                     placeholder={l('например, player_one', 'e.g. player_one')}
                     autoComplete="off"
@@ -490,13 +517,19 @@ export const AddAccountModal = ({
 
                 <MafilePickerField
                   value={guard}
-                  onChange={(next) => setGuard(next)}
+                  fileName={guardFileName}
+                  preview={guardPreview}
+                  disabled={busy}
+                  onChange={(next, fileName, info) => {
+                    setGuard(next);
+                    setGuardFileName(fileName);
+                    setGuardPreview(info ? { raw: next.trim(), info } : null);
+                  }}
                   existingCapabilities={editing?.guardCapabilities ?? null}
                   clearExisting={clearGuard}
                   onClearExisting={setClearGuard}
-                  expectedLogin={login}
+                  expectedLogin={displayLogin}
                   expectedSteamId={effectiveSteamId}
-                  onDetectedAccountName={handleDetectedGuardName}
                   compact
                 />
 

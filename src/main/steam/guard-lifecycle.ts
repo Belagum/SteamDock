@@ -1,23 +1,30 @@
+import { randomUUID } from 'node:crypto';
 import type {
   AddAuthenticatorStartResult,
+  CancelPendingAuthenticatorResult,
   GuardFetchError,
   RemoveAuthenticatorResult,
   TransferChallengeResult,
   TwoFactorStatusView,
 } from '@shared/types';
 import { m } from '../i18n';
-import { type GuardTarget, saveGuardForEntry } from '../store';
+import {
+  type GuardTarget, assertVaultWritable, getGuardTarget, saveGuardForEntry,
+  steamIdMismatch, steamIdMismatchMessage,
+} from '../store';
 import {
   MOBILE_CLIENT_COOKIES,
   MOBILE_USER_AGENT,
   clearVolatileMobileToken,
   getVolatileMobileToken,
+  guardSessionIdentityError,
   invalidateGuardSession,
   resolveMobileAccessToken,
   sendUnifiedRpc,
   withCmClient,
 } from './guard-session';
 import type { StoredGuardData } from './index';
+import { inspectSteamJwt } from './token';
 import {
   deriveDeviceId,
   generateSteamGuardCode,
@@ -27,6 +34,102 @@ import {
 
 const TWOFACTOR_API_BASE = 'https://api.steampowered.com/ITwoFactorService';
 const HTTP_TIMEOUT_MS = 15_000;
+const CM_TWO_FACTOR_METHODS = new Set([
+  'AddAuthenticator', 'FinalizeAddAuthenticator', 'SendEmail', 'RemoveAuthenticator',
+]);
+
+const lifecycleLocks = new Set<string>();
+const operationInProgress = () =>
+  m('Операция с аутентификатором уже выполняется', 'An authenticator operation is already in progress');
+
+const withLifecycleLock = <Args extends [GuardTarget, ...unknown[]], Result>(
+  run: (...args: Args) => Promise<Result>,
+  busy: () => Result,
+) => async (...args: Args): Promise<Result> => {
+  const id = args[0].id;
+  if (lifecycleLocks.has(id)) return busy();
+  lifecycleLocks.add(id);
+  try {
+    return await run(...args);
+  } finally {
+    lifecycleLocks.delete(id);
+  }
+};
+
+const busyResult = () => ({ ok: false as const, error: operationInProgress() });
+const errorMessage = (err: unknown) => err instanceof Error ? err.message : String(err);
+
+interface RecoveryGuard {
+  target: GuardTarget;
+  guard: StoredGuardData;
+}
+
+const recoveryGuards = new Map<string, RecoveryGuard>();
+export const getGuardRecovery = (recoveryToken: string): RecoveryGuard | undefined =>
+  recoveryGuards.get(recoveryToken);
+
+export const findGuardRecovery = (entryId: string) => {
+  for (const [recoveryToken, item] of [...recoveryGuards].reverse()) {
+    if (item.target.id === entryId) {
+      return {
+        recoveryToken,
+        revocationCode: item.guard.revocationCode,
+        pendingFinalize: Boolean(item.guard.pendingFinalize),
+      };
+    }
+  }
+  return null;
+};
+
+const saveIssuedGuard = async (target: GuardTarget, guard: StoredGuardData): Promise<string> => {
+  const savedId = await saveGuardForEntry(target.id, guard, guard.steamId, {
+    label: target.label, login: target.login, expected: target,
+  });
+  clearVolatileMobileToken(target.id);
+  invalidateGuardSession(target.id);
+  if (savedId !== target.id) invalidateGuardSession(savedId);
+  return savedId;
+};
+
+const recoverIssuedGuard = (target: GuardTarget, guard: StoredGuardData, err: unknown) => {
+  const recoveryToken = randomUUID();
+  recoveryGuards.set(recoveryToken, { target, guard });
+  return {
+    ok: false as const,
+    persistError: true as const,
+    revocationCode: guard.revocationCode,
+    recoveryAvailable: true as const,
+    recoveryToken,
+    error: m('Steam выдал ключи, но не удалось сохранить аутентификатор. Экспортируйте резервный maFile или повторите сохранение.',
+      'Steam issued the secrets, but the authenticator could not be saved. Export a backup maFile or retry saving.') +
+      ' ' + errorMessage(err),
+  };
+};
+
+export const retryGuardRecovery = async (
+  recoveryToken: string,
+): Promise<{ ok: true; entryId: string } | { ok: false; error: string }> => {
+  const recovery = getGuardRecovery(recoveryToken);
+  if (!recovery) return { ok: false, error: m('Резервная запись не найдена', 'Recovery entry not found') };
+  const save = withLifecycleLock(async (target: GuardTarget) => {
+    try {
+      if (steamIdMismatch(target.steamId, recovery.guard.steamId)) throw new Error(steamIdMismatchMessage());
+      const entryId = await saveIssuedGuard(target, recovery.guard);
+      recoveryGuards.delete(recoveryToken);
+      return { ok: true as const, entryId };
+    } catch (err) {
+      return { ok: false as const, error: errorMessage(err) };
+    }
+  }, busyResult);
+  return save(recovery.target);
+};
+
+const mobileTokenForGuard = async (target: GuardTarget, steamId: string): Promise<string | null> => {
+  // Retain a token freshly acquired during the RPC as well as a previously stored token.
+  const stored = await getGuardTarget(target.id).catch(() => null);
+  const token = getVolatileMobileToken(target.id) ?? stored?.guard?.mobileRefreshToken;
+  return token && !steamIdMismatch(steamId, inspectSteamJwt(token)?.steamId) ? token : null;
+};
 
 const combineSignal = (signal?: AbortSignal): AbortSignal => {
   const timeout = AbortSignal.timeout(HTTP_TIMEOUT_MS);
@@ -133,7 +236,9 @@ const callTwoFactorRpc = async (
 ): Promise<TwoFactorRpcOutcome> => {
   const mobRes = await resolveMobileAccessToken(target, { signal });
   if (mobRes.ok) {
-    const steamId = mobRes.value.steamId || target.steamId || '';
+    const { steamId } = mobRes.value;
+    const identityError = guardSessionIdentityError(target, steamId);
+    if (identityError) return { ok: false, error: identityError };
     try {
       const api = await callTwoFactorWebApi(
         method,
@@ -188,6 +293,8 @@ const callTwoFactorRpc = async (
       };
     }
   }
+
+  if (!CM_TWO_FACTOR_METHODS.has(method)) return mobRes;
 
   // Fallback to SteamClient CM connection (e.g. account added with client refresh token).
   const cmRes = await withCmClient(
@@ -281,13 +388,20 @@ export const queryTwoFactorStatus = async (
   if (!res.ok) return { ok: false, error: res.error };
 
   const b = res.body;
+  const state = toNum(b.state);
+  if (state === null || !Number.isSafeInteger(state) || state < 0) {
+    return {
+      ok: false,
+      error: { code: 'STEAM_ERROR', message: m('Steam не вернул статус аутентификатора', 'Steam did not return authenticator status') },
+    };
+  }
   const timeCreated = toNum(b.time_created);
   const timeTransferred = toNum(b.time_transferred);
 
   return {
     ok: true,
     status: {
-      state: toNum(b.state) ?? 0,
+      state,
       inactivationReason: toNum(b.inactivation_reason) ?? 0,
       authenticatorType: toNum(b.authenticator_type) ?? 0,
       authenticatorAllowed: Boolean(b.authenticator_allowed),
@@ -304,10 +418,15 @@ export const queryTwoFactorStatus = async (
   };
 };
 
-export const beginAddAuthenticator = async (
+export const beginAddAuthenticator = withLifecycleLock(async (
   target: GuardTarget,
   signal?: AbortSignal,
 ): Promise<AddAuthenticatorStartResult> => {
+  try {
+    await assertVaultWritable();
+  } catch (err) {
+    return { ok: false, error: errorMessage(err) };
+  }
   const sync = await syncSteamTimeOffset(false);
   const nowSec = Math.floor(Date.now() / 1000) + sync.offsetSec;
   let usedDeviceId = '';
@@ -352,8 +471,7 @@ export const beginAddAuthenticator = async (
 
   const revocationCode = toStr(b.revocation_code);
   const accountName = toStr(b.account_name) ?? target.login;
-  const cachedMobileToken =
-    target.guard?.mobileRefreshToken ?? getVolatileMobileToken(target.id) ?? null;
+  const cachedMobileToken = await mobileTokenForGuard(target, res.steamId);
 
   const pendingGuard: StoredGuardData = {
     sharedSecret,
@@ -373,12 +491,12 @@ export const beginAddAuthenticator = async (
     addedAt: Date.now(),
   };
 
-  // Persist IMMEDIATELY so R-code and secrets are never lost if the app closes before finalization.
-  const savedId = await saveGuardForEntry(target.id, pendingGuard, res.steamId || target.steamId, {
-    label: target.label,
-    login: target.login,
-  });
-  clearVolatileMobileToken(target.id);
+  let savedId: string;
+  try {
+    savedId = await saveIssuedGuard(target, pendingGuard);
+  } catch (err) {
+    return recoverIssuedGuard(target, pendingGuard, err);
+  }
 
   return {
     ok: true,
@@ -389,9 +507,9 @@ export const beginAddAuthenticator = async (
     steamId: res.steamId || target.steamId,
     entryId: savedId,
   };
-};
+}, busyResult);
 
-export const sendAuthenticatorActivationEmail = async (
+export const sendAuthenticatorActivationEmail = withLifecycleLock(async (
   target: GuardTarget,
   signal?: AbortSignal,
 ): Promise<{ ok: true } | { ok: false; error: string }> => {
@@ -406,9 +524,9 @@ export const sendAuthenticatorActivationEmail = async (
     signal,
   );
   return res.ok ? { ok: true } : { ok: false, error: res.error.message };
-};
+}, busyResult);
 
-export const finalizeAddAuthenticator = async (
+export const finalizeAddAuthenticator = withLifecycleLock(async (
   target: GuardTarget,
   activationCode: string,
   opts?: { validateSmsCode?: boolean },
@@ -422,7 +540,7 @@ export const finalizeAddAuthenticator = async (
     };
   }
   const guard = target.guard;
-  if (!guard?.sharedSecret) {
+  if (!guard?.pendingFinalize) {
     return {
       ok: false,
       error: m('Нет незавершённой привязки Guard', 'No pending Guard enrollment found'),
@@ -430,15 +548,22 @@ export const finalizeAddAuthenticator = async (
   }
 
   const sync = await syncSteamTimeOffset(true);
-  let diff = sync.offsetSec;
-  let attemptsLeft = 30;
+  let clockOffset = sync.offsetSec;
+  let slotShift = 0;
+  const triedCodes = new Set<string>();
 
-  while (attemptsLeft > 0) {
+  for (let attempt = 0; attempt < 30; attempt++) {
     if (signal?.aborted) {
       return { ok: false, error: m('Операция отменена', 'Canceled') };
     }
-    const localSec = Math.floor(Date.now() / 1000);
-    const totpCode = generateSteamGuardCode(guard.sharedSecret, Date.now(), diff);
+    const nowMs = Date.now();
+    const offset = clockOffset + slotShift;
+    const totpCode = generateSteamGuardCode(guard.sharedSecret, nowMs, offset);
+    if (triedCodes.has(totpCode)) {
+      slotShift += 30;
+      continue;
+    }
+    triedCodes.add(totpCode);
 
     const res = await callTwoFactorRpc(
       target,
@@ -446,7 +571,7 @@ export const finalizeAddAuthenticator = async (
       (steamId) => ({
         steamid: steamId,
         authenticator_code: totpCode,
-        authenticator_time: localSec + diff,
+        authenticator_time: Math.floor(nowMs / 1000) + offset,
         activation_code: cleanCode,
         ...(opts?.validateSmsCode !== false ? { validate_sms_code: true } : {}),
       }),
@@ -460,7 +585,7 @@ export const finalizeAddAuthenticator = async (
     const b = res.body;
     const serverTime = toNum(b.server_time);
     if (serverTime && serverTime > 0) {
-      diff = serverTime - Math.floor(Date.now() / 1000);
+      clockOffset = serverTime - Math.floor(Date.now() / 1000);
     }
 
     const status = toNum(b.status) ?? 0;
@@ -474,9 +599,8 @@ export const finalizeAddAuthenticator = async (
         ),
       };
     }
-    if (status === 88) {
-      attemptsLeft--;
-      diff += 30;
+    if (status === 88 || b.want_more) {
+      slotShift += 30;
       continue;
     }
     if (!b.success) {
@@ -489,17 +613,17 @@ export const finalizeAddAuthenticator = async (
         ),
       };
     }
-    if (b.want_more) {
-      attemptsLeft--;
-      diff += 30;
-      continue;
-    }
-
     // Success! Flip pendingFinalize off while preserving all secrets.
     const finalized: StoredGuardData = { ...guard };
     delete finalized.pendingFinalize;
     finalized.status = 1;
-    await saveGuardForEntry(target.id, finalized, res.steamId || target.steamId);
+    finalized.steamId = res.steamId;
+    finalized.mobileRefreshToken = await mobileTokenForGuard(target, res.steamId);
+    try {
+      await saveIssuedGuard(target, finalized);
+    } catch (err) {
+      return { ok: false, error: errorMessage(err) };
+    }
     return { ok: true };
   }
 
@@ -510,18 +634,20 @@ export const finalizeAddAuthenticator = async (
       'Failed to finalize after 30 attempts — check system clock sync',
     ),
   };
-};
+}, busyResult);
 
-export const removeAuthenticatorByRevocationCode = async (
+export const removeAuthenticatorByRevocationCode = withLifecycleLock(async (
   target: GuardTarget,
   opts: {
-    revocationCode: string;
+    revocationCode?: string;
+    useStoredRevocationCode?: boolean;
     targetScheme: 'email' | 'none';
     removeAllCookies: boolean;
   },
   signal?: AbortSignal,
 ): Promise<RemoveAuthenticatorResult> => {
-  const code = opts.revocationCode.trim().toUpperCase();
+  const code = (opts.useStoredRevocationCode === true ? target.guard?.revocationCode : opts.revocationCode)
+    ?.trim().toUpperCase();
   if (!code) {
     return {
       ok: false,
@@ -572,11 +698,12 @@ export const removeAuthenticatorByRevocationCode = async (
   }
 
   invalidateGuardSession(target.id);
-  await saveGuardForEntry(target.id, null);
+  await saveGuardForEntry(target.id, null, res.steamId, { expected: target });
+  clearVolatileMobileToken(target.id);
   return { ok: true, revocationAttemptsRemaining: remaining };
-};
+}, busyResult);
 
-export const beginRemoveOrTransferChallenge = async (
+export const beginRemoveOrTransferChallenge = withLifecycleLock(async (
   target: GuardTarget,
   signal?: AbortSignal,
 ): Promise<{ ok: true } | { ok: false; error: string; errorCode?: GuardFetchError['code'] }> => {
@@ -599,9 +726,9 @@ export const beginRemoveOrTransferChallenge = async (
     };
   }
   return { ok: true };
-};
+}, busyResult);
 
-export const finishRemoveOrTransferChallenge = async (
+export const finishRemoveOrTransferChallenge = withLifecycleLock(async (
   target: GuardTarget,
   opts: { smsCode: string; generateNewToken: boolean },
   signal?: AbortSignal,
@@ -611,6 +738,11 @@ export const finishRemoveOrTransferChallenge = async (
     return { ok: false, error: m('Введите код из SMS', 'Enter the SMS code') };
   }
 
+  try {
+    await assertVaultWritable();
+  } catch (err) {
+    return { ok: false, error: errorMessage(err) };
+  }
   const res = await callTwoFactorRpc(
     target,
     'RemoveAuthenticatorViaChallengeContinue',
@@ -636,15 +768,15 @@ export const finishRemoveOrTransferChallenge = async (
     };
   }
 
-  if (!opts.generateNewToken) {
-    invalidateGuardSession(target.id);
-    await saveGuardForEntry(target.id, null);
-    return { ok: true, entryId: target.id };
-  }
-
   const rep = res.body.replacement_token as Record<string, unknown> | undefined;
   const sharedSecret = rep ? toBase64Secret(rep.shared_secret) : null;
   if (!rep || !sharedSecret) {
+    if (!opts.generateNewToken) {
+      invalidateGuardSession(target.id);
+      await saveGuardForEntry(target.id, null, res.steamId, { expected: target });
+      clearVolatileMobileToken(target.id);
+      return { ok: true, entryId: target.id };
+    }
     return {
       ok: false,
       error: m(
@@ -654,10 +786,9 @@ export const finishRemoveOrTransferChallenge = async (
     };
   }
 
-  const steamId = toStr(rep.steamid) ?? res.steamId ?? target.steamId;
+  const steamId = toStr(rep.steamid) ?? res.steamId;
   const revocationCode = toStr(rep.revocation_code);
-  const cachedMobileToken =
-    target.guard?.mobileRefreshToken ?? getVolatileMobileToken(target.id) ?? null;
+  const cachedMobileToken = await mobileTokenForGuard(target, steamId);
 
   const replacementGuard: StoredGuardData = {
     sharedSecret,
@@ -677,11 +808,13 @@ export const finishRemoveOrTransferChallenge = async (
   };
 
   invalidateGuardSession(target.id);
-  const savedId = await saveGuardForEntry(target.id, replacementGuard, steamId, {
-    label: target.label,
-    login: target.login,
-  });
-  clearVolatileMobileToken(target.id);
+  let savedId: string;
+  try {
+    if (steamIdMismatch(res.steamId, steamId)) throw new Error(steamIdMismatchMessage());
+    savedId = await saveIssuedGuard(target, replacementGuard);
+  } catch (err) {
+    return recoverIssuedGuard(target, replacementGuard, err);
+  }
 
   return {
     ok: true,
@@ -689,4 +822,48 @@ export const finishRemoveOrTransferChallenge = async (
     steamId,
     entryId: savedId,
   };
-};
+}, busyResult);
+
+export const cancelPendingAuthenticator = withLifecycleLock(async (
+  target: GuardTarget,
+  force: boolean,
+): Promise<CancelPendingAuthenticatorResult> => {
+  if (!target.guard?.pendingFinalize) return { ok: true };
+  if (!force) {
+    const status = await queryTwoFactorStatus(target);
+    if (!status.ok) return { ok: false, reason: 'STATUS_UNKNOWN', error: status.error.message };
+    if (status.status.state === 1) {
+      return {
+        ok: false, reason: 'ACTIVE_ON_STEAM',
+        error: m('Аутентификатор уже включён в Steam. Сохраните maFile и R-код.',
+          'The authenticator is already active on Steam. Save the maFile and R-code.'),
+      };
+    }
+    if (status.status.state !== 0) {
+      return {
+        ok: false, reason: 'STATUS_UNKNOWN',
+        error: m('Не удалось подтвердить, что аутентификатор отключён', 'Could not verify that the authenticator is inactive'),
+      };
+    }
+  }
+  try {
+    await saveGuardForEntry(target.id, null, target.steamId, { expected: target });
+    invalidateGuardSession(target.id);
+    clearVolatileMobileToken(target.id);
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, reason: 'STATUS_UNKNOWN', error: errorMessage(err) };
+  }
+}, () => ({ ...busyResult(), reason: 'STATUS_UNKNOWN' as const }));
+
+const unlinkInactiveGuard = withLifecycleLock(async (
+  target: GuardTarget,
+): Promise<{ ok: true } | { ok: false; error: string }> => {
+  await saveGuardForEntry(target.id, null, target.steamId, { expected: target });
+  invalidateGuardSession(target.id);
+  clearVolatileMobileToken(target.id);
+  return { ok: true };
+}, busyResult);
+
+export const unlinkGuardLocally = (target: GuardTarget) =>
+  target.guard?.pendingFinalize ? cancelPendingAuthenticator(target, false) : unlinkInactiveGuard(target);

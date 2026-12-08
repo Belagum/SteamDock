@@ -5,6 +5,7 @@ import { useI18n } from '../i18n';
 import { Tooltip } from './Tooltip';
 
 interface TitleBarProps {
+  inert: boolean;
   mode: AppMode;
   showCheckAll: boolean;
   bulkCheck: { scope: AppMode; completed: number; total: number } | null;
@@ -21,6 +22,7 @@ interface TitleBarProps {
 }
 
 export const TitleBar = ({
+  inert,
   mode,
   showCheckAll,
   bulkCheck,
@@ -44,7 +46,7 @@ export const TitleBar = ({
   }, []);
 
   return (
-    <header className="titlebar">
+    <header className="titlebar" inert={inert}>
       <div className="brand">
         <div className="brand-mark" aria-hidden="true">
           <svg width="13" height="13" viewBox="0 0 16 16" fill="none">

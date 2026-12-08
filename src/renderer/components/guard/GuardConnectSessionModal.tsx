@@ -1,5 +1,5 @@
 import { Loader2, Smartphone, X } from 'lucide-react';
-import { type FormEvent, useEffect, useState } from 'react';
+import { type FormEvent, useEffect, useRef, useState } from 'react';
 import { useI18n } from '../../i18n';
 
 interface GuardConnectSessionModalProps {
@@ -37,53 +37,68 @@ export const GuardConnectSessionModal = ({
     return () => window.removeEventListener('keydown', onKey);
   }, [busy, onClose]);
 
-  const handleCancel = () => {
-    if (busy) {
-      void window.steamDock.guard.cancelConnect();
-      setBusy(false);
-    } else {
+  const submitSeqRef = useRef(0);
+  const submittingRef = useRef(false);
+  const cancelingRef = useRef(false);
+  const [canceling, setCanceling] = useState(false);
+
+  useEffect(() => () => { submitSeqRef.current++; }, []);
+
+  const handleCancel = async () => {
+    if (cancelingRef.current) return;
+    if (!submittingRef.current) {
       onClose();
+      return;
+    }
+    cancelingRef.current = true;
+    setCanceling(true);
+    const seq = ++submitSeqRef.current;
+    try {
+      await window.steamDock.guard.cancelConnect();
+      if (submitSeqRef.current === seq) onClose();
+    } catch (err) {
+      if (submitSeqRef.current === seq) {
+        setError(err instanceof Error ? err.message : String(err));
+        cancelingRef.current = false;
+        setCanceling(false);
+      }
     }
   };
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
-    if (busy) return;
+    if (submittingRef.current || cancelingRef.current) return;
+    const seq = ++submitSeqRef.current;
+    submittingRef.current = true;
     setError(null);
     setBusy(true);
     try {
-      if (tab === 'password') {
-        const res = await window.steamDock.guard.connectSessionPassword({
-          entryId,
-          login: login.trim(),
-          password,
-        });
-        if (!res.ok) {
-          setError(res.error);
-          setBusy(false);
-          return;
-        }
-        onConnected(l('Мобильная сессия Steam подключена', 'Steam mobile session connected'));
-        return;
-      }
-
-      const res = await window.steamDock.guard.connectSessionToken(entryId, token.trim());
+      const res = tab === 'password'
+        ? await window.steamDock.guard.connectSessionPassword({ entryId, login: login.trim(), password })
+        : await window.steamDock.guard.connectSessionToken(entryId, token.trim());
+      if (seq !== submitSeqRef.current) return;
       if (!res.ok) {
         setError(res.error);
-        setBusy(false);
         return;
       }
-      onConnected(
-        res.platform === 'mobile'
-          ? l('Мобильная сессия (MobileApp) подключена', 'MobileApp session connected')
-          : l(
-              `Токен (${res.platform}) сохранён для веб-подтверждений`,
-              `Token (${res.platform}) saved for web confirmations`,
-            ),
+      const message = 'platform' in res && res.platform !== 'mobile'
+        ? l(
+            `Токен (${res.platform}) подключён для веб-подтверждений`,
+            `Token (${res.platform}) connected for web confirmations`,
+          )
+        : l('Мобильная сессия Steam подключена', 'Steam mobile session connected');
+      const temporary = l(
+        ' Сессия временная и хранится в памяти до выхода из SteamDock.',
+        ' This session is temporary and stays in memory until SteamDock exits.',
       );
+      onConnected(message + (res.persisted ? '' : temporary));
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-      setBusy(false);
+      if (seq === submitSeqRef.current) setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      if (seq === submitSeqRef.current) {
+        submittingRef.current = false;
+        setBusy(false);
+      }
     }
   };
 
@@ -94,13 +109,13 @@ export const GuardConnectSessionModal = ({
         if (e.target === e.currentTarget && !busy) onClose();
       }}
     >
-      <form className="modal" style={{ maxWidth: 440 }} onSubmit={handleSubmit}>
+      <form className="modal" role="dialog" aria-modal="true" aria-labelledby="guard-connect-title" style={{ maxWidth: 440 }} onSubmit={handleSubmit}>
         <div className="modal-header">
-          <h2 className="modal-title" style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+          <h2 id="guard-connect-title" className="modal-title" style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
             <Smartphone size={16} style={{ color: 'var(--indigo)' }} />
             <span>{l(`Мобильная сессия: ${entryLabel}`, `Mobile session: ${entryLabel}`)}</span>
           </h2>
-          <button type="button" className="icon-btn" onClick={handleCancel}>
+          <button type="button" className="icon-btn" onClick={() => void handleCancel()} disabled={canceling} aria-label={l('Отмена', 'Cancel')}>
             <X size={16} />
           </button>
         </div>
@@ -114,6 +129,7 @@ export const GuardConnectSessionModal = ({
           <button
             type="button"
             role="tab"
+            disabled={busy}
             aria-selected={tab === 'password'}
             className={`modal-tab ${tab === 'password' ? 'active' : ''}`}
             onClick={() => {
@@ -126,6 +142,7 @@ export const GuardConnectSessionModal = ({
           <button
             type="button"
             role="tab"
+            disabled={busy}
             aria-selected={tab === 'token'}
             className={`modal-tab ${tab === 'token' ? 'active' : ''}`}
             onClick={() => {
@@ -142,8 +159,8 @@ export const GuardConnectSessionModal = ({
             <>
               <p className="field-hint" style={{ fontSize: 12.5, lineHeight: 1.45 }}>
                 {l(
-                  'Одноразовый вход как Steam MobileApp. Сохраняется только зашифрованный мобильный refresh-токен — ваш основной токен входа не изменится.',
-                  'One-time sign-in as Steam MobileApp. Only the encrypted mobile refresh token is cached — your primary login token stays unchanged.',
+                  'Одноразовый вход как Steam MobileApp. Если у аккаунта есть сохранённый аутентификатор, мобильный refresh-токен сохраняется в зашифрованном хранилище.',
+                  'One-time sign-in as Steam MobileApp. For accounts with a stored authenticator, the mobile refresh token is saved to the encrypted vault.',
                 )}
               </p>
               <div className="field">
@@ -216,8 +233,8 @@ export const GuardConnectSessionModal = ({
         </div>
 
         <div className="modal-footer">
-          <button type="button" className="btn btn-ghost" onClick={handleCancel}>
-            {l('Отмена', 'Cancel')}
+          <button type="button" className="btn btn-ghost" onClick={() => void handleCancel()} disabled={canceling}>
+            {canceling ? l('Отмена…', 'Canceling…') : l('Отмена', 'Cancel')}
           </button>
           <button
             type="submit"

@@ -19,7 +19,7 @@ import {
   parseGuardInput,
   previewGuardInput,
 } from '../src/main/steam/mafile';
-import { inspectSteamJwt } from '../src/main/steam/token';
+import { inspectSteamJwt, isCmClientRefreshToken } from '../src/main/steam/token';
 
 const makeFakeJwt = (payload: Record<string, unknown>): string => {
   const header = Buffer.from('{ "typ": "JWT", "alg": "EdDSA" }', 'utf8').toString('base64url');
@@ -36,7 +36,8 @@ const IDENTITY_B64 = Buffer.from('fedcba9876543210fedcba9876543210fedcba98', 'he
 test('generateSteamGuardCode matches reference Steam TOTP formula & respects offsetSec', () => {
   const fixedNowMs = 1_700_000_010_000;
   const code = generateSteamGuardCode(SECRET_B64, fixedNowMs, 0);
-  assert.equal(code.length, 5);
+  // Verified with steam-totp 2.1.2 at this timestamp.
+  assert.equal(code, 'MPVRV');
   assert.match(code, /^[23456789BCDFGHJKMNPQRTVWXY]{5}$/);
 
   // Same result when passed as 40-char hex
@@ -232,6 +233,7 @@ test('sanitizeSteamImageUrl strictly enforces HTTPS Steam CDN allowlist', () => 
   assert.equal(sanitizeSteamImageUrl('javascript:alert(1)'), null);
   assert.equal(sanitizeSteamImageUrl('data:image/svg+xml,<svg/>'), null);
   assert.equal(sanitizeSteamImageUrl('https://evil-steamstatic.com/x.png'), null);
+  assert.equal(sanitizeSteamImageUrl('https://steamstatic.com/x.png'), null);
   assert.equal(sanitizeSteamImageUrl('https://evil.com/?u=steamstatic.com'), null);
 });
 
@@ -293,4 +295,32 @@ test('parseConfirmationDetailsHtml extracts trade, market, and strips scripts/XS
   assert.equal(mapConfirmationKind(3), 'market');
   assert.equal(mapConfirmationKind(9), 'api_key');
   assert.equal(mapConfirmationKind(11), 'family');
+});
+
+test('CM accepts only Steam-issued client refresh tokens, including dual-audience tokens', () => {
+  const sub = '76561198000001337';
+  assert.equal(isCmClientRefreshToken(makeFakeJwt({ sub, iss: 'steam', aud: ['mobile', 'derive'] })), false);
+  assert.equal(isCmClientRefreshToken(makeFakeJwt({ sub, iss: 'other', aud: ['client', 'derive'] })), false);
+  assert.equal(isCmClientRefreshToken(makeFakeJwt({ sub, iss: 'steam', aud: ['client'] })), false);
+  assert.equal(isCmClientRefreshToken(makeFakeJwt({ sub, iss: 'steam', aud: ['mobile', 'client', 'derive'] })), true);
+});
+
+test('trade parser scopes exact class tokens, ignores comments, and keeps items before trailing elements', () => {
+  const html = [
+    '<div class="tradeoffer">',
+    '<!-- <div class="tradeoffer_items primary"><div class="trade_item" title="fake"></div></div> -->',
+    '<div class="tradeoffer_items unrelated-primary"><div class="trade_item" title="unrelated"></div></div>',
+    '<div class="tradeoffer_items primary">',
+    '<div class="trade_item" data-name="Knife > 100%" style="border-color:#AABBCC">',
+    '<div><img src="https://steamstatic.com/x"><span class="item_amount">2</span></div></div>',
+    '<div class="footer">Trailing element</div></div>',
+    '<div class="tradeoffer_items secondary"><div class="trade_item" title="Other"></div></div>',
+    '</div><div class="trade_item" title="outside"></div>',
+  ].join('');
+  const parsed = parseConfirmationDetailsHtml(html, '303');
+  assert.equal(parsed.kind, 'trade');
+  assert.deepEqual(parsed.giveItems, [{ name: 'Knife > 100%', icon: null, rarityColor: '#AABBCC', amount: '2' }]);
+  assert.deepEqual(parsed.receiveItems.map((item) => item.name), ['Other']);
+  assert.ok(parsed.parseWarning);
+  assert.ok(!parsed.lines.some((line) => /fake|outside/.test(line)));
 });

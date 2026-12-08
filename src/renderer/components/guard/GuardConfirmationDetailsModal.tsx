@@ -1,5 +1,5 @@
 import type { ConfirmationDetailsView, SteamConfirmationView } from '@shared/types';
-import { AlertTriangle, Check, Loader2, Package, X } from 'lucide-react';
+import { AlertTriangle, Check, Loader2, Package, User, X } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { useI18n } from '../../i18n';
 import { formatDateTime } from './guardAvatar';
@@ -20,6 +20,8 @@ export const GuardConfirmationDetailsModal = ({
   const { lang, l } = useI18n();
   const [loading, setLoading] = useState(true);
   const [details, setDetails] = useState<ConfirmationDetailsView | null>(null);
+  const [brokenIcons, setBrokenIcons] = useState<ReadonlySet<string>>(() => new Set());
+  const markBroken = (src: string) => setBrokenIcons((prev) => new Set(prev).add(src));
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -34,6 +36,8 @@ export const GuardConfirmationDetailsModal = ({
     let alive = true;
     setLoading(true);
     setError(null);
+    setDetails(null);
+    setBrokenIcons(new Set());
     void window.steamDock.guard
       .confirmationDetails(item.entryId, item.id)
       .then((res) => {
@@ -52,6 +56,8 @@ export const GuardConfirmationDetailsModal = ({
     };
   }, [item.entryId, item.id]);
 
+  const marketIcon = [details?.itemIcon, item.icon].find((src) => src && !brokenIcons.has(src));
+
   return (
     <div
       className="modal-backdrop"
@@ -59,10 +65,10 @@ export const GuardConfirmationDetailsModal = ({
         if (e.target === e.currentTarget && !busy) onClose();
       }}
     >
-      <div className="modal modal-wide">
+      <div className="modal modal-wide" role="dialog" aria-modal="true" aria-labelledby="guard-confirmation-title">
         <div className="modal-header">
           <div style={{ minWidth: 0 }}>
-            <h2 className="modal-title" style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <h2 id="guard-confirmation-title" className="modal-title" style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
               <span className={`guard-kind-pill kind-${item.kind}`}>{item.typeName}</span>
               <span className="truncate">{item.headline}</span>
             </h2>
@@ -92,6 +98,13 @@ export const GuardConfirmationDetailsModal = ({
             </div>
           )}
 
+          {details?.parseWarning && (
+            <div className="guard-pending-banner" role="status">
+              <AlertTriangle size={14} style={{ color: 'var(--amber)', flexShrink: 0 }} />
+              <span>{details.parseWarning}</span>
+            </div>
+          )}
+
           {loading ? (
             <div className="guard-empty-inline" style={{ padding: '28px 0' }}>
               <Loader2 size={18} className="spin" />
@@ -103,9 +116,12 @@ export const GuardConfirmationDetailsModal = ({
             <div className="guard-trade-details">
               {details.partnerName && (
                 <div className="guard-trade-partner">
-                  {details.partnerAvatar && (
-                    <img src={details.partnerAvatar} alt="" className="guard-partner-avatar" />
-                  )}
+                  {details.partnerAvatar && !brokenIcons.has(details.partnerAvatar) ? (
+                    <img
+                      src={details.partnerAvatar} alt="" className="guard-partner-avatar"
+                      onError={(e) => markBroken(e.currentTarget.getAttribute('src')!)}
+                    />
+                  ) : <User size={20} aria-hidden="true" />}
                   <div>
                     <div className="guard-kv-label">{l('Партнёр обмена', 'Trade partner')}</div>
                     <div className="guard-kv-val">{details.partnerName}</div>
@@ -146,8 +162,8 @@ export const GuardConfirmationDetailsModal = ({
                           className="guard-econ-item"
                           style={it.rarityColor ? { borderColor: it.rarityColor } : undefined}
                         >
-                          {it.icon ? (
-                            <img src={it.icon} alt="" />
+                          {it.icon && !brokenIcons.has(it.icon) ? (
+                            <img src={it.icon} alt="" onError={() => markBroken(it.icon!)} />
                           ) : (
                             <Package size={16} style={{ color: 'var(--text-muted)' }} />
                           )}
@@ -173,8 +189,8 @@ export const GuardConfirmationDetailsModal = ({
                           className="guard-econ-item"
                           style={it.rarityColor ? { borderColor: it.rarityColor } : undefined}
                         >
-                          {it.icon ? (
-                            <img src={it.icon} alt="" />
+                          {it.icon && !brokenIcons.has(it.icon) ? (
+                            <img src={it.icon} alt="" onError={() => markBroken(it.icon!)} />
                           ) : (
                             <Package size={16} style={{ color: 'var(--text-muted)' }} />
                           )}
@@ -190,13 +206,9 @@ export const GuardConfirmationDetailsModal = ({
           ) : details?.kind === 'market' ? (
             <div className="guard-market-details">
               <div className="guard-market-item-card">
-                {(details.itemIcon || item.icon) && (
-                  <img
-                    src={(details.itemIcon || item.icon)!}
-                    alt=""
-                    className="guard-market-img"
-                  />
-                )}
+                {marketIcon ? (
+                  <img src={marketIcon} alt="" className="guard-market-img" onError={() => markBroken(marketIcon)} />
+                ) : <Package size={20} aria-hidden="true" />}
                 <div>
                   <div className="guard-kv-val">{details.itemName || item.headline}</div>
                   {details.itemGame && <div className="guard-kv-label">{details.itemGame}</div>}

@@ -22,7 +22,8 @@ import {
   ShieldPlus,
   Upload,
 } from 'lucide-react';
-import { type RefObject, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { type RefObject, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { useI18n } from '../../i18n';
 import { GuardConfirmationDetailsModal } from './GuardConfirmationDetailsModal';
 import { GuardConfirmationsPane } from './GuardConfirmationsPane';
@@ -42,6 +43,12 @@ import {
 import { guardAvatarStyleFor, guardInitialsFor } from './guardAvatar';
 import type { GuardClockState } from './useGuardClock';
 
+const withoutId = (ids: ReadonlySet<string>, id: string) => {
+  const next = new Set(ids);
+  next.delete(id);
+  return next;
+};
+
 type DetailTab = 'confirmations' | 'devices' | 'keys';
 
 interface GuardViewProps {
@@ -50,7 +57,8 @@ interface GuardViewProps {
   entries: GuardEntryView[];
   clock: GuardClockState;
   resultsMap: Record<string, GuardEntryConfirmationsResult>;
-  onUpdateResult: (entryId: string, res: GuardEntryConfirmationsResult) => void;
+  skippedIds: ReadonlySet<string>;
+  onFetchResult: (entryId: string) => Promise<GuardEntryConfirmationsResult | null>;
   onRemoveConfirmationLocal: (entryId: string, ids: string[]) => void;
   onRemoveLoginLocal: (entryId: string, clientId: string) => void;
   refreshingAll: { completed: number; total: number } | null;
@@ -64,6 +72,7 @@ interface GuardViewProps {
   onLaunchPcAccount: (account: PcSteamAccountView) => void;
   launchBusy: boolean;
   onToast: (kind: 'ok' | 'err', text: string) => void;
+  appModalOpen: boolean;
   onModalStateChange: (open: boolean) => void;
 }
 
@@ -73,7 +82,8 @@ export const GuardView = ({
   entries,
   clock,
   resultsMap,
-  onUpdateResult,
+  skippedIds,
+  onFetchResult,
   onRemoveConfirmationLocal,
   onRemoveLoginLocal,
   refreshingAll,
@@ -87,6 +97,7 @@ export const GuardView = ({
   onLaunchPcAccount,
   launchBusy,
   onToast,
+  appModalOpen,
   onModalStateChange,
 }: GuardViewProps) => {
   const { l } = useI18n();
@@ -152,22 +163,36 @@ export const GuardView = ({
         ? { kind: 'unlinked', accountId: unlinkedAccounts[0]!.id }
         : { kind: 'inbox' },
   );
+  const selectionGenRef = useRef(0);
   const [detailTab, setDetailTab] = useState<DetailTab>('confirmations');
   const [unlinkedTab, setUnlinkedTab] = useState<'setup' | 'devices'>('setup');
   const [search, setSearch] = useState('');
 
   const [refreshingIds, setRefreshingIds] = useState<ReadonlySet<string>>(() => new Set());
   const [busyKeys, setBusyKeys] = useState<ReadonlySet<string>>(() => new Set());
+  const busyKeysRef = useRef(new Set<string>());
   const [batchBusy, setBatchBusy] = useState(false);
+  const batchBusyRef = useRef(false);
+
+  const updateBusyKeys = (keys: string[], reserve: boolean) => {
+    for (const key of keys) {
+      if (reserve) busyKeysRef.current.add(key);
+      else busyKeysRef.current.delete(key);
+    }
+    setBusyKeys(new Set(busyKeysRef.current));
+  };
 
   const [devicesMap, setDevicesMap] = useState<Record<string, AuthorizedDeviceView[]>>({});
   const [devicesErrMap, setDevicesErrMap] = useState<Record<string, GuardFetchError | null>>({});
-  const [devicesLoadingId, setDevicesLoadingId] = useState<string | null>(null);
-  const [revokingTokenId, setRevokingTokenId] = useState<string | null>(null);
+  const [devicesLoadingIds, setDevicesLoadingIds] = useState<ReadonlySet<string>>(() => new Set());
+  const devicesGenRef = useRef(new Map<string, number>());
+  const [revokingKeys, setRevokingKeys] = useState<ReadonlySet<string>>(() => new Set());
+  const revokingKeysRef = useRef(new Set<string>());
 
   const [statusMap, setStatusMap] = useState<Record<string, TwoFactorStatusView>>({});
   const [statusErrMap, setStatusErrMap] = useState<Record<string, GuardFetchError | null>>({});
-  const [statusLoadingId, setStatusLoadingId] = useState<string | null>(null);
+  const [statusLoadingIds, setStatusLoadingIds] = useState<ReadonlySet<string>>(() => new Set());
+  const statusGenRef = useRef(new Map<string, number>());
 
   const [detailsItem, setDetailsItem] = useState<SteamConfirmationView | null>(null);
   const [importModal, setImportModal] = useState<{
@@ -207,7 +232,12 @@ export const GuardView = ({
     lifecycleModal !== null ||
     promoteEntry !== null;
 
-  useEffect(() => {
+  const modalOpenRef = useRef(false);
+  useLayoutEffect(() => {
+    modalOpenRef.current = anyModalOpen || appModalOpen;
+  }, [anyModalOpen, appModalOpen]);
+
+  useLayoutEffect(() => {
     onModalStateChange(anyModalOpen);
     return () => onModalStateChange(false);
   }, [anyModalOpen, onModalStateChange]);
@@ -222,6 +252,7 @@ export const GuardView = ({
   // Focus specific entry when jumped to from Tokens tab
   useEffect(() => {
     if (!initialFocusEntryId) return;
+    selectionGenRef.current++;
     if (entries.some((e) => e.id === initialFocusEntryId)) {
       setSelection({ kind: 'entry', id: initialFocusEntryId });
       setDetailTab('confirmations');
@@ -292,27 +323,38 @@ export const GuardView = ({
     const confs: SteamConfirmationView[] = [];
     const logins: PendingLoginApprovalView[] = [];
     let latestFetch: number | null = null;
+    let failed = 0;
+    let skipped = 0;
     for (const e of entries) {
+      if (skippedIds.has(e.id)) skipped++;
       const r = resultsMap[e.id];
       if (!r) continue;
+      if (r.confirmationsError || r.loginApprovalsError) failed++;
       if (latestFetch === null || r.fetchedAt > latestFetch) latestFetch = r.fetchedAt;
       confs.push(...r.confirmations);
       logins.push(...r.loginApprovals);
     }
     confs.sort((a, b) => b.creationTime - a.creationTime);
-    return { confs, logins, latestFetch };
-  }, [entries, resultsMap]);
+    return { confs, logins, latestFetch, failed, skipped };
+  }, [entries, resultsMap, skippedIds]);
+
+  const inboxWarningParts = [
+    inboxAggregated.failed > 0
+      ? l(`Аккаунтов с ошибками: ${inboxAggregated.failed}`, `Accounts with errors: ${inboxAggregated.failed}`)
+      : null,
+    inboxAggregated.skipped > 0
+      ? l(`Пропущено: ${inboxAggregated.skipped}`, `Skipped: ${inboxAggregated.skipped}`)
+      : null,
+  ].filter(Boolean);
+  const inboxWarning = inboxWarningParts.length ? inboxWarningParts.join(' · ') : null;
 
   const fetchOneConfirmations = useCallback(
     async (entryId: string, silent = false) => {
       setRefreshingIds((prev) => new Set(prev).add(entryId));
       try {
-        const res = await window.steamDock.guard.fetchConfirmations(entryId);
-        if (res) {
-          onUpdateResult(entryId, res);
-          if (!silent && res.confirmationsError && res.confirmationsError.code === 'RATE_LIMITED') {
-            onToast('err', res.confirmationsError.message);
-          }
+        const res = await onFetchResult(entryId);
+        if (!silent && res?.confirmationsError?.code === 'RATE_LIMITED') {
+          onToast('err', res.confirmationsError.message);
         }
       } catch (err) {
         if (!silent) {
@@ -326,55 +368,81 @@ export const GuardView = ({
         });
       }
     },
-    [onToast, onUpdateResult],
+    [onToast, onFetchResult],
   );
 
   const fetchDevices = useCallback(async (targetId: string) => {
-    setDevicesLoadingId(targetId);
+    const generations = devicesGenRef.current;
+    const generation = (generations.get(targetId) ?? 0) + 1;
+    generations.set(targetId, generation);
+    setDevicesLoadingIds((prev) => new Set(prev).add(targetId));
     setDevicesErrMap((prev) => ({ ...prev, [targetId]: null }));
     try {
       const res = await window.steamDock.guard.devices(targetId);
+      if (generations.get(targetId) !== generation) return;
       if (res.ok) {
+        const generations = devicesGenRef.current;
+        generations.set(targetId, (generations.get(targetId) ?? 0) + 1);
+        setDevicesLoadingIds((prev) => withoutId(prev, targetId));
+        setDevicesErrMap((prev) => ({ ...prev, [targetId]: null }));
         setDevicesMap((prev) => ({ ...prev, [targetId]: res.devices }));
       } else {
         setDevicesErrMap((prev) => ({ ...prev, [targetId]: res.error }));
       }
     } catch (err) {
+      if (generations.get(targetId) !== generation) return;
       setDevicesErrMap((prev) => ({
         ...prev,
         [targetId]: { code: 'STEAM_ERROR', message: err instanceof Error ? err.message : String(err) },
       }));
     } finally {
-      setDevicesLoadingId((cur) => (cur === targetId ? null : cur));
+      if (generations.get(targetId) === generation) {
+        setDevicesLoadingIds((prev) => withoutId(prev, targetId));
+      }
     }
   }, []);
 
   const fetchStatus = useCallback(async (targetId: string) => {
-    setStatusLoadingId(targetId);
+    const generations = statusGenRef.current;
+    const generation = (generations.get(targetId) ?? 0) + 1;
+    generations.set(targetId, generation);
+    setStatusLoadingIds((prev) => new Set(prev).add(targetId));
     setStatusErrMap((prev) => ({ ...prev, [targetId]: null }));
     try {
       const res = await window.steamDock.guard.status(targetId);
+      if (generations.get(targetId) !== generation) return;
       if (res.ok) {
         setStatusMap((prev) => ({ ...prev, [targetId]: res.status }));
       } else {
         setStatusErrMap((prev) => ({ ...prev, [targetId]: res.error }));
       }
     } catch (err) {
+      if (generations.get(targetId) !== generation) return;
       setStatusErrMap((prev) => ({
         ...prev,
         [targetId]: { code: 'STEAM_ERROR', message: err instanceof Error ? err.message : String(err) },
       }));
     } finally {
-      setStatusLoadingId((cur) => (cur === targetId ? null : cur));
+      if (generations.get(targetId) === generation) {
+        setStatusLoadingIds((prev) => withoutId(prev, targetId));
+      }
     }
   }, []);
+
+  const removeHandledConfirmations = (entryId: string, ids: string[]) => {
+    onRemoveConfirmationLocal(entryId, ids);
+    setDetailsItem((current) =>
+      current?.entryId === entryId && ids.includes(current.id) ? null : current,
+    );
+  };
 
   const handleRespondConfirmation = async (
     item: SteamConfirmationView,
     op: 'allow' | 'cancel',
   ) => {
     const key = `${item.entryId}:${item.id}`;
-    setBusyKeys((prev) => new Set(prev).add(key));
+    if (busyKeys.has(key) || busyKeysRef.current.has(key)) return;
+    updateBusyKeys([key], true);
     try {
       const res = await window.steamDock.guard.respondConfirmation({
         entryId: item.entryId,
@@ -383,10 +451,7 @@ export const GuardView = ({
         op,
       });
       if (res.ok) {
-        onRemoveConfirmationLocal(item.entryId, [item.id]);
-        if (detailsItem?.id === item.id && detailsItem.entryId === item.entryId) {
-          setDetailsItem(null);
-        }
+        removeHandledConfirmations(item.entryId, [item.id]);
         onToast(
           'ok',
           op === 'allow'
@@ -396,12 +461,10 @@ export const GuardView = ({
       } else {
         onToast('err', res.error);
       }
+    } catch (err) {
+      onToast('err', err instanceof Error ? err.message : String(err));
     } finally {
-      setBusyKeys((prev) => {
-        const next = new Set(prev);
-        next.delete(key);
-        return next;
-      });
+      updateBusyKeys([key], false);
     }
   };
 
@@ -409,12 +472,24 @@ export const GuardView = ({
     items: SteamConfirmationView[],
     op: 'allow' | 'cancel',
   ) => {
-    if (items.length === 0) return;
+    if (batchBusy || batchBusyRef.current) return;
+    const keys = new Set<string>();
+    const availableItems = items.filter((item) => {
+      if (item.kind !== 'trade' && item.kind !== 'market') return false;
+      const key = `${item.entryId}:${item.id}`;
+      if (busyKeys.has(key) || busyKeysRef.current.has(key) || keys.has(key)) return false;
+      keys.add(key);
+      return true;
+    });
+    if (availableItems.length === 0) return;
+    const reservedKeys = [...keys];
+    batchBusyRef.current = true;
+    updateBusyKeys(reservedKeys, true);
     setBatchBusy(true);
     try {
       // Group by entryId so cross-account selection in Inbox works cleanly!
       const grouped = new Map<string, SteamConfirmationView[]>();
-      for (const item of items) {
+      for (const item of availableItems) {
         const bucket = grouped.get(item.entryId) ?? [];
         bucket.push(item);
         grouped.set(item.entryId, bucket);
@@ -428,22 +503,11 @@ export const GuardView = ({
           items: bucket.map((b) => ({ id: b.id, nonce: b.nonce })),
           op,
         });
-        if (res.ok) {
-          totalDone += res.processed;
-          onRemoveConfirmationLocal(
-            entryId,
-            bucket.map((b) => b.id),
-          );
-        } else {
-          totalDone += res.processed;
-          firstError ??= res.error;
-          if (res.processed > 0) {
-            onRemoveConfirmationLocal(
-              entryId,
-              bucket.slice(0, res.processed).map((b) => b.id),
-            );
-          }
+        totalDone += res.processed;
+        if (res.processed > 0) {
+          removeHandledConfirmations(entryId, bucket.slice(0, res.processed).map((item) => item.id));
         }
+        if (!res.ok) firstError ??= res.error;
       }
 
       if (firstError) {
@@ -461,7 +525,11 @@ export const GuardView = ({
             : l(`Отклонено: ${totalDone}`, `Canceled: ${totalDone}`),
         );
       }
+    } catch (err) {
+      onToast('err', err instanceof Error ? err.message : String(err));
     } finally {
+      updateBusyKeys(reservedKeys, false);
+      batchBusyRef.current = false;
       setBatchBusy(false);
     }
   };
@@ -472,7 +540,8 @@ export const GuardView = ({
     persist: boolean,
   ) => {
     const key = `login:${req.entryId}:${req.clientId}`;
-    setBusyKeys((prev) => new Set(prev).add(key));
+    if (busyKeys.has(key) || busyKeysRef.current.has(key)) return;
+    updateBusyKeys([key], true);
     try {
       const res = await window.steamDock.guard.respondLoginApproval({
         entryId: req.entryId,
@@ -492,12 +561,10 @@ export const GuardView = ({
       } else {
         onToast('err', res.error);
       }
+    } catch (err) {
+      onToast('err', err instanceof Error ? err.message : String(err));
     } finally {
-      setBusyKeys((prev) => {
-        const next = new Set(prev);
-        next.delete(key);
-        return next;
-      });
+      updateBusyKeys([key], false);
     }
   };
 
@@ -506,34 +573,45 @@ export const GuardView = ({
     device: AuthorizedDeviceView,
     action: 'logout' | 'permanent',
   ) => {
-    setRevokingTokenId(device.tokenId);
+    const key = `${targetId}:${device.tokenId}`;
+    if (revokingKeysRef.current.has(key)) return;
+    revokingKeysRef.current.add(key);
+    setRevokingKeys(new Set(revokingKeysRef.current));
     try {
-      const res = await window.steamDock.guard.revokeDevice(targetId, device.tokenId, action);
+      const res = await window.steamDock.guard.revokeDevice(targetId, device.tokenId, action, device.isCurrent);
       if (res.ok) {
         setDevicesMap((prev) => ({
           ...prev,
           [targetId]: (prev[targetId] ?? []).filter((d) => d.tokenId !== device.tokenId),
         }));
+        if (device.isCurrent) await onReloadVault();
         onToast('ok', l(`Сессия отозвана: ${device.description}`, `Revoked: ${device.description}`));
       } else {
         onToast('err', res.error);
       }
+    } catch (err) {
+      onToast('err', err instanceof Error ? err.message : String(err));
     } finally {
-      setRevokingTokenId(null);
+      revokingKeysRef.current.delete(key);
+      setRevokingKeys(new Set(revokingKeysRef.current));
     }
   };
 
   const handleSyncTime = async () => {
-    const res = await clock.syncTime();
-    if (res.ok) {
-      const fmt = res.offsetSec === 0 ? '±0s' : `${res.offsetSec > 0 ? '+' : ''}${res.offsetSec}s`;
-      onToast('ok', l(`Время синхронизировано со Steam (${fmt})`, `Synced with Steam clock (${fmt})`));
-    } else {
-      onToast(
-        'err',
-        l('Не удалось синхронизировать время Steam', 'Could not sync Steam time') +
-          (res.error ? `: ${res.error}` : ''),
-      );
+    try {
+      const res = await clock.syncTime();
+      if (res.ok) {
+        const fmt = res.offsetSec === 0 ? '±0s' : `${res.offsetSec > 0 ? '+' : ''}${res.offsetSec}s`;
+        onToast('ok', l(`Время синхронизировано со Steam (${fmt})`, `Synced with Steam clock (${fmt})`));
+      } else {
+        onToast(
+          'err',
+          l('Не удалось синхронизировать время Steam', 'Could not sync Steam time') +
+            (res.error ? `: ${res.error}` : ''),
+        );
+      }
+    } catch (err) {
+      onToast('err', err instanceof Error ? err.message : String(err));
     }
   };
 
@@ -547,13 +625,17 @@ export const GuardView = ({
     );
     if (dropped.length === 0) return;
 
-    const loaded: PickedMafileItem[] = [];
-    for (const f of dropped) {
-      const content = await f.text().catch(() => '');
-      const preview = await window.steamDock.guard.preview(content);
-      loaded.push({ name: f.name, content, preview });
+    try {
+      const loaded: PickedMafileItem[] = [];
+      for (const f of dropped) {
+        const content = await f.text().catch(() => '');
+        const preview = await window.steamDock.guard.preview(content);
+        loaded.push({ name: f.name, content, preview });
+      }
+      if (!modalOpenRef.current) setImportModal({ open: true, tab: 'files', initialFiles: loaded });
+    } catch (err) {
+      onToast('err', err instanceof Error ? err.message : String(err));
     }
-    setImportModal({ open: true, tab: 'files', initialFiles: loaded });
   };
 
   const openConnectForEntry = (entry: GuardEntryView) => {
@@ -578,7 +660,12 @@ export const GuardView = ({
 
   const completelyEmpty = entries.length === 0 && unlinkedAccounts.length === 0;
 
-  return (
+  const revokingIdsFor = (targetId: string) => {
+    const prefix = `${targetId}:`;
+    return new Set([...revokingKeys].filter((key) => key.startsWith(prefix)).map((key) => key.slice(prefix.length)));
+  };
+
+  const workspace = (
     <div
       className="guard-workspace"
       onDragEnter={(e) => {
@@ -662,6 +749,7 @@ export const GuardView = ({
             unlinkedAccounts={unlinkedAccounts}
             selection={selection}
             onSelect={(next) => {
+              selectionGenRef.current++;
               setSelection(next);
               if (next.kind === 'entry') setDetailTab('confirmations');
             }}
@@ -674,8 +762,10 @@ export const GuardView = ({
             onSearchChange={setSearch}
             searchRef={searchRef}
             onCopyCode={(entry, code) => {
+              if (clock.getCurrentCode(entry.id) !== code) return false;
               void window.steamDock.copyText(code);
               onToast('ok', l(`${entry.label}: код скопирован (${code})`, `${entry.label}: copied (${code})`));
+              return true;
             }}
           />
 
@@ -723,6 +813,7 @@ export const GuardView = ({
                     loginApprovals={inboxAggregated.logins}
                     confirmationsError={null}
                     loginApprovalsError={null}
+                    inboxWarning={inboxWarning}
                     loading={refreshingAll !== null}
                     fetchedAt={inboxAggregated.latestFetch}
                     busyKeys={busyKeys}
@@ -733,6 +824,7 @@ export const GuardView = ({
                     onRespondBatch={(items, op) => void handleRespondBatch(items, op)}
                     onRespondLogin={(req, ok, p) => void handleRespondLogin(req, ok, p)}
                     onJumpToEntry={(id) => {
+                      selectionGenRef.current++;
                       setSelection({ kind: 'entry', id });
                       setDetailTab('confirmations');
                     }}
@@ -772,8 +864,10 @@ export const GuardView = ({
                       syncingTime={clock.syncingTime}
                       onSyncTime={() => void handleSyncTime()}
                       onCopyCode={(code) => {
+                        if (clock.getCurrentCode(selectedEntry.id) !== code) return false;
                         void window.steamDock.copyText(code);
                         onToast('ok', l(`Код скопирован: ${code}`, `Copied code: ${code}`));
+                        return true;
                       }}
                       onOpenQr={() => setQrEntry(selectedEntry)}
                       onOpenConnectSession={() => openConnectForEntry(selectedEntry)}
@@ -822,7 +916,7 @@ export const GuardView = ({
                           className={`segment-btn ${detailTab === 'devices' ? 'active' : ''}`}
                           onClick={() => {
                             setDetailTab('devices');
-                            if (!devicesMap[selectedEntry.id] && devicesLoadingId !== selectedEntry.id) {
+                            if (!devicesMap[selectedEntry.id] && !devicesLoadingIds.has(selectedEntry.id)) {
                               void fetchDevices(selectedEntry.id);
                             }
                           }}
@@ -855,12 +949,12 @@ export const GuardView = ({
                         <button
                           type="button"
                           className="btn btn-secondary guard-btn-sm"
-                          disabled={devicesLoadingId === selectedEntry.id}
+                          disabled={devicesLoadingIds.has(selectedEntry.id)}
                           onClick={() => void fetchDevices(selectedEntry.id)}
                         >
                           <RefreshCw
                             size={12}
-                            className={devicesLoadingId === selectedEntry.id ? 'spin' : ''}
+                            className={devicesLoadingIds.has(selectedEntry.id) ? 'spin' : ''}
                           />
                           <span>{l('Обновить', 'Refresh')}</span>
                         </button>
@@ -870,6 +964,7 @@ export const GuardView = ({
                     <div className="guard-detail-scroll">
                       {detailTab === 'confirmations' ? (
                         <GuardConfirmationsPane
+                          key={selectedEntry.id}
                           mode="single"
                           confirmations={entryResult?.confirmations ?? []}
                           loginApprovals={entryResult?.loginApprovals ?? []}
@@ -898,10 +993,11 @@ export const GuardView = ({
                         />
                       ) : detailTab === 'devices' ? (
                         <GuardDevicesPane
+                          key={selectedEntry.id}
                           devices={devicesMap[selectedEntry.id] ?? null}
-                          loading={devicesLoadingId === selectedEntry.id}
+                          loading={devicesLoadingIds.has(selectedEntry.id)}
                           error={devicesErrMap[selectedEntry.id] ?? null}
-                          revokingId={revokingTokenId}
+                          revokingIds={revokingIdsFor(selectedEntry.id)}
                           onRefresh={() => void fetchDevices(selectedEntry.id)}
                           onRevoke={(dev, act) =>
                             void handleRevokeDevice(selectedEntry.id, dev, act)
@@ -910,9 +1006,10 @@ export const GuardView = ({
                         />
                       ) : (
                         <GuardKeysPane
+                          key={selectedEntry.id}
                           entry={selectedEntry}
                           status={statusMap[selectedEntry.id] ?? null}
-                          statusLoading={statusLoadingId === selectedEntry.id}
+                          statusLoading={statusLoadingIds.has(selectedEntry.id)}
                           statusError={statusErrMap[selectedEntry.id] ?? null}
                           totalGuardCount={entries.length}
                           onCheckStatus={() => void fetchStatus(selectedEntry.id)}
@@ -926,7 +1023,8 @@ export const GuardView = ({
                                   'ok',
                                   l('Кэш мобильной сессии очищен', 'Cached mobile session cleared'),
                                 );
-                              });
+                              })
+                              .catch((err) => onToast('err', err instanceof Error ? err.message : String(err)));
                           }}
                           onReplaceMafile={() =>
                             setImportModal({
@@ -948,7 +1046,8 @@ export const GuardView = ({
                                     'Guard unlinked locally (still active on Steam)',
                                   ),
                                 );
-                              });
+                              })
+                              .catch((err) => onToast('err', err instanceof Error ? err.message : String(err)));
                           }}
                           onOpenTransfer={() =>
                             setLifecycleModal({
@@ -1059,7 +1158,7 @@ export const GuardView = ({
                       className={`segment-btn ${unlinkedTab === 'devices' ? 'active' : ''}`}
                       onClick={() => {
                         setUnlinkedTab('devices');
-                        if (!devicesMap[selectedUnlinked.id] && devicesLoadingId !== selectedUnlinked.id) {
+                        if (!devicesMap[selectedUnlinked.id] && !devicesLoadingIds.has(selectedUnlinked.id)) {
                           void fetchDevices(selectedUnlinked.id);
                         }
                       }}
@@ -1071,12 +1170,12 @@ export const GuardView = ({
                     <button
                       type="button"
                       className="btn btn-secondary guard-btn-sm"
-                      disabled={devicesLoadingId === selectedUnlinked.id}
+                      disabled={devicesLoadingIds.has(selectedUnlinked.id)}
                       onClick={() => void fetchDevices(selectedUnlinked.id)}
                     >
                       <RefreshCw
                         size={12}
-                        className={devicesLoadingId === selectedUnlinked.id ? 'spin' : ''}
+                        className={devicesLoadingIds.has(selectedUnlinked.id) ? 'spin' : ''}
                       />
                       <span>{l('Обновить', 'Refresh')}</span>
                     </button>
@@ -1177,9 +1276,9 @@ export const GuardView = ({
                               type="button"
                               className="btn btn-secondary guard-btn-sm"
                               onClick={() => void fetchStatus(selectedUnlinked.id)}
-                              disabled={statusLoadingId === selectedUnlinked.id}
+                              disabled={statusLoadingIds.has(selectedUnlinked.id)}
                             >
-                              {statusLoadingId === selectedUnlinked.id ? (
+                              {statusLoadingIds.has(selectedUnlinked.id) ? (
                                 <Loader2 size={12} className="spin" />
                               ) : (
                                 <RefreshCw size={12} />
@@ -1214,10 +1313,11 @@ export const GuardView = ({
                     </div>
                   ) : (
                     <GuardDevicesPane
+                      key={selectedUnlinked.id}
                       devices={devicesMap[selectedUnlinked.id] ?? null}
-                      loading={devicesLoadingId === selectedUnlinked.id}
+                      loading={devicesLoadingIds.has(selectedUnlinked.id)}
                       error={devicesErrMap[selectedUnlinked.id] ?? null}
-                      revokingId={revokingTokenId}
+                      revokingIds={revokingIdsFor(selectedUnlinked.id)}
                       onRefresh={() => void fetchDevices(selectedUnlinked.id)}
                       onRevoke={(dev, act) =>
                         void handleRevokeDevice(selectedUnlinked.id, dev, act)
@@ -1232,10 +1332,16 @@ export const GuardView = ({
         </>
       )}
 
+    </div>
+  );
+
+  const modals = anyModalOpen && createPortal(
+    <div inert={appModalOpen}>
       {detailsItem && (
         <GuardConfirmationDetailsModal
+          key={`${detailsItem.entryId}:${detailsItem.id}`}
           item={detailsItem}
-          busy={busyKeys.has(`${detailsItem.entryId}:${detailsItem.id}`)}
+          busy={busyKeys.has(`${detailsItem.entryId}:${detailsItem.id}`) || batchBusy}
           onRespond={(item, op) => void handleRespondConfirmation(item, op)}
           onClose={() => setDetailsItem(null)}
         />
@@ -1255,13 +1361,14 @@ export const GuardView = ({
           onClose={() => setImportModal({ open: false })}
           onImported={(msg, firstEntryId) => {
             setImportModal({ open: false });
+            const generation = selectionGenRef.current;
             void onReloadVault().then(() => {
               void clock.refreshCodes();
-              if (firstEntryId) {
+              if (firstEntryId && selectionGenRef.current === generation) {
                 setSelection({ kind: 'entry', id: firstEntryId });
                 setDetailTab('confirmations');
               }
-            });
+            }).catch((err) => onToast('err', err instanceof Error ? err.message : String(err)));
             onToast('ok', msg);
           }}
         />
@@ -1299,7 +1406,7 @@ export const GuardView = ({
               if (entries.some((e) => e.id === targetId)) {
                 void fetchOneConfirmations(targetId, true);
               }
-            });
+            }).catch((err) => onToast('err', err instanceof Error ? err.message : String(err)));
             onToast('ok', msg);
           }}
         />
@@ -1307,23 +1414,25 @@ export const GuardView = ({
 
       {lifecycleModal && (
         <GuardLifecycleModal
+          key={`${lifecycleModal.mode}:${lifecycleModal.entryId}`}
           mode={lifecycleModal.mode}
           entryId={lifecycleModal.entryId}
           entryLabel={lifecycleModal.entryLabel}
           hasStoredRcode={lifecycleModal.hasStoredRcode}
           onClose={() => {
             setLifecycleModal(null);
-            void onReloadVault();
+            void onReloadVault().catch((err) => onToast('err', err instanceof Error ? err.message : String(err)));
           }}
           onCompleted={(msg, resolvedEntryId) => {
             const id = resolvedEntryId ?? lifecycleModal.entryId;
             setLifecycleModal(null);
+            const generation = selectionGenRef.current;
             void onReloadVault().then(() => {
               void clock.refreshCodes();
-              if (lifecycleModal.mode === 'add' || lifecycleModal.mode === 'finalize' || lifecycleModal.mode === 'transfer') {
+              if (selectionGenRef.current === generation && lifecycleModal.mode !== 'remove') {
                 setSelection({ kind: 'entry', id });
               }
-            });
+            }).catch((err) => onToast('err', err instanceof Error ? err.message : String(err)));
             onToast('ok', msg);
           }}
           onNeedMobileSession={() => {
@@ -1344,13 +1453,24 @@ export const GuardView = ({
           onClose={() => setPromoteEntry(null)}
           onPromoted={(newAccountId, label) => {
             setPromoteEntry(null);
+            const generation = selectionGenRef.current;
             void onReloadVault().then(() => {
-              setSelection({ kind: 'entry', id: newAccountId });
-            });
+              if (selectionGenRef.current === generation) {
+                setSelection({ kind: 'entry', id: newAccountId });
+              }
+            }).catch((err) => onToast('err', err instanceof Error ? err.message : String(err)));
             onToast('ok', l(`Аккаунт ${label} добавлен в «Токены»`, `Added ${label} to Tokens`));
           }}
         />
       )}
-    </div>
+    </div>,
+    document.body,
+  );
+
+  return (
+    <>
+      {workspace}
+      {modals}
+    </>
   );
 };

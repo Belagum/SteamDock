@@ -22,7 +22,7 @@ interface GuardHeroCardProps {
   timeSyncedAt: number | null;
   syncingTime: boolean;
   onSyncTime: () => void;
-  onCopyCode: (code: string) => void;
+  onCopyCode: (code: string) => boolean;
   onOpenQr: () => void;
   onOpenConnectSession: () => void;
   onOpenPromote: () => void;
@@ -57,11 +57,11 @@ export const GuardHeroCard = ({
   const circumference = 2 * Math.PI * radius;
   const pct = Math.max(0, Math.min(1, remainingSeconds / 30));
   const dashOffset = circumference * (1 - pct);
-  const low = remainingSeconds <= 6;
+  const low = Boolean(code) && remainingSeconds <= 6;
 
   const handleCopy = () => {
     if (!code) return;
-    onCopyCode(code);
+    if (!onCopyCode(code)) return;
     setCopied(true);
     setTimeout(() => setCopied(false), 1400);
   };
@@ -234,7 +234,7 @@ export const GuardHeroCard = ({
                 transform="rotate(-90 14 14)"
               />
             </svg>
-            <span className="guard-timer-num">{remainingSeconds}</span>
+            <span className="guard-timer-num">{code ? remainingSeconds : '—'}</span>
           </div>
 
           <Tooltip

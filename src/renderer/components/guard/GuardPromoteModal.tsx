@@ -1,5 +1,5 @@
 import type { GuardEntryView } from '@shared/types';
-import { KeyRound, Loader2, X } from 'lucide-react';
+import { Eye, EyeOff, KeyRound, Loader2, X } from 'lucide-react';
 import { type FormEvent, useEffect, useState } from 'react';
 import { useI18n } from '../../i18n';
 
@@ -17,6 +17,7 @@ export const GuardPromoteModal = ({
   const { l } = useI18n();
   const [login, setLogin] = useState(entry.login);
   const [secret, setSecret] = useState('');
+  const [showSecret, setShowSecret] = useState(false);
   const [label, setLabel] = useState(entry.label);
   const [note, setNote] = useState(entry.note);
   const [busy, setBusy] = useState(false);
@@ -62,13 +63,13 @@ export const GuardPromoteModal = ({
         if (e.target === e.currentTarget && !busy) onClose();
       }}
     >
-      <form className="modal" style={{ maxWidth: 440 }} onSubmit={handleSubmit}>
+      <form className="modal" role="dialog" aria-modal="true" aria-labelledby="guard-promote-title" style={{ maxWidth: 440 }} onSubmit={handleSubmit}>
         <div className="modal-header">
-          <h2 className="modal-title" style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+          <h2 id="guard-promote-title" className="modal-title" style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
             <KeyRound size={15.5} style={{ color: 'var(--indigo)' }} />
             <span>{l('Добавить данные входа', 'Add sign-in credentials')}</span>
           </h2>
-          <button type="button" className="icon-btn" onClick={onClose} disabled={busy}>
+          <button type="button" className="icon-btn" onClick={onClose} disabled={busy} aria-label={l('Закрыть', 'Close')}>
             <X size={16} />
           </button>
         </div>
@@ -97,19 +98,29 @@ export const GuardPromoteModal = ({
             <label className="field-label" htmlFor="promote-secret">
               <span>{l('Refresh Token (JWT) или пароль', 'Refresh Token (JWT) or password')}</span>
             </label>
-            <textarea
-              id="promote-secret"
-              className="textarea"
-              style={{ minHeight: 72 }}
-              value={secret}
-              onChange={(e) => setSecret(e.target.value)}
-              placeholder={l(
-                'Вставьте JWT-токен (eyAidHlwIjog...) или пароль Steam',
-                'Paste a JWT refresh token (eyAidHlwIjog...) or Steam password',
-              )}
-              spellCheck={false}
-              autoFocus={Boolean(entry.login)}
-            />
+            <div className="guard-secret-input">
+              <input
+                id="promote-secret"
+                type={showSecret ? 'text' : 'password'}
+                className="input"
+                autoComplete="off"
+                value={secret}
+                onChange={(e) => setSecret(e.target.value)}
+                placeholder={l(
+                  'Вставьте JWT-токен (eyAidHlwIjog...) или пароль Steam',
+                  'Paste a JWT refresh token (eyAidHlwIjog...) or Steam password',
+                )}
+                spellCheck={false}
+                autoFocus={Boolean(entry.login)}
+                disabled={busy}
+              />
+              <button type="button" className="icon-btn"
+                aria-label={showSecret ? l('Скрыть секрет', 'Hide secret') : l('Показать секрет', 'Show secret')}
+                onClick={() => setShowSecret((visible) => !visible)}
+              >
+                {showSecret ? <EyeOff size={14} /> : <Eye size={14} />}
+              </button>
+            </div>
           </div>
           <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
             <div className="field">

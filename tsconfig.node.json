@@ -15,5 +15,13 @@
       "@shared/*": ["./src/shared/*"]
     }
   },
-  "include": ["electron.vite.config.ts", "src/shared/**/*", "src/main/**/*", "src/preload/**/*"]
+  "include": [
+    "electron.vite.config.ts",
+    "src/shared/**/*",
+    "src/main/**/*",
+    "src/preload/**/*",
+    "src/renderer/components/guard/qrDecode.ts",
+    "src/renderer/components/mafileInput.ts",
+    "tests/**/*"
+  ]
 }
