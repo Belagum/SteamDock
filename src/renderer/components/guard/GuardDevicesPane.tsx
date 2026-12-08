@@ -16,7 +16,7 @@ interface GuardDevicesPaneProps {
   devices: AuthorizedDeviceView[] | null;
   loading: boolean;
   error: GuardFetchError | null;
-  revokingId: string | null;
+  revokingIds: ReadonlySet<string>;
   onRefresh: () => void;
   onRevoke: (device: AuthorizedDeviceView, action: 'logout' | 'permanent') => void;
   onConnectSession?: () => void;
@@ -53,7 +53,7 @@ export const GuardDevicesPane = ({
   devices,
   loading,
   error,
-  revokingId,
+  revokingIds,
   onRefresh,
   onRevoke,
   onConnectSession,
@@ -141,7 +141,7 @@ export const GuardDevicesPane = ({
         {devices.map((dev) => {
           const seen = dev.lastSeen ?? dev.firstSeen;
           const loc = seen ? [seen.city, seen.state, seen.country].filter(Boolean).join(', ') : '';
-          const isRevoking = revokingId === dev.tokenId;
+          const isRevoking = revokingIds.has(dev.tokenId);
           const isConfirming = confirmingId === dev.tokenId;
 
           return (

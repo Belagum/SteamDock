@@ -10,7 +10,7 @@ import { generateSteamGuardCode, getCachedTimeOffsetSec } from './mafile';
 import { findSteamInstall } from './paths';
 import { decodeProtoFields, encodeVarintField, getAllBytes, getUint32 } from './proto-wire';
 import { steam64ToSteam32 } from './steamid';
-import { parseSteamTokenInput } from './token';
+import { isCmClientRefreshToken, parseSteamTokenInput } from './token';
 
 const CS2_APP_ID = 730;
 const DEFAULT_CS2_CLIENT_VERSION = 2000952;
@@ -882,7 +882,14 @@ export const checkSteamAccount = async (
         done({ ok: false, status: mapped.status, message: mapped.message });
       });
 
-      if (isToken && parsedToken) {
+      if (parsedToken && !isCmClientRefreshToken(parsedToken.token)) {
+        done({ ok: false, status: 'needs_guard', message: m(
+          'Для проверки нужен токен клиента Steam',
+          'Checking requires a Steam Client refresh token',
+        ) });
+        return;
+      }
+      if (parsedToken) {
         client.logOn({
           refreshToken: parsedToken.token,
           machineName: 'SteamDock',

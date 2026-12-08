@@ -7,6 +7,12 @@ declare module 'steam-user' {
     toString(): string;
   }
 
+  interface UnifiedRpcHeader {
+    proto?: { eresult?: number; error_message?: string };
+    eresult?: number;
+    error_message?: string;
+  }
+
   interface LogOnDetails {
     accountName?: string;
     password?: string;
@@ -46,7 +52,7 @@ declare module 'steam-user' {
     _sendUnified(
       methodName: string,
       methodData: Record<string, unknown>,
-      callback?: (body: Record<string, unknown>, hdr?: { eresult?: number; error_message?: string }) => void,
+      callback?: (body: Record<string, unknown>, hdr?: UnifiedRpcHeader) => void,
     ): void;
   }
 }

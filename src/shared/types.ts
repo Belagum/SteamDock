@@ -90,6 +90,7 @@ export interface GuardCapabilities {
   hasConfirmations: boolean;
   hasRevocationCode: boolean;
   hasMobileSession: boolean;
+  hasCachedMobileSession: boolean;
   hasWebSession: boolean;
   pendingFinalize: boolean;
 }
@@ -145,6 +146,7 @@ export interface GuardPreviewInfo {
   hasRevocationCode: boolean;
   hasSessionToken: boolean;
   sessionTokenPlatform: TokenPlatform | null;
+  sessionTokenMismatch?: boolean;
 }
 
 export interface PickedMafileItem {
@@ -211,6 +213,7 @@ export interface ConfirmationItemView {
 export interface ConfirmationDetailsView {
   id: string;
   kind: 'trade' | 'market' | 'generic';
+  parseWarning?: string;
   partnerName?: string;
   partnerAvatar?: string | null;
   tradeMessage?: string;
@@ -312,6 +315,9 @@ export interface TwoFactorStatusView {
 }
 
 export interface AddAuthenticatorStartResult {
+  persistError?: true;
+  recoveryAvailable?: true;
+  recoveryToken?: string;
   ok: boolean;
   error?: string;
   errorCode?: GuardFetchErrorCode;
@@ -323,6 +329,17 @@ export interface AddAuthenticatorStartResult {
   entryId?: string;
 }
 
+export type CancelPendingAuthenticatorResult =
+  | { ok: true }
+  | { ok: false; reason: 'ACTIVE_ON_STEAM' | 'STATUS_UNKNOWN'; error: string };
+
+export interface GuardMafileExportResult {
+  ok: boolean;
+  canceled?: boolean;
+  path?: string;
+  error?: string;
+}
+
 export interface RemoveAuthenticatorResult {
   ok: boolean;
   error?: string;
@@ -331,6 +348,9 @@ export interface RemoveAuthenticatorResult {
 }
 
 export interface TransferChallengeResult {
+  persistError?: true;
+  recoveryAvailable?: true;
+  recoveryToken?: string;
   ok: boolean;
   error?: string;
   errorCode?: GuardFetchErrorCode;
@@ -422,7 +442,13 @@ export interface LoginProgressEvent {
   message?: string;
 }
 
+export interface GuardPromptReply {
+  requestId?: string;
+  code: string | null;
+}
+
 export interface GuardPromptRequest {
+  requestId: string;
   accountId: string;
   login: string;
   kind: 'totp' | 'email';

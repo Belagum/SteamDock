@@ -8,12 +8,14 @@ import {
   getGuardTarget,
   getSettings,
   saveMobileRefreshToken,
+  steamIdMismatch,
+  steamIdMismatchMessage,
 } from '../store';
 import { readLocalRefreshToken } from './connect-cache';
 import { type ScannedPcAccount, scanPcSteamAccounts } from './local-scanner';
 import { generateSteamGuardCode, getCachedTimeOffsetSec } from './mafile';
 import { acquireRefreshToken } from './session';
-import { inspectSteamJwt, parseSteamTokenInput } from './token';
+import { inspectSteamJwt, isCmClientRefreshToken, parseSteamTokenInput } from './token';
 
 export const MOBILE_USER_AGENT = 'okhttp/4.9.2';
 export const MOBILE_CLIENT_COOKIES = 'mobileClient=android; mobileClientVersion=777777 3.10.3';
@@ -31,6 +33,7 @@ export interface CachedWebSession {
 }
 
 export interface CachedMobileAccessToken {
+  refreshToken: string;
   accessToken: string;
   steamId: string;
   expiresAt: number;
@@ -53,7 +56,13 @@ const makeErr = (code: GuardFetchErrorCode, message: string): GuardFetchError =>
   message,
 });
 
+const sessionGen = new Map<string, number>();
+const getSessionGen = (entryId: string): number => sessionGen.get(entryId) ?? 0;
+
 export const invalidateGuardSession = (entryId: string): void => {
+  sessionGen.set(entryId, getSessionGen(entryId) + 1);
+  inflightWeb.delete(entryId);
+  inflightMobile.delete(entryId);
   webCache.delete(entryId);
   mobileAccessCache.delete(entryId);
 };
@@ -64,6 +73,20 @@ export const clearVolatileMobileToken = (entryId: string): void => {
 
 export const getVolatileMobileToken = (entryId: string): string | null =>
   volatileMobileRefresh.get(entryId) ?? null;
+
+export const guardSessionIdentityError = (
+  target: GuardTarget,
+  steamId: string,
+): GuardFetchError | null => {
+  if (!steamId) {
+    return makeErr('STEAM_ERROR', m('Не удалось определить SteamID64 сессии', 'Could not resolve session SteamID64'));
+  }
+  return steamIdMismatch(target.steamId, steamId) || steamIdMismatch(target.guard?.steamId, steamId)
+    ? makeErr('STEAM_ERROR', steamIdMismatchMessage())
+    : null;
+};
+
+const sessionCanceled = () => makeErr('STEAM_ERROR', m('Операция отменена', 'Canceled'));
 
 const getEresult = (err: unknown): number | undefined => {
   if (err && typeof err === 'object' && 'eresult' in err) {
@@ -194,7 +217,7 @@ const readVerifiedLocalPcToken = async (target: GuardTarget): Promise<string | n
     const parsed = parseSteamTokenInput(raw);
     if (!parsed?.token) return null;
     const info = inspectSteamJwt(parsed.token);
-    if (!info || !info.isRefresh) return null;
+    if (!info || !isCmClientRefreshToken(parsed.token)) return null;
     if (info.expMs && info.expMs <= Date.now() + 15_000) return null;
     if (expectedSteamId && info.steamId !== expectedSteamId) return null;
     return parsed.token;
@@ -203,11 +226,22 @@ const readVerifiedLocalPcToken = async (target: GuardTarget): Promise<string | n
   }
 };
 
-const pickCandidateRefreshTokens = (target: GuardTarget): {
+const pickCandidateRefreshTokens = async (target: GuardTarget): Promise<{
   mobile: string | null;
   web: string | null;
   client: string | null;
-} => {
+}> => {
+  // A queued operation may still hold the target it received before a session change.
+  const current = await getGuardTarget(target.id);
+  if (current && (
+    steamIdMismatch(target.steamId, current.steamId) ||
+    current.login.toLowerCase() !== target.login.toLowerCase() ||
+    current.guard?.sharedSecret !== target.guard?.sharedSecret ||
+    (current.source === 'account' && target.source === 'account' && current.account.secret !== target.account.secret)
+  )) {
+    throw new Error(steamIdMismatchMessage());
+  }
+  const credentials = current ?? target;
   let mobile: string | null = null;
   let web: string | null = null;
   let client: string | null = null;
@@ -216,43 +250,53 @@ const pickCandidateRefreshTokens = (target: GuardTarget): {
     if (!raw) return;
     const info = inspectSteamJwt(raw);
     if (!info || !info.isRefresh) return;
+    if (steamIdMismatch(target.steamId, info.steamId) || steamIdMismatch(target.guard?.steamId, info.steamId)) return;
     if (info.expMs && info.expMs <= Date.now() + 15_000) return;
     if (info.platform === 'mobile' && !mobile) mobile = raw;
-    else if (info.platform === 'web' && !web) web = raw;
-    else if (info.platform === 'client' && !client) client = raw;
+    if (info.platform === 'web' && !web) web = raw;
+    if (!client && isCmClientRefreshToken(raw)) client = raw;
   };
 
   consider(volatileMobileRefresh.get(target.id));
-  consider(target.guard?.mobileRefreshToken);
-  if (target.source === 'account' && target.account.authKind === 'token') {
-    consider(target.account.secret);
+  consider(credentials.guard?.mobileRefreshToken);
+  if (credentials.source === 'account' && credentials.account.authKind === 'token') {
+    consider(credentials.account.secret);
   }
 
   return { mobile, web, client };
 };
 
-const cacheAccessToken = (entryId: string, accessToken: string, fallbackSteamId: string): CachedMobileAccessToken => {
+const cacheAccessToken = (
+  target: GuardTarget, accessToken: string, refreshToken: string, sessionSteamId: string,
+  canWrite: () => boolean,
+): CachedMobileAccessToken => {
   const inspected = inspectSteamJwt(accessToken);
+  const steamId = inspected?.steamId ?? sessionSteamId;
+  const identityError = guardSessionIdentityError(target, steamId);
+  if (identityError || steamIdMismatch(sessionSteamId, steamId)) {
+    throw new Error(identityError?.message ?? steamIdMismatchMessage());
+  }
   const entry: CachedMobileAccessToken = {
     accessToken,
-    steamId: inspected?.steamId ?? fallbackSteamId,
+    refreshToken,
+    steamId,
     expiresAt: inspected?.expMs ?? Date.now() + 60 * 60 * 1000,
   };
-  mobileAccessCache.set(entryId, entry);
+  if (canWrite()) mobileAccessCache.set(target.id, entry);
   return entry;
 };
 
 const fetchWebCookiesViaMobileToken = async (
-  entryId: string,
+  target: GuardTarget,
   refreshToken: string,
-  fallbackSteamId: string | null,
+  canWrite: () => boolean,
 ): Promise<CachedWebSession> => {
   const session = new LoginSession(EAuthTokenPlatformType.MobileApp);
   session.refreshToken = refreshToken;
   const rawCookies = await session.getWebCookies();
-  const steamId = session.steamID?.toString() || fallbackSteamId || inspectSteamJwt(refreshToken)?.steamId || '';
-  if (session.accessToken && steamId) {
-    cacheAccessToken(entryId, session.accessToken, steamId);
+  const steamId = session.steamID?.toString() ?? '';
+  if (session.accessToken) {
+    cacheAccessToken(target, session.accessToken, refreshToken, steamId, canWrite);
   }
   const { cookies, sessionId } = normalizeCookies(rawCookies);
   if (!cookies.some((c) => c.startsWith('steamLoginSecure='))) {
@@ -269,12 +313,11 @@ const fetchWebCookiesViaMobileToken = async (
 
 const fetchWebCookiesViaWebToken = async (
   refreshToken: string,
-  fallbackSteamId: string | null,
 ): Promise<CachedWebSession> => {
   const session = new LoginSession(EAuthTokenPlatformType.WebBrowser);
   session.refreshToken = refreshToken;
   const rawCookies = await session.getWebCookies();
-  const steamId = session.steamID?.toString() || fallbackSteamId || inspectSteamJwt(refreshToken)?.steamId || '';
+  const steamId = session.steamID?.toString() ?? '';
   const { cookies, sessionId } = normalizeCookies(rawCookies);
   if (!cookies.some((c) => c.startsWith('steamLoginSecure='))) {
     throw new Error('Steam did not return steamLoginSecure cookie');
@@ -298,11 +341,14 @@ export const withCmClient = async <T>(
     return { ok: false, error: makeErr('STEAM_ERROR', m('Операция отменена', 'Canceled')) };
   }
 
-  const tokens = pickCandidateRefreshTokens(target);
-  const localPcToken = !tokens.client && !tokens.mobile
-    ? await readVerifiedLocalPcToken(target)
-    : null;
-  const cmToken = tokens.client ?? tokens.mobile ?? localPcToken;
+  let tokens: Awaited<ReturnType<typeof pickCandidateRefreshTokens>>;
+  try {
+    tokens = await pickCandidateRefreshTokens(target);
+  } catch (err) {
+    return { ok: false, error: classifySessionError(err) };
+  }
+  const cmToken = tokens.client ?? await readVerifiedLocalPcToken(target);
+  if (signal?.aborted) return { ok: false, error: sessionCanceled() };
   const canPassword =
     target.source === 'account' &&
     target.account.authKind === 'password' &&
@@ -312,7 +358,7 @@ export const withCmClient = async <T>(
     return {
       ok: false,
       error: makeErr(
-        'NO_SESSION',
+        tokens.mobile ? 'NEEDS_MOBILE_SESSION' : 'NO_SESSION',
         m(
           'Нет токена или пароля для подключения к Steam',
           'No token or password available to connect to Steam',
@@ -376,8 +422,9 @@ export const withCmClient = async <T>(
       signal?.addEventListener('abort', onAbort, { once: true });
 
       client.once('loggedOn', () => {
-        const sid = client.steamID?.getSteamID64() ?? target.steamId ?? '';
-        done({ ok: true, value: sid });
+        const sid = client.steamID?.getSteamID64() ?? '';
+        const identityError = guardSessionIdentityError(target, sid);
+        done(identityError ? { ok: false, error: identityError } : { ok: true, value: sid });
       });
       client.once('error', (err: unknown) => {
         done({ ok: false, error: classifySessionError(err) });
@@ -405,13 +452,13 @@ export const withCmClient = async <T>(
         }
       });
 
-      if (cmToken) {
+      if (cmToken && isCmClientRefreshToken(cmToken)) {
         client.logOn({
           refreshToken: cmToken,
           machineName: 'SteamDock',
           autoRelogin: false,
         });
-      } else if (target.source === 'account') {
+      } else if (canPassword && target.source === 'account') {
         const secret = target.guard?.sharedSecret ?? null;
         const twoFactorCode = secret
           ? generateSteamGuardCode(secret, Date.now(), getCachedTimeOffsetSec())
@@ -440,7 +487,7 @@ export const withCmClient = async <T>(
 
 /** Helper wrapping `client._sendUnified` into a promise with EResult checking. */
 export const sendUnifiedRpc = <T = Record<string, unknown>>(
-  client: SteamUser,
+  client: Pick<SteamUser, '_sendUnified'>,
   methodName: string,
   payload: Record<string, unknown>,
   timeoutMs = 14_000,
@@ -458,11 +505,15 @@ export const sendUnifiedRpc = <T = Record<string, unknown>>(
         if (settled) return;
         settled = true;
         clearTimeout(timer);
-        const eresult = typeof hdr?.eresult === 'number' ? hdr.eresult : 1;
+        const protoResult = hdr?.proto?.eresult;
+        const result = protoResult !== undefined ? protoResult : hdr?.eresult;
+        const validResult = typeof result === 'number' && Number.isFinite(result);
+        const errorMessage = hdr?.proto?.error_message || hdr?.error_message;
         resolve({
           body: (body ?? {}) as T,
-          eresult,
-          ...(hdr?.error_message ? { errorMessage: hdr.error_message } : {}),
+          eresult: validResult ? result : 2,
+          errorMessage: errorMessage || (validResult ? undefined :
+            m('Ответ Steam не содержит корректный EResult', 'Steam response is missing a valid EResult')),
         });
       });
     } catch (err) {
@@ -526,6 +577,7 @@ const fetchWebCookiesViaCm = async (
 
 const autoAcquireMobileRefreshForPassword = async (
   target: GuardTarget,
+  canWrite: () => boolean,
   signal?: AbortSignal,
 ): Promise<GuardSessionOutcome<string>> => {
   if (target.source !== 'account' || target.account.authKind !== 'password') {
@@ -575,234 +627,172 @@ const autoAcquireMobileRefreshForPassword = async (
     };
   }
 
-  const persisted = await saveMobileRefreshToken(target.id, res.data.refreshToken);
-  if (!persisted) volatileMobileRefresh.set(target.id, res.data.refreshToken);
+  const identityError = guardSessionIdentityError(target, res.data.steamId);
+  if (identityError) return { ok: false, error: identityError };
+  await persistMobileSession(target, res.data.refreshToken, canWrite);
+  if (!canWrite()) return { ok: false, error: sessionCanceled() };
   if (res.data.accessToken) {
-    cacheAccessToken(target.id, res.data.accessToken, res.data.steamId);
+    cacheAccessToken(target, res.data.accessToken, res.data.refreshToken, res.data.steamId, canWrite);
   }
   return { ok: true, value: res.data.refreshToken };
 };
 
-/** Resolves valid `steamcommunity.com` web cookies (`steamLoginSecure` + `sessionid`). */
-export const resolveWebSession = async (
+const persistMobileSession = async (
   target: GuardTarget,
-  opts?: { forceRefresh?: boolean; signal?: AbortSignal },
-): Promise<GuardSessionOutcome<CachedWebSession>> => {
+  token: string,
+  canWrite: () => boolean,
+): Promise<boolean> => {
+  const persisted = await saveMobileRefreshToken(target.id, token, { canWrite, expectedTarget: target });
+  if (canWrite()) {
+    if (persisted) volatileMobileRefresh.delete(target.id);
+    else volatileMobileRefresh.set(target.id, token);
+  }
+  return persisted;
+};
+
+const canAutoAcquireMobile = (target: GuardTarget): boolean =>
+  target.source === 'account' && target.account.authKind === 'password' && Boolean(target.guard?.sharedSecret);
+
+/** Try the current MobileApp refresh token, then re-authenticate when the stored credentials allow it. */
+const withMobileRefreshToken = async <T>(
+  target: GuardTarget,
+  token: string | null,
+  refresh: (token: string) => Promise<T>,
+  canWrite: () => boolean,
+  signal?: AbortSignal,
+): Promise<GuardSessionOutcome<T>> => {
+  try {
+    if (token) {
+      try {
+        return { ok: true, value: await refresh(token) };
+      } catch (err) {
+        const error = classifySessionError(err);
+        if (error.code !== 'TOKEN_EXPIRED' || !canAutoAcquireMobile(target)) return { ok: false, error };
+        if (!canWrite()) return { ok: false, error: sessionCanceled() };
+        await saveMobileRefreshToken(target.id, null, { canWrite, expectedToken: token }).catch(() => {});
+        if (canWrite() && volatileMobileRefresh.get(target.id) === token) volatileMobileRefresh.delete(target.id);
+      }
+    }
+    if (!canWrite()) return { ok: false, error: sessionCanceled() };
+    const fresh = await autoAcquireMobileRefreshForPassword(target, canWrite, signal);
+    return fresh.ok ? { ok: true, value: await refresh(fresh.value) } : fresh;
+  } catch (err) {
+    return { ok: false, error: classifySessionError(err) };
+  }
+};
+
+const resolveCachedSession = <T extends { expiresAt: number; steamId: string }>(
+  target: GuardTarget,
+  opts: { forceRefresh?: boolean; signal?: AbortSignal } | undefined,
+  cache: Map<string, T>,
+  inflight: Map<string, Promise<GuardSessionOutcome<T>>>,
+  expiryMargin: number,
+  refresh: (canWrite: () => boolean) => Promise<GuardSessionOutcome<T>>,
+): Promise<GuardSessionOutcome<T>> => {
+  const id = target.id;
+  if (opts?.signal?.aborted) return Promise.resolve({ ok: false, error: sessionCanceled() });
   if (opts?.forceRefresh) {
-    webCache.delete(target.id);
+    invalidateGuardSession(id);
   } else {
-    const cached = webCache.get(target.id);
-    if (cached && cached.expiresAt > Date.now() + 60_000) {
-      return { ok: true, value: cached };
+    const cached = cache.get(id);
+    if (cached && cached.expiresAt > Date.now() + expiryMargin && !guardSessionIdentityError(target, cached.steamId)) {
+      return Promise.resolve({ ok: true, value: cached });
+    }
+    const existing = inflight.get(id);
+    if (existing) {
+      return existing.then((result) => {
+        if (opts?.signal?.aborted) return { ok: false, error: sessionCanceled() };
+        const error = result.ok ? guardSessionIdentityError(target, result.value.steamId) : null;
+        return error ? { ok: false, error } : result;
+      });
     }
   }
 
-  const existing = inflightWeb.get(target.id);
-  if (existing && !opts?.forceRefresh) return existing;
-
-  const task = (async (): Promise<GuardSessionOutcome<CachedWebSession>> => {
-    const tokens = pickCandidateRefreshTokens(target);
-
-    if (tokens.mobile) {
-      try {
-        const ws = await fetchWebCookiesViaMobileToken(target.id, tokens.mobile, target.steamId);
-        webCache.set(target.id, ws);
-        return { ok: true, value: ws };
-      } catch (err) {
-        const mapped = classifySessionError(err);
-        // If cached mobile token died on a password account, re-acquire once automatically.
-        if (
-          mapped.code === 'TOKEN_EXPIRED' &&
-          target.source === 'account' &&
-          target.account.authKind === 'password' &&
-          target.guard?.sharedSecret
-        ) {
-          await saveMobileRefreshToken(target.id, null).catch(() => {});
-          volatileMobileRefresh.delete(target.id);
-          const fresh = await autoAcquireMobileRefreshForPassword(target, opts?.signal);
-          if (!fresh.ok) return fresh;
-          try {
-            const ws = await fetchWebCookiesViaMobileToken(target.id, fresh.value, target.steamId);
-            webCache.set(target.id, ws);
-            return { ok: true, value: ws };
-          } catch (err2) {
-            return { ok: false, error: classifySessionError(err2) };
-          }
-        }
-        // Otherwise fall through to web/client token if available.
-        if (!tokens.web && !tokens.client) {
-          return { ok: false, error: mapped };
-        }
-      }
+  const gen = getSessionGen(id);
+  const canWrite = () => getSessionGen(id) === gen && !opts?.signal?.aborted;
+  const task = refresh(canWrite).then((result): GuardSessionOutcome<T> => {
+    if (!canWrite()) return { ok: false, error: sessionCanceled() };
+    if (result.ok) {
+      const error = guardSessionIdentityError(target, result.value.steamId);
+      if (error) return { ok: false, error };
+      cache.set(id, result.value);
     }
+    return result;
+  }, (err): GuardSessionOutcome<T> => ({ ok: false, error: classifySessionError(err) })).finally(() => {
+    if (inflight.get(id) === task) inflight.delete(id);
+  });
 
+  inflight.set(id, task);
+  return task;
+};
+
+/** Resolves valid Steam Community web cookies. */
+export const resolveWebSession = (
+  target: GuardTarget,
+  opts?: { forceRefresh?: boolean; signal?: AbortSignal },
+): Promise<GuardSessionOutcome<CachedWebSession>> =>
+  resolveCachedSession(target, opts, webCache, inflightWeb, 60_000, async (canWrite) => {
+    const tokens = await pickCandidateRefreshTokens(target);
+    if (!canWrite()) return { ok: false, error: sessionCanceled() };
+    if (tokens.mobile) {
+      const mobile = await withMobileRefreshToken(
+        target, tokens.mobile, (token) => fetchWebCookiesViaMobileToken(target, token, canWrite),
+        canWrite, opts?.signal,
+      );
+      if (mobile.ok || (!tokens.web && !tokens.client)) return mobile;
+    }
     if (tokens.web) {
       try {
-        const ws = await fetchWebCookiesViaWebToken(tokens.web, target.steamId);
-        webCache.set(target.id, ws);
-        return { ok: true, value: ws };
+        return { ok: true, value: await fetchWebCookiesViaWebToken(tokens.web) };
       } catch (err) {
         if (!tokens.client) return { ok: false, error: classifySessionError(err) };
       }
     }
-
-    if (tokens.client) {
-      const viaCm = await fetchWebCookiesViaCm(target, opts?.signal);
-      if (viaCm.ok) {
-        webCache.set(target.id, viaCm.value);
-      }
-      return viaCm;
+    if (!tokens.client && canAutoAcquireMobile(target)) {
+      return withMobileRefreshToken(
+        target, null, (token) => fetchWebCookiesViaMobileToken(target, token, canWrite),
+        canWrite, opts?.signal,
+      );
     }
-
-    if (target.source === 'account' && target.account.authKind === 'password') {
-      const acquired = await autoAcquireMobileRefreshForPassword(target, opts?.signal);
-      if (!acquired.ok) return acquired;
-      try {
-        const ws = await fetchWebCookiesViaMobileToken(target.id, acquired.value, target.steamId);
-        webCache.set(target.id, ws);
-        return { ok: true, value: ws };
-      } catch (err) {
-        return { ok: false, error: classifySessionError(err) };
-      }
-    }
-
-    // Fallback: use cached local Steam PC session from `local.vdf` (matching login & SteamID64).
-    const localToken = await readVerifiedLocalPcToken(target);
-    if (localToken) {
-      const viaCm = await fetchWebCookiesViaCm(target, opts?.signal);
-      if (viaCm.ok) {
-        webCache.set(target.id, viaCm.value);
-      }
-      return viaCm;
-    }
-
-    return {
-      ok: false,
-      error: makeErr(
-        'NO_SESSION',
-        m(
-          'Нет активной сессии — привяжите токен/пароль или подключите мобильную сессию',
-          'No active session — link a token/password or connect a mobile session',
-        ),
-      ),
-    };
-  })().finally(() => {
-    inflightWeb.delete(target.id);
+    return fetchWebCookiesViaCm(target, opts?.signal);
   });
 
-  inflightWeb.set(target.id, task);
-  return task;
-};
-
-/** Resolves a valid `MobileApp` access token (`aud` includes `'mobile'`, not `'derive'`). */
-export const resolveMobileAccessToken = async (
+/** Resolves a valid MobileApp access token. */
+export const resolveMobileAccessToken = (
   target: GuardTarget,
   opts?: { forceRefresh?: boolean; signal?: AbortSignal },
-): Promise<GuardSessionOutcome<CachedMobileAccessToken>> => {
-  if (opts?.forceRefresh) {
-    mobileAccessCache.delete(target.id);
-  } else {
-    const cached = mobileAccessCache.get(target.id);
-    if (cached && cached.expiresAt > Date.now() + ACCESS_TOKEN_MARGIN_MS) {
-      return { ok: true, value: cached };
-    }
-  }
-
-  const existing = inflightMobile.get(target.id);
-  if (existing && !opts?.forceRefresh) return existing;
-
-  const task = (async (): Promise<GuardSessionOutcome<CachedMobileAccessToken>> => {
-    const tokens = pickCandidateRefreshTokens(target);
-
-    const refreshFrom = async (refreshToken: string): Promise<CachedMobileAccessToken> => {
+): Promise<GuardSessionOutcome<CachedMobileAccessToken>> =>
+  resolveCachedSession(target, opts, mobileAccessCache, inflightMobile, ACCESS_TOKEN_MARGIN_MS, async (canWrite) => {
+    const { mobile } = await pickCandidateRefreshTokens(target);
+    if (!canWrite()) return { ok: false, error: sessionCanceled() };
+    return withMobileRefreshToken(target, mobile, async (refreshToken) => {
       const session = new LoginSession(EAuthTokenPlatformType.MobileApp);
       session.refreshToken = refreshToken;
       await session.refreshAccessToken();
-      if (!session.accessToken) {
-        throw new Error('Steam did not return a MobileApp access token');
-      }
-      const sid = session.steamID?.toString() || target.steamId || '';
-      return cacheAccessToken(target.id, session.accessToken, sid);
-    };
-
-    if (tokens.mobile) {
-      try {
-        const at = await refreshFrom(tokens.mobile);
-        return { ok: true, value: at };
-      } catch (err) {
-        const mapped = classifySessionError(err);
-        if (
-          mapped.code === 'TOKEN_EXPIRED' &&
-          target.source === 'account' &&
-          target.account.authKind === 'password' &&
-          target.guard?.sharedSecret
-        ) {
-          await saveMobileRefreshToken(target.id, null).catch(() => {});
-          volatileMobileRefresh.delete(target.id);
-          const fresh = await autoAcquireMobileRefreshForPassword(target, opts?.signal);
-          if (!fresh.ok) return fresh;
-          try {
-            return { ok: true, value: await refreshFrom(fresh.value) };
-          } catch (err2) {
-            return { ok: false, error: classifySessionError(err2) };
-          }
-        }
-        return { ok: false, error: mapped };
-      }
-    }
-
-    if (target.source === 'account' && target.account.authKind === 'password') {
-      const acquired = await autoAcquireMobileRefreshForPassword(target, opts?.signal);
-      if (!acquired.ok) return acquired;
-      try {
-        return { ok: true, value: await refreshFrom(acquired.value) };
-      } catch (err) {
-        return { ok: false, error: classifySessionError(err) };
-      }
-    }
-
-    return {
-      ok: false,
-      error: makeErr(
-        'NEEDS_MOBILE_SESSION',
-        m(
-          'Для push-входов, QR и мобильных операций нужна MobileApp-сессия (войдите один раз паролем или вставьте MobileApp JWT)',
-          'Push approvals, QR login, and mobile operations require a MobileApp session (sign in once with password or paste a MobileApp JWT)',
-        ),
-      ),
-    };
-  })().finally(() => {
-    inflightMobile.delete(target.id);
+      if (!session.accessToken) throw new Error('Steam did not return a MobileApp access token');
+      return cacheAccessToken(target, session.accessToken, refreshToken, session.steamID?.toString() ?? '', canWrite);
+    }, canWrite, opts?.signal);
   });
 
-  inflightMobile.set(target.id, task);
-  return task;
-};
+const connectCanceled = () => ({ ok: false as const, error: m('Авторизация отменена', 'Sign-in canceled') });
 
-/** One-time password login as `MobileApp` without overwriting the account's primary login secret. */
+/** One-time password login as MobileApp without overwriting the account's primary login secret. */
 export const connectMobileSessionWithPassword = async (params: {
   entryId: string;
   login?: string;
   password: string;
   askGuardCode: (kind: 'totp' | 'email') => Promise<string | null>;
   signal?: AbortSignal;
-}): Promise<{ ok: true; steamId: string } | { ok: false; error: string }> => {
+}): Promise<{ ok: true; steamId: string; persisted: boolean } | { ok: false; error: string }> => {
   const target = await resolveGuardTarget(params.entryId);
-  if (!target) {
-    return { ok: false, error: m('Запись не найдена', 'Entry not found') };
-  }
-  const login = (params.login ?? '').trim() || target.login;
-  const password =
-    params.password ||
-    (target.source === 'account' && target.account.authKind === 'password'
-      ? target.account.secret
-      : '');
-  if (!login) {
-    return { ok: false, error: m('Укажите логин Steam', 'Enter a Steam login') };
-  }
-  if (!password) {
-    return { ok: false, error: m('Введите пароль Steam', 'Enter your Steam password') };
-  }
+  if (params.signal?.aborted) return connectCanceled();
+  if (!target) return { ok: false, error: m('Запись не найдена', 'Entry not found') };
+  const gen = getSessionGen(target.id);
+  const login = params.login?.trim() || target.login;
+  const password = params.password ||
+    (target.source === 'account' && target.account.authKind === 'password' ? target.account.secret : '');
+  if (!login) return { ok: false, error: m('Укажите логин Steam', 'Enter a Steam login') };
+  if (!password) return { ok: false, error: m('Введите пароль Steam', 'Enter your Steam password') };
 
   const res = await acquireRefreshToken({
     login,
@@ -812,78 +802,92 @@ export const connectMobileSessionWithPassword = async (params: {
     askGuardCode: params.askGuardCode,
     signal: params.signal,
   });
+  if (params.signal?.aborted || getSessionGen(target.id) !== gen) return connectCanceled();
   if (!res.ok) {
-    if (res.error.kind === 'cancelled') {
-      return { ok: false, error: m('Авторизация отменена', 'Sign-in canceled') };
-    }
-    return { ok: false, error: res.error.message };
+    return res.error.kind === 'cancelled' ? connectCanceled() : { ok: false, error: res.error.message };
   }
-
-  if (target.steamId && res.data.steamId !== target.steamId) {
-    return {
-      ok: false,
-      error: m(
-        `Вошли в другой аккаунт (${res.data.steamId} вместо ${target.steamId})`,
-        `Signed into a different account (${res.data.steamId} instead of ${target.steamId})`,
-      ),
-    };
-  }
+  const identityError = guardSessionIdentityError(target, res.data.steamId);
+  if (identityError) return { ok: false, error: identityError.message };
 
   invalidateGuardSession(target.id);
-  const persisted = await saveMobileRefreshToken(target.id, res.data.refreshToken);
-  if (!persisted) volatileMobileRefresh.set(target.id, res.data.refreshToken);
-  if (res.data.accessToken) {
-    cacheAccessToken(target.id, res.data.accessToken, res.data.steamId);
+  const saveGen = getSessionGen(target.id);
+  const canWrite = () => !params.signal?.aborted && getSessionGen(target.id) === saveGen;
+  try {
+    const persisted = await persistMobileSession(target, res.data.refreshToken, canWrite);
+    if (!canWrite()) return connectCanceled();
+    invalidateGuardSession(target.id);
+    if (res.data.accessToken) {
+      // The completed save supersedes refreshes started while the old token was still on disk.
+      cacheAccessToken(target, res.data.accessToken, res.data.refreshToken, res.data.steamId, () => true);
+    }
+    return { ok: true, steamId: res.data.steamId, persisted };
+  } catch (err) {
+    return { ok: false, error: classifySessionError(err).message };
   }
-  return { ok: true, steamId: res.data.steamId };
 };
 
 export const connectMobileSessionWithToken = async (
   entryId: string,
   rawToken: string,
-): Promise<{ ok: true; steamId: string; platform: 'mobile' | 'web' | 'client' } | { ok: false; error: string }> => {
+  isCurrent: () => boolean = () => true,
+): Promise<{ ok: true; steamId: string; platform: 'mobile' | 'web' | 'client'; persisted: boolean } | { ok: false; error: string }> => {
+  const initialGen = getSessionGen(entryId);
   const target = await resolveGuardTarget(entryId);
-  if (!target) {
-    return { ok: false, error: m('Запись не найдена', 'Entry not found') };
-  }
+  if (!isCurrent() || getSessionGen(entryId) !== initialGen) return connectCanceled();
+  if (!target) return { ok: false, error: m('Запись не найдена', 'Entry not found') };
   const parsed = parseSteamTokenInput(rawToken);
   if (!parsed?.token) {
     return { ok: false, error: m('Некорректный JWT-токен Steam', 'Invalid Steam JWT token') };
   }
   const info = inspectSteamJwt(parsed.token);
-  if (!info || !info.isRefresh || !info.steamId) {
+  if (!info?.isRefresh || !info.steamId) {
     return {
       ok: false,
-      error: m(
-        'Нужен Refresh Token (JWT с aud: derive), а не access token',
-        'A Refresh Token (JWT with aud: derive) is required, not an access token',
-      ),
+      error: m('Нужен Refresh Token (JWT с aud: derive)', 'A Refresh Token (JWT with aud: derive) is required'),
     };
   }
   if (info.platform === 'unknown') {
-    return {
-      ok: false,
-      error: m('Не удалось определить платформу токена', 'Could not determine token platform'),
-    };
+    return { ok: false, error: m('Не удалось определить платформу токена', 'Could not determine token platform') };
   }
-  if (target.steamId && info.steamId !== target.steamId) {
-    return {
-      ok: false,
-      error: m(
-        `Токен принадлежит другому аккаунту (${info.steamId})`,
-        `Token belongs to a different account (${info.steamId})`,
-      ),
-    };
-  }
+  const identityError = guardSessionIdentityError(target, info.steamId);
+  if (identityError) return { ok: false, error: identityError.message };
 
   invalidateGuardSession(target.id);
-  const persisted = await saveMobileRefreshToken(target.id, parsed.token);
-  if (!persisted) volatileMobileRefresh.set(target.id, parsed.token);
-  return { ok: true, steamId: info.steamId, platform: info.platform };
+  const gen = getSessionGen(target.id);
+  const canWrite = () => isCurrent() && getSessionGen(target.id) === gen;
+  try {
+    const persisted = await persistMobileSession(target, parsed.token, canWrite);
+    if (!canWrite()) return connectCanceled();
+    invalidateGuardSession(target.id);
+    return { ok: true, steamId: info.steamId, platform: info.platform, persisted };
+  } catch (err) {
+    return { ok: false, error: classifySessionError(err).message };
+  }
 };
 
 export const disconnectMobileSession = async (entryId: string): Promise<void> => {
   invalidateGuardSession(entryId);
   volatileMobileRefresh.delete(entryId);
   await saveMobileRefreshToken(entryId, null);
+  // A refresh may have started while the old token was still on disk.
+  invalidateGuardSession(entryId);
+};
+
+export const clearRevokedMobileSession = async (
+  target: GuardTarget,
+  tokenId: string,
+  currentToken?: string,
+): Promise<void> => {
+  const stored = (await getGuardTarget(target.id))?.guard?.mobileRefreshToken;
+  const volatile = volatileMobileRefresh.get(target.id);
+  const revoked = (token: string | null | undefined): token is string =>
+    Boolean(token && (token === currentToken || inspectSteamJwt(token)?.jti === tokenId));
+  if (currentToken || revoked(stored) || revoked(volatile)) {
+    invalidateGuardSession(target.id);
+    if (revoked(volatile)) volatileMobileRefresh.delete(target.id);
+    if (revoked(stored)) {
+      await saveMobileRefreshToken(target.id, null, { expectedToken: stored });
+      invalidateGuardSession(target.id);
+    }
+  }
 };

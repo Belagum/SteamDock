@@ -5,6 +5,7 @@ import type {
   AuthorizedDeviceView,
   BulkImportOptions,
   BulkImportResult,
+  CancelPendingAuthenticatorResult,
   CheckProgressEvent,
   ConfirmationDetailsView,
   GuardCodeInfo,
@@ -12,7 +13,9 @@ import type {
   GuardEntryConfirmationsResult,
   GuardEntryView,
   GuardFetchError,
+  GuardMafileExportResult,
   GuardPreviewInfo,
+  GuardPromptReply,
   GuardPromptRequest,
   GuardRefreshProgressEvent,
   LoginProgressEvent,
@@ -47,12 +50,13 @@ const api = {
       };
     },
   },
-  copyText: (text: string) => ipcRenderer.invoke('app:copy-text', text) as Promise<void>,
+  copyText: (text: string, clearAfterMs?: number) =>
+    ipcRenderer.invoke('app:copy-text', text, clearAfterMs) as Promise<void>,
   accounts: {
     list: () => ipcRenderer.invoke('accounts:list') as Promise<SteamAccountView[]>,
     upsert: (input: SteamAccountInput) =>
       ipcRenderer.invoke('accounts:upsert', input) as Promise<
-        | { ok: true; account: SteamAccountView; linkedStandaloneGuard?: boolean }
+        | { ok: true; account: SteamAccountView; linkedStandaloneGuard?: boolean; preservedOldGuardAsStandalone?: boolean }
         | { ok: false; error: string }
       >,
     bulkImport: (text: string, opts?: BulkImportOptions) =>
@@ -66,6 +70,11 @@ const api = {
     list: () => ipcRenderer.invoke('guard:list') as Promise<GuardEntryView[]>,
     codesSnapshot: () => ipcRenderer.invoke('guard:codes-snapshot') as Promise<GuardCodesSnapshot>,
     syncTime: () => ipcRenderer.invoke('guard:sync-time') as Promise<SteamTimeSyncInfo>,
+    onTimeSynced: (cb: (info: SteamTimeSyncInfo) => void) => {
+      const handler = (_e: Electron.IpcRendererEvent, info: SteamTimeSyncInfo) => cb(info);
+      ipcRenderer.on('guard:time-synced', handler);
+      return () => { ipcRenderer.removeListener('guard:time-synced', handler); };
+    },
     preview: (raw: string) => ipcRenderer.invoke('guard:preview', raw) as Promise<GuardPreviewInfo>,
     pickFiles: (opts?: { multi?: boolean }) =>
       ipcRenderer.invoke('guard:pick-files', opts) as Promise<{
@@ -82,6 +91,18 @@ const api = {
         path?: string;
         error?: string;
       }>,
+    findRecovery: (entryId: string) =>
+      ipcRenderer.invoke('guard:find-recovery', entryId) as Promise<{
+        recoveryToken: string;
+        revocationCode: string | null;
+        pendingFinalize: boolean;
+      } | null>,
+    exportRecovery: (recoveryToken: string) =>
+      ipcRenderer.invoke('guard:export-recovery', recoveryToken) as Promise<GuardMafileExportResult>,
+    retryRecoverySave: (recoveryToken: string) =>
+      ipcRenderer.invoke('guard:retry-recovery-save', recoveryToken) as Promise<
+        { ok: true; entryId: string } | { ok: false; error: string }
+      >,
     exportAll: (includeSession = false) =>
       ipcRenderer.invoke('guard:export-all', { includeSession }) as Promise<{
         ok: boolean;
@@ -108,12 +129,12 @@ const api = {
       ipcRenderer.invoke('guard:unlink-local', entryId) as Promise<void>,
     connectSessionPassword: (req: { entryId: string; login?: string; password: string }) =>
       ipcRenderer.invoke('guard:connect-session-password', req) as Promise<
-        { ok: true; steamId: string } | { ok: false; error: string }
+        { ok: true; steamId: string; persisted: boolean } | { ok: false; error: string }
       >,
     cancelConnect: () => ipcRenderer.invoke('guard:cancel-connect') as Promise<void>,
     connectSessionToken: (entryId: string, token: string) =>
       ipcRenderer.invoke('guard:connect-session-token', { entryId, token }) as Promise<
-        | { ok: true; steamId: string; platform: 'mobile' | 'web' | 'client' }
+        | { ok: true; steamId: string; platform: 'mobile' | 'web' | 'client'; persisted: boolean }
         | { ok: false; error: string }
       >,
     disconnectSession: (entryId: string) =>
@@ -165,7 +186,7 @@ const api = {
     respondLoginApproval: (req: {
       entryId: string;
       clientId: string;
-      version: number;
+      version?: number;
       approve: boolean;
       persist?: boolean;
     }) =>
@@ -176,8 +197,8 @@ const api = {
       ipcRenderer.invoke('guard:devices', entryId) as Promise<
         { ok: true; devices: AuthorizedDeviceView[] } | { ok: false; error: GuardFetchError }
       >,
-    revokeDevice: (entryId: string, tokenId: string, action: 'logout' | 'permanent') =>
-      ipcRenderer.invoke('guard:revoke-device', { entryId, tokenId, action }) as Promise<
+    revokeDevice: (entryId: string, tokenId: string, action: 'logout' | 'permanent', isCurrent?: boolean) =>
+      ipcRenderer.invoke('guard:revoke-device', { entryId, tokenId, action, isCurrent }) as Promise<
         { ok: true } | { ok: false; error: string }
       >,
     status: (entryId: string) =>
@@ -198,11 +219,13 @@ const api = {
       ipcRenderer.invoke('guard:lifecycle-add-finalize', req) as Promise<
         { ok: true } | { ok: false; error: string; statusCode?: number }
       >,
-    lifecycleAddCancelPending: (entryId: string) =>
-      ipcRenderer.invoke('guard:lifecycle-add-cancel-pending', entryId) as Promise<void>,
+    lifecycleAddCancelPending: (entryId: string, opts?: { force?: boolean }) =>
+      ipcRenderer.invoke('guard:lifecycle-add-cancel-pending', { entryId, force: opts?.force }) as
+        Promise<CancelPendingAuthenticatorResult>,
     lifecycleRemoveRcode: (req: {
       entryId: string;
-      revocationCode: string;
+      revocationCode?: string;
+      useStoredRevocationCode?: boolean;
       targetScheme: 'email' | 'none';
       removeAllCookies: boolean;
     }) =>
@@ -269,8 +292,13 @@ const api = {
     },
     login: (accountId: string) => ipcRenderer.invoke('steam:login', accountId) as Promise<LoginResult>,
     cancelLogin: () => ipcRenderer.invoke('steam:cancel-login') as Promise<void>,
-    replyGuard: (code: string | null) =>
-      ipcRenderer.invoke('steam:guard-reply', code) as Promise<void>,
+    replyGuard: (reply: GuardPromptReply | string | null) =>
+      ipcRenderer.invoke('steam:guard-reply', reply) as Promise<void>,
+    onGuardPromptDismiss: (cb: (requestId: string) => void) => {
+      const handler = (_e: Electron.IpcRendererEvent, requestId: string) => cb(requestId);
+      ipcRenderer.on('steam:guard-prompt-dismiss', handler);
+      return () => { ipcRenderer.removeListener('steam:guard-prompt-dismiss', handler); };
+    },
     onLoginProgress: (cb: (evt: LoginProgressEvent) => void) => {
       const handler = (_e: Electron.IpcRendererEvent, evt: LoginProgressEvent) => cb(evt);
       ipcRenderer.on('steam:login-progress', handler);

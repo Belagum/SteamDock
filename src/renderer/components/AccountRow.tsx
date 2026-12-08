@@ -55,6 +55,7 @@ interface AccountRowProps {
   isChecking: boolean;
   guardCode: string | null;
   guardRemainingSeconds: number;
+  getCurrentGuardCode: () => string | null;
   pendingConfirmations: number;
   loginStep: LoginStep | null;
   anyBusy: boolean;
@@ -78,6 +79,7 @@ export const AccountRow = ({
   isChecking,
   guardCode,
   guardRemainingSeconds,
+  getCurrentGuardCode,
   pendingConfirmations,
   loginStep,
   anyBusy,
@@ -98,7 +100,7 @@ export const AccountRow = ({
   const initials = useMemo(() => initialsFor(account.label, account.login), [account.label, account.login]);
 
   const copyGuard = () => {
-    if (!guardCode) return;
+    if (!guardCode || getCurrentGuardCode() !== guardCode) return;
     void window.steamDock.copyText(guardCode);
     setCopiedGuard(true);
     setTimeout(() => setCopiedGuard(false), 1400);

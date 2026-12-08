@@ -4,7 +4,9 @@ import type {
   ConfirmationKind,
 } from '@shared/types';
 
-const ALLOWED_STEAM_IMG_HOSTS = /(^|\.)steamstatic\.com$|^steamcdn-a\.akamaihd\.net$/i;
+import { m } from '../i18n';
+
+const ALLOWED_STEAM_IMG_HOSTS = /^(?:[a-z0-9-]+\.)+steamstatic\.com$|^steamcdn-a\.akamaihd\.net$/i;
 
 /** Validates that a thumbnail/avatar URL belongs strictly to HTTPS Steam CDN hosts. */
 export const sanitizeSteamImageUrl = (raw: unknown): string | null => {
@@ -76,223 +78,247 @@ export const decodeHtmlEntities = (input: string): string =>
     return NAMED_ENTITIES[code.toLowerCase()] ?? match;
   });
 
-export const stripHtmlToText = (html: string): string =>
-  decodeHtmlEntities(
-    html
-      .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, ' ')
-      .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, ' ')
-      .replace(/<br\s*\/?>/gi, '\n')
-      .replace(/<\/(p|div|li|h[1-6]|tr)>/gi, '\n')
-      .replace(/<[^>]+>/g, ' '),
-  )
-    .replace(/[ \t\r]+/g, ' ')
-    .replace(/\n[ \t]+/g, '\n')
-    .replace(/\n{2,}/g, '\n')
-    .trim();
 
-const extractAttr = (tag: string, name: string): string | null => {
-  const re = new RegExp(`\\b${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)')`, 'i');
-  const m = tag.match(re);
-  return m ? decodeHtmlEntities(m[1] ?? m[2] ?? '').trim() || null : null;
+interface HtmlElement {
+  tag: string;
+  attrs: Map<string, string>;
+  classes: Set<string>;
+  children: HtmlNode[];
+  parent: HtmlElement | null;
+}
+
+type HtmlNode = HtmlElement | string;
+
+const VOID_TAGS = new Set([
+  'area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link', 'meta',
+  'param', 'source', 'track', 'wbr',
+]);
+const RAW_TAGS = new Set(['script', 'style', 'textarea', 'title']);
+const LINE_BREAK_TAGS = new Set(['br', 'p', 'div', 'li', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'tr']);
+
+const parseHtml = (html: string) => {
+  const root: HtmlElement = { tag: '', attrs: new Map(), classes: new Set(), children: [], parent: null };
+  const elements: HtmlElement[] = [];
+  const stack = [root];
+  const tagStart = /<(\/?)([a-z][a-z0-9:-]*)(?=[\s/>])/iy;
+  const attribute = /([^\s"'<>/=]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<> ]+)))?/y;
+  let index = 0;
+  let malformed = false;
+
+  while (index < html.length) {
+    const parent = stack[stack.length - 1]!;
+    if (html.startsWith('<!--', index)) {
+      const end = html.indexOf('-->', index + 4);
+      if (end < 0) { malformed = true; break; }
+      index = end + 3;
+      continue;
+    }
+    if (html.startsWith('<!', index) || html.startsWith('<?', index)) {
+      const end = html.indexOf('>', index + 2);
+      if (end < 0) { malformed = true; break; }
+      index = end + 1;
+      continue;
+    }
+    tagStart.lastIndex = index;
+    const start = tagStart.exec(html);
+    if (!start) {
+      const next = html.indexOf('<', index + 1);
+      const end = next < 0 ? html.length : next;
+      parent.children.push(decodeHtmlEntities(html.slice(index, end)));
+      index = end;
+      continue;
+    }
+
+    const closing = start[1] === '/';
+    const tag = start[2]!.toLowerCase();
+    const attrs = new Map<string, string>();
+    index = tagStart.lastIndex;
+    while (index < html.length && html[index] !== '>' && !html.startsWith('/>', index)) {
+      if (/\s/.test(html[index]!)) {
+        index++;
+        continue;
+      }
+      attribute.lastIndex = index;
+      const match = attribute.exec(html);
+      if (!match) {
+        malformed = true;
+        index++;
+        continue;
+      }
+      const name = match[1]!.toLowerCase();
+      if (!attrs.has(name)) attrs.set(name, decodeHtmlEntities(match[2] ?? match[3] ?? match[4] ?? ''));
+      index = attribute.lastIndex;
+    }
+    if (index >= html.length) { malformed = true; break; }
+    const selfClosing = html.startsWith('/>', index);
+    index += selfClosing ? 2 : 1;
+
+    if (closing) {
+      if (VOID_TAGS.has(tag)) continue;
+      let openIndex = stack.length - 1;
+      while (openIndex > 0 && stack[openIndex]!.tag !== tag) openIndex--;
+      if (openIndex >= 1) {
+        if (openIndex !== stack.length - 1) malformed = true;
+        stack.length = openIndex;
+      } else {
+        malformed = true;
+      }
+      continue;
+    }
+
+    if (RAW_TAGS.has(tag)) {
+      const end = new RegExp('</' + tag + '\\s*>', 'ig');
+      end.lastIndex = index;
+      if (!end.exec(html)) { malformed = true; break; }
+      index = end.lastIndex;
+      continue;
+    }
+
+    const classes = new Set((attrs.get('class') ?? '').split(/[\t\n\f\r ]+/).filter(Boolean));
+    const element = { tag, attrs, classes, children: [], parent };
+    parent.children.push(element);
+    elements.push(element);
+    if (!VOID_TAGS.has(tag) && !selfClosing) stack.push(element);
+  }
+
+  return { root, elements, malformed: malformed || stack.length > 1 };
 };
 
+const descendants = function* (element: HtmlElement): Generator<HtmlElement> {
+  const pending = [...element.children].reverse();
+  while (pending.length) {
+    const node = pending.pop()!;
+    if (typeof node === 'string') continue;
+    yield node;
+    for (let i = node.children.length - 1; i >= 0; i--) pending.push(node.children[i]!);
+  }
+};
+
+const textContent = (element: HtmlElement): string => {
+  const out: string[] = [];
+  const pending: HtmlNode[] = [element];
+  while (pending.length) {
+    const node = pending.pop()!;
+    if (typeof node === 'string') {
+      out.push(node);
+      continue;
+    }
+    const separator = LINE_BREAK_TAGS.has(node.tag) ? '\n' : ' ';
+    out.push(separator);
+    pending.push(separator);
+    for (let i = node.children.length - 1; i >= 0; i--) pending.push(node.children[i]!);
+  }
+  return out.join('').split('\n').map((line) => line.replace(/[\t\r ]+/g, ' ').trim())
+    .filter(Boolean).join('\n');
+};
+
+export const stripHtmlToText = (html: string): string => textContent(parseHtml(html).root);
+
+const isItem = (el: HtmlElement) => el.classes.has('trade_item') || el.classes.has('econ_item');
+const attr = (el: HtmlElement | undefined, name: string) => el?.attrs.get(name)?.trim() || null;
+const firstImage = (el: HtmlElement | undefined) => el
+  ? [...descendants(el)].find((node) => node.tag === 'img')
+  : undefined;
+const readText = (el: HtmlElement | undefined) => el ? textContent(el) : '';
 const HEX_COLOR_RE = /#[0-9a-fA-F]{6}\b/;
 
-const extractItemsFromBlock = (blockHtml: string): ConfirmationItemView[] => {
-  const items: ConfirmationItemView[] = [];
-  // Match individual trade_item / econ_item containers
-  const itemRe =
-    /<div\b[^>]*class="[^"]*\btrade_item\b[^"]*"[^>]*>([\s\S]*?)<\/div>(?=\s*(?:<div\b[^>]*class="[^"]*\btrade_item\b|<\/div>|$))/gi;
-  let match: RegExpExecArray | null;
-  while ((match = itemRe.exec(blockHtml)) !== null) {
-    const fullTag = match[0].slice(0, match[0].indexOf('>') + 1);
-    const inner = match[1] ?? '';
-    const style = extractAttr(fullTag, 'style') ?? '';
-    const colorMatch = style.match(HEX_COLOR_RE);
-    const imgMatch = inner.match(/<img\b[^>]*>/i);
-    const imgSrc = imgMatch ? sanitizeSteamImageUrl(extractAttr(imgMatch[0], 'src')) : null;
-    const altName = imgMatch ? extractAttr(imgMatch[0], 'alt') : null;
-    const titleAttr = extractAttr(fullTag, 'data-name') ?? extractAttr(fullTag, 'title');
-    const innerText = stripHtmlToText(inner).replace(/\s+/g, ' ').trim();
-    const name = titleAttr || altName || innerText || 'Steam Item';
-
-    const amountMatch = inner.match(/class="[^"]*item_amount[^"]*"[^>]*>([^<]+)</i);
-    items.push({
-      name,
-      icon: imgSrc,
-      rarityColor: colorMatch ? colorMatch[0] : null,
-      ...(amountMatch?.[1]?.trim() ? { amount: decodeHtmlEntities(amountMatch[1].trim()) } : {}),
-    });
+const isNestedIn = (el: HtmlElement, stop: HtmlElement, predicate: (ancestor: HtmlElement) => boolean): boolean => {
+  for (let parent = el.parent; parent && parent !== stop; parent = parent.parent) {
+    if (predicate(parent)) return true;
   }
-
-  // Fallback: pick item images if Steam uses nested tags inside trade_item
-  if (items.length === 0) {
-    const imgRe = /<img\b[^>]*>/gi;
-    while ((match = imgRe.exec(blockHtml)) !== null) {
-      const src = sanitizeSteamImageUrl(extractAttr(match[0], 'src'));
-      if (!src || /avatar/i.test(src)) continue;
-      const name =
-        extractAttr(match[0], 'title') ??
-        extractAttr(match[0], 'alt') ??
-        'Steam Item';
-      items.push({ name, icon: src, rarityColor: null });
-    }
-  }
-  return items;
+  return false;
 };
 
-/**
- * Finds the inner HTML of the first `<div>` whose class contains `className`,
- * tracking nested `<div>` tags so complex trade boxes are sliced accurately.
- */
-const extractDivByClass = (html: string, className: string, fromIndex = 0): string | null => {
-  const openRe = new RegExp(`<div\\b[^>]*class="[^"]*\\b${className}\\b[^"]*"[^>]*>`, 'gi');
-  openRe.lastIndex = fromIndex;
-  const start = openRe.exec(html);
-  if (!start) return null;
+const readTradeItems = (section: HtmlElement): { items: ConfirmationItemView[]; incomplete: boolean } => {
+  const nodes = [...descendants(section)];
+  const items = nodes.filter((el) => isItem(el) && !isNestedIn(el, section, isItem)).map((el) => {
+    const image = firstImage(el);
+    const amount = readText([...descendants(el)].find((child) => child.classes.has('item_amount')));
+    return {
+      name: attr(el, 'data-name') || attr(el, 'title') || attr(image, 'alt') ||
+        textContent(el).replace(/\s+/g, ' ') || 'Steam Item',
+      icon: sanitizeSteamImageUrl(attr(image, 'src')),
+      rarityColor: attr(el, 'style')?.match(HEX_COLOR_RE)?.[0] ?? null,
+      ...(amount ? { amount } : {}),
+    };
+  });
 
-  let depth = 1;
-  const tagRe = /<\/?div\b[^>]*>/gi;
-  tagRe.lastIndex = start.index + start[0].length;
-  let token: RegExpExecArray | null;
-  while ((token = tagRe.exec(html)) !== null) {
-    if (token[0].startsWith('</')) {
-      depth--;
-      if (depth === 0) {
-        return html.slice(start.index + start[0].length, token.index);
-      }
-    } else if (!token[0].endsWith('/>')) {
-      depth++;
-    }
+  // Preserve recognizable item images in unfamiliar markup and flag the result as partial.
+  const unwrappedImages = nodes.filter((el) =>
+    el.tag === 'img' && !isNestedIn(el, section, isItem) && !/avatar/i.test(attr(el, 'src') ?? ''));
+  for (const image of unwrappedImages) {
+    const icon = sanitizeSteamImageUrl(attr(image, 'src'));
+    if (icon) items.push({ name: attr(image, 'title') || attr(image, 'alt') || 'Steam Item', icon, rarityColor: null });
   }
-  return html.slice(start.index + start[0].length);
+  return { items, incomplete: unwrappedImages.length > 0 };
 };
 
-/**
- * Strictly parses the HTML fragment returned by Steam's `/mobileconf/details/<id>`
- * into plain-text fields and allowlisted CDN image URLs (never rendered as raw HTML).
- */
 export const parseConfirmationDetailsHtml = (
   html: string,
   confirmationId: string,
 ): ConfirmationDetailsView => {
-  const safeHtml = html
-    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, '')
-    .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, '');
+  const { root, elements, malformed } = parseHtml(html);
+  const byClass = (name: string) => elements.find((el) => el.classes.has(name));
+  const trade = byClass('tradeoffer') ?? byClass('trade_offer') ?? byClass('tradeoffer_items') ?? byClass('mobileconf_trade_area');
+  const lines = textContent(root).split('\n').filter(Boolean);
 
-  const isTrade =
-    /\btradeoffer\b/i.test(safeHtml) ||
-    /\btrade_offer\b/i.test(safeHtml) ||
-    /\btradeoffer_items\b/i.test(safeHtml);
+  if (trade) {
+    const scope = trade.classes.has('tradeoffer_items') ? root : trade;
+    const nodes = [...descendants(scope)];
+    const sections = nodes.filter((el) => el.classes.has('tradeoffer_items'));
+    const primary = sections.filter((el) => el.classes.has('primary') && !el.classes.has('secondary'));
+    const secondary = sections.filter((el) => el.classes.has('secondary') && !el.classes.has('primary'));
+    const give = primary.map(readTradeItems);
+    const receive = secondary.map(readTradeItems);
+    const inRecognizedSection = (el: HtmlElement) => primary.includes(el) || secondary.includes(el);
+    const incomplete = malformed || primary.length !== 1 || secondary.length !== 1 ||
+      sections.some((el) => !inRecognizedSection(el)) ||
+      nodes.some((el) => isItem(el) && !isNestedIn(el, scope, inRecognizedSection)) ||
+      [...give, ...receive].some((section) => section.incomplete);
 
-  if (isTrade) {
-    const primaryBlock = extractDivByClass(safeHtml, 'primary');
-    const secondaryBlock = extractDivByClass(safeHtml, 'secondary');
-    const giveItems = primaryBlock ? extractItemsFromBlock(primaryBlock) : [];
-    const receiveItems = secondaryBlock ? extractItemsFromBlock(secondaryBlock) : [];
-
-    const headerBlock =
-      extractDivByClass(safeHtml, 'tradeoffer_header') ??
-      extractDivByClass(safeHtml, 'mobileconf_trade_area');
-    const partnerNameMatch =
-      safeHtml.match(/class="[^"]*tradeoffer_partner[^"]*"[^>]*>([\s\S]*?)<\/(?:div|span|a)>/i) ??
-      safeHtml.match(/class="[^"]*persona[^"]*"[^>]*>([\s\S]*?)<\/(?:div|span|a)>/i);
-    const partnerName = partnerNameMatch
-      ? stripHtmlToText(partnerNameMatch[1]!)
-      : headerBlock
-        ? stripHtmlToText(headerBlock).split('\n')[0]
-        : undefined;
-
-    const avatarBlock =
-      extractDivByClass(safeHtml, 'tradeoffer_avatar') ??
-      extractDivByClass(safeHtml, 'playerAvatar');
-    const avatarImg = avatarBlock?.match(/<img\b[^>]*>/i);
-    const partnerAvatar = avatarImg
-      ? sanitizeSteamImageUrl(extractAttr(avatarImg[0], 'src'))
-      : null;
-
-    const quoteBlock = extractDivByClass(safeHtml, 'quote');
-    const tradeMessage = quoteBlock ? stripHtmlToText(quoteBlock) || undefined : undefined;
-
-    const warnBlock =
-      extractDivByClass(safeHtml, 'tradeoffer_footer_warning') ??
-      extractDivByClass(safeHtml, 'mobileconf_warning');
-    const tradeWarning = warnBlock ? stripHtmlToText(warnBlock) || undefined : undefined;
-
-    const lines = stripHtmlToText(safeHtml)
-      .split('\n')
-      .map((s) => s.trim())
-      .filter(Boolean)
-      .slice(0, 16);
-
+    const header = byClass('tradeoffer_header') ?? byClass('mobileconf_trade_area');
+    const partnerName = readText(byClass('tradeoffer_partner') ?? byClass('persona')) ||
+      readText(header).split('\n')[0];
+    const avatar = firstImage(byClass('tradeoffer_avatar') ?? byClass('playerAvatar'));
+    const tradeMessage = readText(byClass('quote'));
+    const tradeWarning = readText(byClass('tradeoffer_footer_warning') ?? byClass('mobileconf_warning'));
     return {
       id: confirmationId,
       kind: 'trade',
       ...(partnerName ? { partnerName } : {}),
-      partnerAvatar,
+      partnerAvatar: sanitizeSteamImageUrl(attr(avatar, 'src')),
       ...(tradeMessage ? { tradeMessage } : {}),
       ...(tradeWarning ? { tradeWarning } : {}),
-      giveItems,
-      receiveItems,
-      lines,
+      ...(incomplete ? { parseWarning: m(
+        'Структура обмена изменилась. Список предметов может быть неполным.',
+        'Unexpected trade layout. The item list may be incomplete.',
+      ) } : {}),
+      giveItems: give.flatMap((section) => section.items),
+      receiveItems: receive.flatMap((section) => section.items),
+      lines: lines.slice(0, 16),
     };
   }
 
-  const isMarket =
-    /\bmobileconf_listing_prices\b/i.test(safeHtml) ||
-    /\bmarket_listing\b/i.test(safeHtml) ||
-    /\blisting_item_details\b/i.test(safeHtml);
-
-  if (isMarket) {
-    const itemNameMatch =
-      safeHtml.match(/id="listing_item_name"[^>]*>([\s\S]*?)<\/(?:span|div|h\d)>/i) ??
-      safeHtml.match(/class="[^"]*listing_item_name[^"]*"[^>]*>([\s\S]*?)<\/(?:span|div|h\d)>/i);
-    const itemGameMatch =
-      safeHtml.match(/id="listing_item_game"[^>]*>([\s\S]*?)<\/(?:span|div)>/i) ??
-      safeHtml.match(/class="[^"]*listing_item_game[^"]*"[^>]*>([\s\S]*?)<\/(?:span|div)>/i);
-
-    const imgMatch = safeHtml.match(/<img\b[^>]*>/i);
-    const itemIcon = imgMatch ? sanitizeSteamImageUrl(extractAttr(imgMatch[0], 'src')) : null;
-
-    const priceBlock = extractDivByClass(safeHtml, 'mobileconf_listing_prices');
-    const priceLines = priceBlock
-      ? stripHtmlToText(priceBlock)
-          .split('\n')
-          .map((s) => s.trim())
-          .filter(Boolean)
-      : [];
-
-    const allLines = stripHtmlToText(safeHtml)
-      .split('\n')
-      .map((s) => s.trim())
-      .filter(Boolean)
-      .slice(0, 16);
-
+  const prices = byClass('mobileconf_listing_prices');
+  const listing = byClass('listing_item_details') ?? byClass('market_listing');
+  if (prices || listing) {
+    const listingField = (name: string) => readText(elements.find((el) => attr(el, 'id') === name) ?? byClass(name));
+    const itemName = listingField('listing_item_name');
+    const itemGame = listingField('listing_item_game');
+    const [youReceive, buyerPays] = readText(prices).split('\n');
     return {
       id: confirmationId,
       kind: 'market',
-      ...(itemNameMatch ? { itemName: stripHtmlToText(itemNameMatch[1]!) } : {}),
-      ...(itemGameMatch ? { itemGame: stripHtmlToText(itemGameMatch[1]!) } : {}),
-      itemIcon,
-      ...(priceLines[0] ? { youReceive: priceLines[0] } : {}),
-      ...(priceLines[1] ? { buyerPays: priceLines[1] } : {}),
+      ...(itemName ? { itemName } : {}),
+      ...(itemGame ? { itemGame } : {}),
+      itemIcon: sanitizeSteamImageUrl(attr(firstImage(listing ?? root), 'src')),
+      ...(youReceive ? { youReceive } : {}),
+      ...(buyerPays ? { buyerPays } : {}),
       giveItems: [],
       receiveItems: [],
-      lines: allLines,
+      lines: lines.slice(0, 16),
     };
   }
 
-  const lines = stripHtmlToText(safeHtml)
-    .split('\n')
-    .map((s) => s.trim())
-    .filter(Boolean)
-    .slice(0, 20);
-
-  return {
-    id: confirmationId,
-    kind: 'generic',
-    giveItems: [],
-    receiveItems: [],
-    lines,
-  };
+  return { id: confirmationId, kind: 'generic', giveItems: [], receiveItems: [], lines: lines.slice(0, 20) };
 };

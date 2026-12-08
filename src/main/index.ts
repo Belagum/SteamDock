@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type {
@@ -6,6 +7,7 @@ import type {
   BulkImportOptions,
   CheckProgressEvent,
   GuardCodeInfo,
+  GuardPromptReply,
   GuardPromptRequest,
   LoginProgressEvent,
   LoginResult,
@@ -14,12 +16,14 @@ import type {
   SteamAccountInput,
   SteamStatus,
 } from '@shared/types';
-import { BrowserWindow, app, clipboard, dialog, ipcMain } from 'electron';
+import { BrowserWindow, app, clipboard, dialog } from 'electron';
+import { createClipboardWriter } from './clipboard';
 import { m } from './i18n';
+import { mainWindowIpcHandler } from './ipc';
 import { checkLocalPcSteamAccount, checkSteamAccount } from './steam/checker';
 import { clearSteamSession } from './steam/clear-session';
 import { registerGuardIpc } from './steam/guard-ipc';
-import { invalidateGuardSession } from './steam/guard-session';
+import { clearVolatileMobileToken, invalidateGuardSession } from './steam/guard-session';
 import { type StoredSteamAccount, loginSteamAccount } from './steam/index';
 import {
   removePcSteamAccount,
@@ -60,7 +64,40 @@ const __dirname = fileURLToPath(new URL('.', import.meta.url));
 let mainWindow: BrowserWindow | null = null;
 let activeLoginAbort: AbortController | null = null;
 let activeCheckAbort: AbortController | null = null;
-let pendingGuardResolve: ((code: string | null) => void) | null = null;
+type GuardPromptOwner = 'login' | 'guard-connect';
+const pendingGuardPrompts = new Map<string, {
+  owner: GuardPromptOwner;
+  operation: AbortSignal;
+  resolve: (code: string | null) => void;
+}>();
+
+const dismissGuardPrompts = (owner: GuardPromptOwner, operation: AbortSignal): void => {
+  for (const prompt of pendingGuardPrompts.values()) {
+    if (prompt.owner === owner && prompt.operation === operation) prompt.resolve(null);
+  }
+};
+
+const promptGuardCode = (
+  owner: GuardPromptOwner,
+  operation: AbortSignal,
+  req: Omit<GuardPromptRequest, 'requestId'>,
+): Promise<string | null> => {
+  const window = mainWindow;
+  if (!window || window.isDestroyed() || operation.aborted) return Promise.resolve(null);
+  const requestId = randomUUID();
+  return new Promise((resolve) => {
+    const onAbort = () => settle(null);
+    const settle = (code: string | null) => {
+      pendingGuardPrompts.delete(requestId);
+      operation.removeEventListener('abort', onAbort);
+      resolve(code);
+      if (!window.isDestroyed()) window.webContents.send('steam:guard-prompt-dismiss', requestId);
+    };
+    pendingGuardPrompts.set(requestId, { owner, operation, resolve: settle });
+    operation.addEventListener('abort', onAbort, { once: true });
+    window.webContents.send('steam:guard-prompt', { ...req, requestId });
+  });
+};
 
 const gotLock = app.requestSingleInstanceLock();
 if (!gotLock) {
@@ -88,6 +125,11 @@ const createWindow = () => {
     },
   });
 
+  mainWindow.webContents.on('will-navigate', (event) => event.preventDefault());
+  mainWindow.webContents.on('will-frame-navigate', (event) => event.preventDefault());
+  mainWindow.webContents.on('will-redirect', (event) => event.preventDefault());
+  mainWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+
   mainWindow.on('ready-to-show', () => {
     mainWindow?.show();
   });
@@ -100,6 +142,7 @@ const createWindow = () => {
   });
 
   mainWindow.on('closed', () => {
+    for (const prompt of pendingGuardPrompts.values()) prompt.resolve(null);
     mainWindow = null;
   });
 
@@ -143,35 +186,42 @@ const withSteamChange = async <Result>(busy: Result, run: () => Promise<Result>)
 };
 
 const registerIpc = () => {
-  ipcMain.handle('window:minimize', () => mainWindow?.minimize());
-  ipcMain.handle('window:toggle-maximize', () => {
+  const handle = mainWindowIpcHandler(() => mainWindow);
+  handle('window:minimize', () => mainWindow?.minimize());
+  handle('window:toggle-maximize', () => {
     if (!mainWindow) return false;
     if (mainWindow.isMaximized()) mainWindow.unmaximize();
     else mainWindow.maximize();
     return mainWindow.isMaximized();
   });
-  ipcMain.handle('window:close', () => mainWindow?.close());
-  ipcMain.handle('window:is-maximized', () => mainWindow?.isMaximized() ?? false);
+  handle('window:close', () => mainWindow?.close());
+  handle('window:is-maximized', () => mainWindow?.isMaximized() ?? false);
 
-  ipcMain.handle('app:copy-text', (_e, text: string) => {
-    clipboard.writeText(String(text ?? ''));
+  const writeClipboardText = createClipboardWriter(clipboard);
+  handle('app:copy-text', (_e, text: string, clearAfterMs?: number) => {
+    writeClipboardText(String(text ?? ''), clearAfterMs);
   });
 
-  ipcMain.handle('accounts:list', () => listAccounts());
-  ipcMain.handle('accounts:upsert', async (_e, input: SteamAccountInput) => {
+  handle('accounts:list', () => listAccounts());
+  handle('accounts:upsert', async (_e, input: SteamAccountInput) => {
     const res = await upsertAccount(input);
-    if (res.ok) invalidateGuardSession(res.account.id);
+    if (res.ok) {
+      clearVolatileMobileToken(res.account.id);
+      invalidateGuardSession(res.account.id);
+    }
     return res;
   });
-  ipcMain.handle('accounts:bulk-import', (_e, text: string, opts?: BulkImportOptions) =>
+  handle('accounts:bulk-import', (_e, text: string, opts?: BulkImportOptions) =>
     bulkImportAccounts(text, opts),
   );
-  ipcMain.handle('accounts:delete', async (_e, id: string, opts?: { keepGuard?: boolean }) => {
+  handle('accounts:delete', async (_e, id: string, opts?: { keepGuard?: boolean }) => {
+    clearVolatileMobileToken(id);
     invalidateGuardSession(id);
-    return deleteAccount(id, opts);
+    await deleteAccount(id, opts);
+    invalidateGuardSession(id);
   });
 
-  ipcMain.handle('accounts:guard-code', async (_e, id: string): Promise<GuardCodeInfo | null> => {
+  handle('accounts:guard-code', async (_e, id: string): Promise<GuardCodeInfo | null> => {
     const acc = await getStoredAccount(id);
     const secret = acc?.guard?.sharedSecret ?? acc?.sharedSecret;
     if (!secret) return null;
@@ -184,31 +234,16 @@ const registerIpc = () => {
     };
   });
 
-  const promptGuardCode = (req: GuardPromptRequest): Promise<string | null> =>
-    new Promise<string | null>((resolve) => {
-      if (pendingGuardResolve) {
-        const prev = pendingGuardResolve;
-        pendingGuardResolve = null;
-        prev(null);
-      }
-      pendingGuardResolve = resolve;
-      if (mainWindow && !mainWindow.isDestroyed()) {
-        mainWindow.webContents.send('steam:guard-prompt', req);
-      } else {
-        pendingGuardResolve = null;
-        resolve(null);
-      }
-    });
-
   registerGuardIpc({
     getWindow: () => mainWindow,
-    askGuardCode: promptGuardCode,
+    askGuardCode: (req, operation) => promptGuardCode('guard-connect', operation, req),
+    dismissGuardPrompts: (operation) => dismissGuardPrompts('guard-connect', operation),
   });
 
-  ipcMain.handle('settings:get', () => getSettings());
-  ipcMain.handle('settings:update', (_e, patch: Partial<AppSettings>) => updateSettings(patch));
+  handle('settings:get', () => getSettings());
+  handle('settings:update', (_e, patch: Partial<AppSettings>) => updateSettings(patch));
 
-  ipcMain.handle('steam:status', async (): Promise<SteamStatus> => {
+  handle('steam:status', async (): Promise<SteamStatus> => {
     const settings = await getSettings();
     const [install, autoInstall, detectedPaths] = await Promise.all([
       findSteamInstall(settings.steamPath),
@@ -226,7 +261,7 @@ const registerIpc = () => {
     };
   });
 
-  ipcMain.handle('steam:pick-dir', async (): Promise<PickSteamDirResult> => {
+  handle('steam:pick-dir', async (): Promise<PickSteamDirResult> => {
     if (!mainWindow) return { canceled: true, valid: false, path: null };
     const settings = await getSettings();
     const res = await dialog.showOpenDialog(mainWindow, {
@@ -248,9 +283,9 @@ const registerIpc = () => {
     };
   });
 
-  ipcMain.handle('steam:remove-saved-dir', (_e, dir: string) => removeSavedSteamPath(dir));
+  handle('steam:remove-saved-dir', (_e, dir: string) => removeSavedSteamPath(dir));
 
-  ipcMain.handle('steam:clear-session', () => withSteamChange(
+  handle('steam:clear-session', () => withSteamChange(
     { ok: false, message: busySteamMessage() },
     async () => clearSteamSession((await getSettings()).steamPath),
   ));
@@ -262,12 +297,12 @@ const registerIpc = () => {
     }
   };
 
-  ipcMain.handle('steam:cancel-check', () => {
+  handle('steam:cancel-check', () => {
     activeCheckAbort?.abort();
     activeCheckAbort = null;
   });
 
-  ipcMain.handle(
+  handle(
     'steam:check-account',
     async (_e, accountId: string): Promise<AccountCheckResult | null> => {
       const acc = await getStoredAccount(accountId);
@@ -308,7 +343,7 @@ const registerIpc = () => {
     },
   );
 
-  ipcMain.handle(
+  handle(
     'steam:check-all',
     async (_e, accountIds?: string[]): Promise<{ checked: number; total: number; canceled: boolean }> => {
       activeCheckAbort?.abort();
@@ -424,9 +459,9 @@ const registerIpc = () => {
     return result;
   };
 
-  ipcMain.handle('pc:list', () => buildPcAccountList());
+  handle('pc:list', () => buildPcAccountList());
 
-  ipcMain.handle(
+  handle(
     'pc:login',
     (_e, req: { steamId: string; login: string }): Promise<LoginResult> => withSteamChange(
       { ok: false, error: busySteamMessage() },
@@ -455,7 +490,7 @@ const registerIpc = () => {
     ),
   );
 
-  ipcMain.handle('pc:remove', (_e, req: { steamId: string; login: string }) => withSteamChange(
+  handle('pc:remove', (_e, req: { steamId: string; login: string }) => withSteamChange(
     { ok: false, error: busySteamMessage() }, async () => {
       const settings = await getSettings();
       const res = await removePcSteamAccount(req.steamId, req.login, settings.steamPath);
@@ -464,7 +499,7 @@ const registerIpc = () => {
     },
   ));
 
-  ipcMain.handle(
+  handle(
     'pc:check',
     async (_e, req: { steamId: string; login: string }): Promise<AccountCheckResult> => {
       activeCheckAbort?.abort();
@@ -511,7 +546,7 @@ const registerIpc = () => {
     },
   );
 
-  ipcMain.handle(
+  handle(
     'pc:check-all',
     async (): Promise<{ checked: number; total: number; canceled: boolean }> => {
       activeCheckAbort?.abort();
@@ -578,35 +613,32 @@ const registerIpc = () => {
     },
   );
 
-  ipcMain.handle('steam:guard-reply', (_e, code: string | null) => {
-    if (pendingGuardResolve) {
-      const resolve = pendingGuardResolve;
-      pendingGuardResolve = null;
-      resolve(code);
+  handle('steam:guard-reply', (_e, reply: GuardPromptReply | string | null) => {
+    const requestId = reply && typeof reply === 'object' ? reply.requestId : undefined;
+    const code = reply && typeof reply === 'object' ? reply.code : reply;
+    if (code !== null && typeof code !== 'string') return;
+    if (requestId !== undefined) {
+      if (typeof requestId === 'string') pendingGuardPrompts.get(requestId)?.resolve(code);
+    } else if (pendingGuardPrompts.size === 1) {
+      pendingGuardPrompts.values().next().value?.resolve(code);
     }
   });
 
-  ipcMain.handle('steam:cancel-login', () => {
-    if (pendingGuardResolve) {
-      const resolve = pendingGuardResolve;
-      pendingGuardResolve = null;
-      resolve(null);
-    }
-    activeLoginAbort?.abort();
+  handle('steam:cancel-login', () => {
+    const controller = activeLoginAbort;
+    if (!controller) return;
+    controller.abort();
+    dismissGuardPrompts('login', controller.signal);
   });
 
-  ipcMain.handle('steam:login', (_e, accountId: string): Promise<LoginResult> => withSteamChange(
+  handle('steam:login', (_e, accountId: string): Promise<LoginResult> => withSteamChange(
     { ok: false, error: busySteamMessage() },
     async () => {
       const controller = new AbortController();
       activeLoginAbort = controller;
 
       const sendProgress = (evt: LoginProgressEvent) => {
-        if (evt.step !== 'waiting-guard' && pendingGuardResolve) {
-          const resolve = pendingGuardResolve;
-          pendingGuardResolve = null;
-          resolve(null);
-        }
+        if (evt.step !== 'waiting-guard') dismissGuardPrompts('login', controller.signal);
         if (mainWindow && !mainWindow.isDestroyed()) {
           mainWindow.webContents.send('steam:login-progress', evt);
         }
@@ -621,16 +653,9 @@ const registerIpc = () => {
           customSteamPath: settings.steamPath,
           invisible: settings.steamInvisible,
           onProgress: sendProgress,
-          askGuardCode: (kind) =>
-            new Promise<string | null>((resolve) => {
-              pendingGuardResolve = resolve;
-              const req: GuardPromptRequest = { accountId: acc.id, login: acc.login, kind };
-              if (mainWindow && !mainWindow.isDestroyed()) {
-                mainWindow.webContents.send('steam:guard-prompt', req);
-              } else {
-                resolve(null);
-              }
-            }),
+          askGuardCode: (kind) => promptGuardCode('login', controller.signal, {
+            accountId: acc.id, login: acc.login, kind,
+          }),
           signal: controller.signal,
         });
 
@@ -640,9 +665,7 @@ const registerIpc = () => {
         return result;
       } finally {
         if (activeLoginAbort === controller) activeLoginAbort = null;
-        const resolve = pendingGuardResolve;
-        pendingGuardResolve = null;
-        resolve?.(null);
+        dismissGuardPrompts('login', controller.signal);
       }
     },
   ));

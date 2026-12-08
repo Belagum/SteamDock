@@ -35,6 +35,7 @@ interface GuardConfirmationsPaneProps {
   loginApprovals: PendingLoginApprovalView[];
   confirmationsError: GuardFetchError | null;
   loginApprovalsError: GuardFetchError | null;
+  inboxWarning?: string | null;
   loading: boolean;
   fetchedAt: number | null;
   busyKeys: ReadonlySet<string>;
@@ -87,6 +88,7 @@ export const GuardConfirmationsPane = ({
   loginApprovals,
   confirmationsError,
   loginApprovalsError,
+  inboxWarning,
   loading,
   fetchedAt,
   busyKeys,
@@ -141,13 +143,11 @@ export const GuardConfirmationsPane = ({
     return confirmations.filter((c) => c.kind !== 'trade' && c.kind !== 'market');
   }, [confirmations, activeFilter]);
 
-  const visibleConfKeys = useMemo(() => visibleConfs.map(itemKey), [visibleConfs]);
-  const selectedItems = useMemo(
-    () => visibleConfs.filter((c) => selected.has(itemKey(c))),
-    [visibleConfs, selected],
-  );
-  const allVisibleSelected =
-    visibleConfs.length > 0 && selectedItems.length === visibleConfs.length;
+  const tradeMarketConfs = visibleConfs.filter((c) => c.kind === 'trade' || c.kind === 'market');
+  const securityConfs = visibleConfs.filter((c) => c.kind !== 'trade' && c.kind !== 'market');
+  const selectableItems = tradeMarketConfs.filter((c) => !busyKeys.has(itemKey(c)));
+  const selectedItems = selectableItems.filter((c) => selected.has(itemKey(c)));
+  const allVisibleSelected = selectableItems.length > 0 && selectedItems.length === selectableItems.length;
 
   const toggleOne = (key: string) => {
     setSelected((prev) => {
@@ -162,7 +162,7 @@ export const GuardConfirmationsPane = ({
     if (allVisibleSelected) {
       setSelected(new Set());
     } else {
-      setSelected(new Set(visibleConfKeys));
+      setSelected(new Set(selectableItems.map(itemKey)));
     }
   };
 
@@ -172,7 +172,7 @@ export const GuardConfirmationsPane = ({
     setSelected(new Set());
   };
 
-  const renderMissingState = (err: GuardFetchError) => {
+  const renderMissingState = (err: GuardFetchError, loginError = false) => {
     if (err.code === 'NO_IDENTITY_SECRET') {
       return (
         <div className="guard-callout">
@@ -220,10 +220,14 @@ export const GuardConfirmationsPane = ({
     return (
       <div className="guard-callout danger">
         <div className="guard-callout-body">
-          <strong>{l('Не удалось загрузить подтверждения', 'Could not load confirmations')}</strong>
+          <strong>
+            {loginError
+              ? l('Не удалось загрузить запросы входа', 'Could not load sign-in requests')
+              : l('Не удалось загрузить подтверждения', 'Could not load confirmations')}
+          </strong>
           <p>{err.message}</p>
         </div>
-        <button type="button" className="btn btn-secondary guard-btn-sm" onClick={onRefresh}>
+        <button type="button" className="btn btn-secondary guard-btn-sm" onClick={onRefresh} disabled={loading}>
           <RefreshCw size={12.5} />
           <span>{l('Повторить', 'Retry')}</span>
         </button>
@@ -231,32 +235,132 @@ export const GuardConfirmationsPane = ({
     );
   };
 
+  const renderConfirmation = (c: SteamConfirmationView, selectable: boolean) => {
+    const key = itemKey(c);
+    const busy = busyKeys.has(key) || batchBusy;
+    const checked = selectable && selected.has(key);
+    const showImg = Boolean(c.icon && !brokenIcons.has(key));
+
+    return (
+      <div
+        key={key}
+        className={`guard-conf-row ${selectable ? '' : 'guard-conf-security'} ${checked ? 'is-checked' : ''}`}
+        onClick={() => onInspectDetails(c)}
+      >
+        {selectable && (
+          <label
+            className="guard-conf-check"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <input
+              type="checkbox"
+              checked={checked}
+              disabled={busy}
+              onChange={() => toggleOne(key)}
+              aria-label={l(`Выбрать ${c.headline}`, `Select ${c.headline}`)}
+            />
+          </label>
+        )}
+
+        <div className={`guard-conf-thumb kind-${c.kind}`}>
+          {showImg ? (
+            <img
+              src={c.icon!}
+              alt=""
+              loading="lazy"
+              onError={() =>
+                setBrokenIcons((prev) => new Set(prev).add(key))
+              }
+            />
+          ) : (
+            kindIcon(c.kind)
+          )}
+        </div>
+
+        <div className="guard-conf-body">
+          <div className="guard-conf-top">
+            <span className={`guard-kind-pill kind-${c.kind}`}>{c.typeName}</span>
+            {mode === 'inbox' && (
+              <button
+                type="button"
+                className="guard-acc-tag"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onJumpToEntry?.(c.entryId);
+                }}
+              >
+                {c.entryLabel}
+              </button>
+            )}
+            <button
+              type="button"
+              className="guard-conf-headline guard-conf-details-trigger"
+              aria-label={l(`Детали: ${c.headline}`, `Details: ${c.headline}`)}
+              onClick={(e) => {
+                e.stopPropagation();
+                onInspectDetails(c);
+              }}
+            >
+              {c.headline}
+            </button>
+          </div>
+          {c.summary.length > 0 && (
+            <div className="guard-conf-summary">{c.summary.join(' — ')}</div>
+          )}
+        </div>
+
+        <span className="guard-conf-time">
+          {formatRelativeTime(c.creationTime, lang)}
+        </span>
+
+        <div
+          className="guard-row-actions"
+          onClick={(e) => e.stopPropagation()}
+        >
+          <button
+            type="button"
+            className="icon-btn danger guard-act-btn"
+            disabled={busy}
+            onClick={() => onRespondConfirmation(c, 'cancel')}
+            title={c.cancelLabel}
+            aria-label={`${c.cancelLabel}: ${c.headline}`}
+          >
+            <X size={14} />
+          </button>
+          <button
+            type="button"
+            className="icon-btn ok guard-act-btn"
+            disabled={busy}
+            onClick={() => onRespondConfirmation(c, 'allow')}
+            title={c.acceptLabel}
+            aria-label={`${c.acceptLabel}: ${c.headline}`}
+          >
+            {busyKeys.has(key) ? (
+              <Loader2 size={13} className="spin" />
+            ) : (
+              <Check size={14} />
+            )}
+          </button>
+        </div>
+      </div>
+    );
+  };
+
   const totalVisible = visibleLogins.length + visibleConfs.length;
-  const showMobileHintBanner =
-    mode === 'single' &&
-    loginApprovalsError?.code === 'NEEDS_MOBILE_SESSION' &&
-    confirmationsError?.code !== 'NO_SESSION' &&
-    confirmationsError?.code !== 'TOKEN_EXPIRED' &&
-    confirmationsError?.code !== 'NEEDS_MOBILE_SESSION';
+  const showLoginError =
+    mode === 'single' && loginApprovalsError &&
+    (loginApprovalsError.code !== confirmationsError?.code ||
+      loginApprovalsError.message !== confirmationsError?.message);
 
   return (
     <div className="guard-pane">
-      {showMobileHintBanner && onConnectMobileSession && (
-        <div className="guard-inline-hint">
-          <Smartphone size={13.5} style={{ color: 'var(--indigo)', flexShrink: 0 }} />
+      {inboxWarning && (
+        <div className="guard-pending-banner" role="status">
+          <AlertTriangle size={14} style={{ color: 'var(--amber)', flexShrink: 0 }} />
           <span>
-            {l(
-              'Для push-запросов входа и QR нужна мобильная сессия Steam (трейды и маркет уже работают).',
-              'Push login approvals and QR require a Steam mobile session (trades & market already work).',
-            )}
+            {l('Проверка выполнена частично', 'Some accounts could not be fully checked')}
+            {' · '}{inboxWarning}
           </span>
-          <button
-            type="button"
-            className="btn-ghost guard-picker-link indigo"
-            onClick={onConnectMobileSession}
-          >
-            {l('Подключить', 'Connect')}
-          </button>
         </div>
       )}
 
@@ -268,7 +372,7 @@ export const GuardConfirmationsPane = ({
               ['logins', l('Входы', 'Logins'), counts.logins],
               ['trade', l('Трейды', 'Trades'), counts.trade],
               ['market', l('Маркет', 'Market'), counts.market],
-              ['other', l('Прочее', 'Other'), counts.other],
+              ['other', l('Безопасность', 'Security'), counts.other],
             ] as const
           )
             .filter(([id, , count]) => id === 'all' || count > 0)
@@ -292,13 +396,14 @@ export const GuardConfirmationsPane = ({
       )}
 
       {mode === 'single' && confirmationsError && renderMissingState(confirmationsError)}
+      {showLoginError && renderMissingState(loginApprovalsError, true)}
 
       {loading && totalVisible === 0 && !confirmationsError ? (
         <div className="guard-empty-inline">
           <Loader2 size={18} className="spin" style={{ color: 'var(--text-muted)' }} />
           <span>{l('Загрузка подтверждений…', 'Loading confirmations…')}</span>
         </div>
-      ) : totalVisible === 0 && (!confirmationsError || mode === 'inbox') ? (
+      ) : totalVisible === 0 && !confirmationsError && !loginApprovalsError && !inboxWarning ? (
         <div className="guard-empty-inline">
           <CheckCircle2 size={20} style={{ color: 'var(--ok)', opacity: 0.85 }} />
           <div className="guard-empty-inline-text">
@@ -420,7 +525,7 @@ export const GuardConfirmationsPane = ({
             </section>
           )}
 
-          {visibleConfs.length > 0 && (
+          {tradeMarketConfs.length > 0 && (
             <section className="guard-section">
               <div className="guard-section-head">
                 <label className="guard-checkbox-inline guard-select-all">
@@ -428,14 +533,15 @@ export const GuardConfirmationsPane = ({
                     type="checkbox"
                     checked={allVisibleSelected}
                     onChange={toggleAllVisible}
-                    disabled={batchBusy}
+                    disabled={batchBusy || selectableItems.length === 0}
+                    aria-label={l('Выбрать все трейды и маркет', 'Select all trades and market confirmations')}
                   />
                   <span>
                     {selectedItems.length > 0
                       ? l(`Выбрано: ${selectedItems.length}`, `Selected: ${selectedItems.length}`)
                       : l(
-                          `Трейды и маркет (${visibleConfs.length})`,
-                          `Trades & market (${visibleConfs.length})`,
+                          `Трейды и маркет (${tradeMarketConfs.length})`,
+                          `Trades & market (${tradeMarketConfs.length})`,
                         )}
                   </span>
                 </label>
@@ -475,104 +581,20 @@ export const GuardConfirmationsPane = ({
               </div>
 
               <div className="guard-card-list">
-                {visibleConfs.map((c) => {
-                  const key = itemKey(c);
-                  const busy = busyKeys.has(key) || batchBusy;
-                  const checked = selected.has(key);
-                  const showImg = Boolean(c.icon && !brokenIcons.has(key));
-
-                  return (
-                    <div
-                      key={key}
-                      className={`guard-conf-row ${checked ? 'is-checked' : ''}`}
-                      onClick={() => onInspectDetails(c)}
-                    >
-                      <label
-                        className="guard-conf-check"
-                        onClick={(e) => e.stopPropagation()}
-                      >
-                        <input
-                          type="checkbox"
-                          checked={checked}
-                          disabled={busy}
-                          onChange={() => toggleOne(key)}
-                          aria-label={l(`Выбрать ${c.headline}`, `Select ${c.headline}`)}
-                        />
-                      </label>
-
-                      <div className={`guard-conf-thumb kind-${c.kind}`}>
-                        {showImg ? (
-                          <img
-                            src={c.icon!}
-                            alt=""
-                            loading="lazy"
-                            onError={() =>
-                              setBrokenIcons((prev) => new Set(prev).add(key))
-                            }
-                          />
-                        ) : (
-                          kindIcon(c.kind)
-                        )}
-                      </div>
-
-                      <div className="guard-conf-body">
-                        <div className="guard-conf-top">
-                          <span className={`guard-kind-pill kind-${c.kind}`}>{c.typeName}</span>
-                          {mode === 'inbox' && (
-                            <button
-                              type="button"
-                              className="guard-acc-tag"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                onJumpToEntry?.(c.entryId);
-                              }}
-                            >
-                              {c.entryLabel}
-                            </button>
-                          )}
-                          <span className="guard-conf-headline">{c.headline}</span>
-                        </div>
-                        {c.summary.length > 0 && (
-                          <div className="guard-conf-summary">{c.summary.join(' — ')}</div>
-                        )}
-                      </div>
-
-                      <span className="guard-conf-time">
-                        {formatRelativeTime(c.creationTime, lang)}
-                      </span>
-
-                      <div
-                        className="guard-row-actions"
-                        onClick={(e) => e.stopPropagation()}
-                      >
-                        <button
-                          type="button"
-                          className="icon-btn danger guard-act-btn"
-                          disabled={busy}
-                          onClick={() => onRespondConfirmation(c, 'cancel')}
-                          title={c.cancelLabel}
-                          aria-label={`${c.cancelLabel}: ${c.headline}`}
-                        >
-                          <X size={14} />
-                        </button>
-                        <button
-                          type="button"
-                          className="icon-btn ok guard-act-btn"
-                          disabled={busy}
-                          onClick={() => onRespondConfirmation(c, 'allow')}
-                          title={c.acceptLabel}
-                          aria-label={`${c.acceptLabel}: ${c.headline}`}
-                        >
-                          {busyKeys.has(key) ? (
-                            <Loader2 size={13} className="spin" />
-                          ) : (
-                            <Check size={14} />
-                          )}
-                        </button>
-                      </div>
-                    </div>
-                  );
-                })}
+                {tradeMarketConfs.map((c) => renderConfirmation(c, true))}
+              </div>
+            </section>
+          )}
+          {securityConfs.length > 0 && (
+            <section className="guard-section" aria-label={l('Подтверждения безопасности', 'Security confirmations')}>
+              <div className="guard-section-head">
+                <span className="guard-badge warn">
+                  <ShieldAlert size={12} />
+                  {l('Подтверждения безопасности', 'Security confirmations')} ({securityConfs.length})
+                </span>
+              </div>
+              <div className="guard-card-list">
+                {securityConfs.map((c) => renderConfirmation(c, false))}
               </div>
             </section>
           )}

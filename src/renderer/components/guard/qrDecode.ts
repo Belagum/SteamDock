@@ -1,10 +1,24 @@
 import jsQR from 'jsqr';
 
-const STEAM_QR_RE = /https?:\/\/s\.team\/q\/\d+\/\d+(?:\?[^\s]*)?/i;
+const STEAM_QR_PATH = /^\/q\/\d+\/\d+$/;
 
 export const extractSteamQrUrl = (text: string): string | null => {
-  const match = text.trim().match(STEAM_QR_RE);
-  return match ? match[0] : null;
+  for (const token of text.trim().split(/\s+/)) {
+    const rawPath = token.match(/^https?:\/\/[^/?#\\]+(\/[^?#\\]*)/i)?.[1];
+    if (!rawPath || !STEAM_QR_PATH.test(rawPath)) continue;
+    try {
+      const url = new URL(token);
+      if ((url.protocol === 'http:' || url.protocol === 'https:') &&
+          url.hostname === 's.team' && !url.username && !url.password && !url.port &&
+          url.pathname === rawPath) {
+        url.hash = '';
+        return url.href;
+      }
+    } catch {
+      // Continue looking for a standalone Steam URL.
+    }
+  }
+  return null;
 };
 
 const scanBitmapAtScale = (

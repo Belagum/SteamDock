@@ -45,7 +45,7 @@ interface GuardSidebarProps {
   search: string;
   onSearchChange: (val: string) => void;
   searchRef: RefObject<HTMLInputElement | null>;
-  onCopyCode: (entry: GuardEntryView, code: string) => void;
+  onCopyCode: (entry: GuardEntryView, code: string) => boolean;
 }
 
 const MiniRing = ({ remaining }: { remaining: number }) => {
@@ -118,7 +118,7 @@ export const GuardSidebar = ({
 
   const triggerCopy = (e: React.MouseEvent, entry: GuardEntryView, code: string) => {
     e.stopPropagation();
-    onCopyCode(entry, code);
+    if (!onCopyCode(entry, code)) return;
     setCopiedId(entry.id);
     setTimeout(() => {
       setCopiedId((cur) => (cur === entry.id ? null : cur));
@@ -211,6 +211,7 @@ export const GuardSidebar = ({
                   className={`guard-list-item ${active ? 'active' : ''}`}
                   onClick={() => onSelect({ kind: 'entry', id: entry.id })}
                   onKeyDown={(e) => {
+                    if (e.target !== e.currentTarget) return;
                     if (e.key === 'Enter' || e.key === ' ') {
                       e.preventDefault();
                       onSelect({ kind: 'entry', id: entry.id });

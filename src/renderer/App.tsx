@@ -78,6 +78,14 @@ export const App = () => {
   const [guardResults, setGuardResults] = useState<Record<string, GuardEntryConfirmationsResult>>(
     {},
   );
+  const guardResultVersions = useRef(new Map<string, number>());
+  const guardLanguageVersion = useRef(0);
+  const guardRefreshRun = useRef<{
+    versions: ReadonlyMap<string, number>;
+    languageVersion: number;
+    received: Set<string>;
+  } | null>(null);
+  const [guardSkippedIds, setGuardSkippedIds] = useState<ReadonlySet<string>>(() => new Set());
   const [guardRefresh, setGuardRefresh] = useState<{ completed: number; total: number } | null>(
     null,
   );
@@ -130,7 +138,8 @@ export const App = () => {
     total: number;
   } | null>(null);
   const [deletingIds, setDeletingIds] = useState<ReadonlySet<string>>(() => new Set());
-  const [guardPrompt, setGuardPrompt] = useState<GuardPromptRequest | null>(null);
+  const [guardPrompts, setGuardPrompts] = useState<GuardPromptRequest[]>([]);
+  const guardPrompt = guardPrompts[0] ?? null;
   const [toast, setToast] = useState<ToastState | null>(null);
   const [searchPulseSeq, setSearchPulseSeq] = useState(0);
   const [searchPulsing, setSearchPulsing] = useState(false);
@@ -171,6 +180,15 @@ export const App = () => {
     if (toastTimer.current) clearTimeout(toastTimer.current);
     setToast({ id: ++toastSeq.current, kind, text });
     toastTimer.current = setTimeout(() => setToast(null), 3400);
+  }, []);
+
+  const applyGuardRefreshResult = useCallback((result: GuardEntryConfirmationsResult) => {
+    const run = guardRefreshRun.current;
+    const id = result.entryId;
+    if (!run || run.languageVersion !== guardLanguageVersion.current || run.received.has(id)) return;
+    run.received.add(id);
+    if (run.versions.get(id) !== guardResultVersions.current.get(id)) return;
+    setGuardResults((prev) => ({ ...prev, [id]: result }));
   }, []);
 
   const refreshAll = useCallback(async () => {
@@ -228,10 +246,12 @@ export const App = () => {
     const offProgress = window.steamDock.steam.onLoginProgress((evt) => {
       setLoggingInId(evt.accountId);
       setLoginStep(evt.step);
-      if (evt.step !== 'waiting-guard') setGuardPrompt(null);
     });
     const offGuard = window.steamDock.steam.onGuardPrompt((req) => {
-      setGuardPrompt(req);
+      setGuardPrompts((prompts) => [...prompts, req]);
+    });
+    const offGuardDismiss = window.steamDock.steam.onGuardPromptDismiss((requestId) => {
+      setGuardPrompts((prompts) => prompts.filter((prompt) => prompt.requestId !== requestId));
     });
     const offCheck = window.steamDock.steam.onCheckProgress((evt) => {
       setCheckingIds((prev) => {
@@ -283,19 +303,18 @@ export const App = () => {
       }
     });
     const offGuardRefresh = window.steamDock.guard.onRefreshProgress((evt) => {
+      if (!guardRefreshRun.current) return;
       setGuardRefresh({ completed: evt.completed, total: evt.total });
-      if (evt.result) {
-        const result = evt.result;
-        setGuardResults((prev) => ({ ...prev, [evt.entryId]: result }));
-      }
+      if (evt.result) applyGuardRefreshResult(evt.result);
     });
     return () => {
       offProgress();
       offGuard();
+      offGuardDismiss();
       offCheck();
       offGuardRefresh();
     };
-  }, []);
+  }, [applyGuardRefreshResult]);
 
   const vaultBannedCount = useMemo(
     () => accounts.filter((a) => hasActiveBanOrCooldown(a.lastCheck)).length,
@@ -337,14 +356,35 @@ export const App = () => {
     [guardPendingById],
   );
 
-  const handleUpdateGuardResult = useCallback(
-    (entryId: string, res: GuardEntryConfirmationsResult) => {
-      setGuardResults((prev) => ({ ...prev, [entryId]: res }));
-    },
-    [],
-  );
+  const bumpGuardResultVersion = useCallback((entryId: string) => {
+    const versions = guardResultVersions.current;
+    const version = (versions.get(entryId) ?? 0) + 1;
+    versions.set(entryId, version);
+    return version;
+  }, []);
+
+  const handleFetchGuardResult = useCallback(async (entryId: string) => {
+    const version = bumpGuardResultVersion(entryId);
+    const languageVersion = guardLanguageVersion.current;
+    const result = await window.steamDock.guard.fetchConfirmations(entryId);
+    if (version !== guardResultVersions.current.get(entryId) ||
+        languageVersion !== guardLanguageVersion.current) return null;
+    if (result) {
+      // Also invalidate a bulk refresh started while this request was in flight.
+      bumpGuardResultVersion(entryId);
+      setGuardResults((prev) => ({ ...prev, [entryId]: result }));
+      setGuardSkippedIds((prev) => {
+        if (!prev.has(entryId)) return prev;
+        const next = new Set(prev);
+        next.delete(entryId);
+        return next;
+      });
+    }
+    return result;
+  }, [bumpGuardResultVersion]);
 
   const handleRemoveGuardConfirmations = useCallback((entryId: string, ids: string[]) => {
+    bumpGuardResultVersion(entryId);
     const drop = new Set(ids);
     setGuardResults((prev) => {
       const cur = prev[entryId];
@@ -357,9 +397,10 @@ export const App = () => {
         },
       };
     });
-  }, []);
+  }, [bumpGuardResultVersion]);
 
   const handleRemoveGuardLogin = useCallback((entryId: string, clientId: string) => {
+    bumpGuardResultVersion(entryId);
     setGuardResults((prev) => {
       const cur = prev[entryId];
       if (!cur) return prev;
@@ -371,36 +412,57 @@ export const App = () => {
         },
       };
     });
-  }, []);
+  }, [bumpGuardResultVersion]);
 
   const handleGuardRefreshAll = useCallback(async () => {
-    if (guardRefresh || guardEntries.length === 0) return;
+    if (guardRefreshRun.current || guardEntries.length === 0) return;
+    const run = {
+      versions: new Map(guardResultVersions.current),
+      languageVersion: guardLanguageVersion.current,
+      received: new Set<string>(),
+    };
+    guardRefreshRun.current = run;
     setGuardRefresh({ completed: 0, total: guardEntries.length });
     try {
       const res = await window.steamDock.guard.fetchAllConfirmations();
+      const checkedIds = new Set<string>();
       let totalFound = 0;
-      const nextPatch: Record<string, GuardEntryConfirmationsResult> = {};
+      let failedAccounts = 0;
       for (const item of res.results) {
-        nextPatch[item.entryId] = item;
+        applyGuardRefreshResult(item);
+        checkedIds.add(item.entryId);
         totalFound += item.confirmations.length + item.loginApprovals.length;
+        if (item.confirmationsError || item.loginApprovalsError) failedAccounts++;
       }
-      setGuardResults((prev) => ({ ...prev, ...nextPatch }));
-      if (res.canceled) {
-        showToast('ok', l('Обновление подтверждений остановлено', 'Confirmation refresh stopped'));
-      } else if (totalFound > 0) {
+      const skipped = guardEntries.filter((entry) => !checkedIds.has(entry.id));
+      if (run.languageVersion !== guardLanguageVersion.current) return;
+      setGuardSkippedIds(new Set(skipped.map((entry) => entry.id)));
+      if (res.canceled || failedAccounts > 0 || skipped.length > 0 || checkedIds.size === 0) {
+        const counts = l(
+          `Проверено: ${checkedIds.size}, с ошибками: ${failedAccounts}, пропущено: ${skipped.length}, найдено: ${totalFound}`,
+          `Checked: ${checkedIds.size}, with errors: ${failedAccounts}, skipped: ${skipped.length}, found: ${totalFound}`,
+        );
         showToast(
-          'ok',
-          l(`Найдено подтверждений: ${totalFound}`, `Found ${totalFound} pending confirmations`),
+          failedAccounts > 0 || checkedIds.size === 0 ? 'err' : 'ok',
+          res.canceled ? l(`Обновление остановлено. ${counts}`, `Refresh stopped. ${counts}`) : counts,
         );
       } else {
-        showToast('ok', l('Ожидающих подтверждений нет', 'No pending confirmations'));
+        showToast('ok', totalFound > 0
+          ? l(`Найдено подтверждений: ${totalFound}`, `Found ${totalFound} pending confirmations`)
+          : l('Ожидающих подтверждений нет', 'No pending confirmations'));
       }
     } catch (err) {
+      if (run.languageVersion === guardLanguageVersion.current) {
+        setGuardSkippedIds(new Set(guardEntries
+          .filter((entry) => !run.received.has(entry.id))
+          .map((entry) => entry.id)));
+      }
       showToast('err', err instanceof Error ? err.message : String(err));
     } finally {
+      guardRefreshRun.current = null;
       setGuardRefresh(null);
     }
-  }, [guardEntries.length, guardRefresh, l, showToast]);
+  }, [applyGuardRefreshResult, guardEntries, l, showToast]);
 
   const handleCancelGuardRefresh = useCallback(() => {
     void window.steamDock.guard.cancelRefresh();
@@ -492,7 +554,6 @@ export const App = () => {
       } finally {
         setLoggingInId(null);
         setLoginStep(null);
-        setGuardPrompt(null);
       }
     },
     [l, loggingInId, refreshAll, showToast],
@@ -527,18 +588,23 @@ export const App = () => {
   );
 
   // Global keyboard shortcuts (layout-independent via KeyboardEvent.code)
-  const modalOpen =
+  const appModalOpen =
     addModal.open ||
     settingsOpen ||
     guardPrompt !== null ||
     confirmRemovePc !== null ||
-    confirmDeleteVault !== null ||
-    guardModalOpen;
+    confirmDeleteVault !== null;
+  const modalOpen = appModalOpen || guardModalOpen;
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && confirmDeleteVault && !guardPrompt) {
+        setConfirmDeleteVault(null);
+        return;
+      }
+      if (modalOpen) return;
+
       const mod = (e.ctrlKey || e.metaKey) && !e.altKey;
       if (mod && (e.code === 'KeyK' || e.code === 'KeyF')) {
-        if (modalOpen) return;
         e.preventDefault();
         focusSearchWithAnimation();
         return;
@@ -569,7 +635,7 @@ export const App = () => {
         switchMode('guard');
         return;
       }
-      if (mode === 'guard' || modalOpen || contextMenu !== null || currentListLen === 0) return;
+      if (mode === 'guard' || contextMenu !== null || currentListLen === 0) return;
 
       if (e.key === 'ArrowDown') {
         e.preventDefault();
@@ -594,6 +660,8 @@ export const App = () => {
     return () => window.removeEventListener('keydown', onKey);
   }, [
     modalOpen,
+    confirmDeleteVault,
+    guardPrompt,
     contextMenu,
     mode,
     currentListLen,
@@ -608,7 +676,6 @@ export const App = () => {
 
   const handleCancelLogin = () => {
     void window.steamDock.steam.cancelLogin();
-    setGuardPrompt(null);
   };
 
   const handleCheckVaultOne = async (account: SteamAccountView) => {
@@ -860,6 +927,11 @@ export const App = () => {
   const handleUpdateSettings = async (patch: Partial<AppSettings>) => {
     try {
       const next = await window.steamDock.settings.update(patch);
+      if (next.language !== lang) {
+        guardLanguageVersion.current++;
+        setGuardResults({});
+        setGuardSkippedIds(new Set());
+      }
       setSettings(next);
       await refreshAll();
       return true;
@@ -932,6 +1004,7 @@ export const App = () => {
     <I18nProvider lang={lang}>
     <div className="app-shell">
       <TitleBar
+        inert={modalOpen}
         mode={mode}
         showCheckAll={mode !== 'guard' && activeCount > 0}
         bulkCheck={bulkCheck}
@@ -950,7 +1023,7 @@ export const App = () => {
         onOpenSettings={() => setSettingsOpen(true)}
       />
 
-      <div className="workspace-body">
+      <div className="workspace-body" inert={modalOpen}>
         <ModeRail
           mode={mode}
           vaultCount={accounts.length}
@@ -979,7 +1052,8 @@ export const App = () => {
               entries={guardEntries}
               clock={guardClock}
               resultsMap={guardResults}
-              onUpdateResult={handleUpdateGuardResult}
+              skippedIds={guardSkippedIds}
+              onFetchResult={handleFetchGuardResult}
               onRemoveConfirmationLocal={handleRemoveGuardConfirmations}
               onRemoveLoginLocal={handleRemoveGuardLogin}
               refreshingAll={guardRefresh}
@@ -993,6 +1067,7 @@ export const App = () => {
               onLaunchPcAccount={(acc) => void handleLoginPc(acc)}
               launchBusy={loggingInId !== null}
               onToast={showToast}
+              appModalOpen={appModalOpen}
               onModalStateChange={setGuardModalOpen}
             />
           ) : mode === 'vault' ? (
@@ -1253,6 +1328,7 @@ export const App = () => {
                         isChecking={checkingIds.has(acc.id)}
                         guardCode={guardClock.codes[acc.id] ?? null}
                         guardRemainingSeconds={guardClock.remainingSeconds}
+                        getCurrentGuardCode={() => guardClock.getCurrentCode(acc.id)}
                         pendingConfirmations={guardPendingById[acc.id] ?? 0}
                         loginStep={loggingInId === acc.id ? loginStep : null}
                         anyBusy={loggingInId !== null}
@@ -1725,14 +1801,15 @@ export const App = () => {
 
       {guardPrompt && (
         <GuardCodePrompt
+          key={guardPrompt.requestId}
           request={guardPrompt}
           onSubmit={(code) => {
-            setGuardPrompt(null);
-            void window.steamDock.steam.replyGuard(code);
+            void window.steamDock.steam.replyGuard({ requestId: guardPrompt.requestId, code })
+              .catch((err) => showToast('err', err instanceof Error ? err.message : String(err)));
           }}
           onCancel={() => {
-            setGuardPrompt(null);
-            void window.steamDock.steam.replyGuard(null);
+            void window.steamDock.steam.replyGuard({ requestId: guardPrompt.requestId, code: null })
+              .catch((err) => showToast('err', err instanceof Error ? err.message : String(err)));
           }}
         />
       )}

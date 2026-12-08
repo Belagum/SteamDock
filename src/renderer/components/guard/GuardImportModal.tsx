@@ -1,6 +1,5 @@
 import type {
   GuardEntryView,
-  GuardPreviewInfo,
   MafileImportRequestItem,
   PcSteamAccountView,
   PickedMafileItem,
@@ -9,6 +8,8 @@ import type {
 import { Check, FileKey2, FolderOpen, Link2, Loader2, Upload, X } from 'lucide-react';
 import { type FormEvent, useCallback, useEffect, useState } from 'react';
 import { useI18n } from '../../i18n';
+import { identifyMafiles, mergeMafiles } from '../mafileInput';
+import { useMafilePreview } from '../useMafilePreview';
 
 interface GuardImportModalProps {
   accounts: SteamAccountView[];
@@ -42,15 +43,15 @@ export const GuardImportModal = ({
 }: GuardImportModalProps) => {
   const { l } = useI18n();
   const [tab, setTab] = useState<'files' | 'paste'>(initialTab);
-  const [files, setFiles] = useState<PickedMafileItem[]>(initialFiles);
+  const [files, setFiles] = useState(() => mergeMafiles([], identifyMafiles(initialFiles)));
   const [replaceExisting, setReplaceExisting] = useState(Boolean(targetId));
   const [pasteText, setPasteText] = useState('');
   const [pasteName, setPasteName] = useState('');
   const [pasteTargetId, setPasteTargetId] = useState<string>(targetId ?? '');
-  const [pastePreview, setPastePreview] = useState<GuardPreviewInfo | null>(null);
   const [dragging, setDragging] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const { info: pastePreview } = useMafilePreview(pasteText, setError);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -60,28 +61,13 @@ export const GuardImportModal = ({
     return () => window.removeEventListener('keydown', onKey);
   }, [busy, onClose]);
 
-  useEffect(() => {
-    const trimmed = pasteText.trim();
-    if (!trimmed) {
-      setPastePreview(null);
-      return;
-    }
-    let alive = true;
-    const t = setTimeout(() => {
-      void window.steamDock.guard.preview(trimmed).then((info) => {
-        if (alive) setPastePreview(info);
-      });
-    }, 90);
-    return () => {
-      alive = false;
-      clearTimeout(t);
-    };
-  }, [pasteText]);
-
   const matchLabelFor = useCallback(
     (file: PickedMafileItem): { text: string; tone: 'ok' | 'warn' | 'muted' } => {
       if (!file.preview.valid) {
         return { text: l('Неверный формат', 'Invalid file'), tone: 'warn' };
+      }
+      if (file.preview.sessionTokenMismatch) {
+        return { text: l('Токен сессии другого аккаунта', 'Session token belongs to another account'), tone: 'warn' };
       }
       if (targetId && targetLabel) {
         return { text: `${l('Заменить', 'Attach to')}: ${targetLabel}`, tone: 'ok' };
@@ -140,38 +126,46 @@ export const GuardImportModal = ({
   );
 
   const pickFiles = async () => {
+    if (busy) return;
     setError(null);
-    const res = await window.steamDock.guard.pickFiles({ multi: !targetId });
-    if (res.canceled) return;
-    if (res.files.length > 0) {
-      setFiles((prev) => {
-        if (targetId) return [res.files[0]!];
-        const seen = new Set(prev.map((f) => f.name.toLowerCase()));
-        return [...prev, ...res.files.filter((f) => !seen.has(f.name.toLowerCase()))];
-      });
+    try {
+      const res = await window.steamDock.guard.pickFiles({ multi: !targetId });
+      if (res.canceled) return;
+      const incoming = identifyMafiles(res.files);
+      if (incoming.length > 0) {
+        setFiles((prev) => targetId ? incoming.slice(0, 1) : mergeMafiles(prev, incoming));
+      }
+      if (res.errors.length > 0) setError(res.errors[0]!);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
     }
-    if (res.errors.length > 0) setError(res.errors[0]!);
   };
 
   const handleDrop = async (e: React.DragEvent) => {
     e.preventDefault();
     setDragging(false);
+    if (busy) return;
     setError(null);
-    const dropped = [...(e.dataTransfer.files ?? [])];
-    if (dropped.length === 0) return;
-    const loaded: PickedMafileItem[] = [];
-    for (const f of dropped) {
-      if (f.size > 512 * 1024) continue;
-      const content = await f.text().catch(() => '');
-      const preview = await window.steamDock.guard.preview(content);
-      loaded.push({ name: f.name, content, preview });
-    }
-    if (loaded.length > 0) {
-      setFiles((prev) => {
-        if (targetId) return [loaded[0]!];
-        const seen = new Set(prev.map((x) => x.name.toLowerCase()));
-        return [...prev, ...loaded.filter((x) => !seen.has(x.name.toLowerCase()))];
-      });
+
+    try {
+      const dropped = [...(e.dataTransfer.files ?? [])];
+      if (targetId && dropped.length > 1) {
+        setError(l('Для привязки к аккаунту выберите один .maFile', 'Choose one .maFile to attach to this account'));
+        return;
+      }
+      const loaded: PickedMafileItem[] = [];
+      for (const f of dropped) {
+        if (f.size > 512 * 1024) continue;
+        const content = await f.text().catch(() => '');
+        const preview = await window.steamDock.guard.preview(content);
+        loaded.push({ name: f.name, content, preview });
+      }
+      const incoming = identifyMafiles(loaded);
+      if (incoming.length > 0) {
+        setFiles((prev) => targetId ? incoming.slice(0, 1) : mergeMafiles(prev, incoming));
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
     }
   };
 
@@ -180,65 +174,66 @@ export const GuardImportModal = ({
     if (busy) return;
     setError(null);
 
-    let items: MafileImportRequestItem[] = [];
-    if (tab === 'files') {
-      const valid = files.filter((f) => f.preview.valid);
-      if (valid.length === 0) {
-        setError(l('Выберите хотя бы один корректный .maFile', 'Select at least one valid .maFile'));
-        return;
-      }
-      items = valid.map((f) => ({
-        name: f.name,
-        content: f.content,
-        ...(targetId ? { targetAccountId: targetId } : {}),
-        ...(targetLogin ? { targetLogin } : {}),
-        ...(targetSteamId ? { targetSteamId } : {}),
-        ...(targetLabel ? { targetLabel } : {}),
-        mode: replaceExisting ? 'replace' : 'auto',
-      }));
-    } else {
-      if (!pasteText.trim() || !pastePreview?.valid) {
-        setError(
-          l(
-            'Вставьте корректный maFile JSON, otpauth:// URI или shared_secret',
-            'Paste a valid maFile JSON, otpauth:// URI, or shared_secret',
-          ),
-        );
-        return;
-      }
-      const chosenPc = pasteTargetId.startsWith('pc:')
-        ? pcAccounts.find((pc) => `pc:${pc.steamId}` === pasteTargetId)
-        : undefined;
-      items = [
-        {
-          name: pasteName.trim() || pastePreview.accountName || undefined,
-          content: pasteText.trim(),
-          ...(pasteTargetId ? { targetAccountId: pasteTargetId } : {}),
-          ...(chosenPc
-            ? {
-                targetLogin: chosenPc.login,
-                targetSteamId: chosenPc.steamId,
-                targetLabel: chosenPc.personaName || chosenPc.login,
-              }
-            : targetLogin || targetSteamId || targetLabel
-              ? {
-                  ...(targetLogin ? { targetLogin } : {}),
-                  ...(targetSteamId ? { targetSteamId } : {}),
-                  ...(targetLabel ? { targetLabel } : {}),
-                }
-              : {}),
-          mode: replaceExisting || Boolean(pasteTargetId) ? 'replace' : 'auto',
-        },
-      ];
-    }
-
     setBusy(true);
     try {
+      let items: MafileImportRequestItem[];
+      if (tab === 'files') {
+        const valid = files.filter((f) => f.preview.valid);
+        if (valid.length === 0) {
+          setError(l('Выберите хотя бы один корректный .maFile', 'Select at least one valid .maFile'));
+          return;
+        }
+        items = valid.map((f) => ({
+          name: f.name,
+          content: f.content,
+          ...(targetId ? { targetAccountId: targetId } : {}),
+          ...(targetLogin ? { targetLogin } : {}),
+          ...(targetSteamId ? { targetSteamId } : {}),
+          ...(targetLabel ? { targetLabel } : {}),
+          mode: replaceExisting ? 'replace' : 'auto',
+        }));
+      } else {
+        const trimmed = pasteText.trim();
+        const preview = trimmed ? pastePreview ?? await window.steamDock.guard.preview(trimmed) : null;
+        if (!preview?.valid) {
+          setError(
+            l(
+              'Вставьте корректный maFile JSON, otpauth:// URI или shared_secret',
+              'Paste a valid maFile JSON, otpauth:// URI, or shared_secret',
+            ),
+          );
+          return;
+        }
+        const chosenPc = pasteTargetId.startsWith('pc:')
+          ? pcAccounts.find((pc) => `pc:${pc.steamId}` === pasteTargetId)
+          : undefined;
+        items = [
+          {
+            name: pasteName.trim() || preview.accountName || undefined,
+            content: trimmed,
+            ...(pasteTargetId ? { targetAccountId: pasteTargetId } : {}),
+            ...(chosenPc
+              ? {
+                  targetLogin: chosenPc.login,
+                  targetSteamId: chosenPc.steamId,
+                  targetLabel: chosenPc.personaName || chosenPc.login,
+                }
+              : targetLogin || targetSteamId || targetLabel
+                ? {
+                    ...(targetLogin ? { targetLogin } : {}),
+                    ...(targetSteamId ? { targetSteamId } : {}),
+                    ...(targetLabel ? { targetLabel } : {}),
+                  }
+                : {}),
+            mode: replaceExisting || Boolean(pasteTargetId) ? 'replace' : 'auto',
+          },
+        ];
+      }
+
       const res = await window.steamDock.guard.import(items);
       const total = res.linked + res.addedStandalone + res.replaced;
       if (total === 0) {
         setError(res.errors[0] ?? l('Ничего не импортировано', 'Nothing was imported'));
-        setBusy(false);
         return;
       }
       const parts: string[] = [];
@@ -251,6 +246,7 @@ export const GuardImportModal = ({
       onImported(`${l('Готово', 'Done')}: ${parts.join(', ')}`, res.entryIds[0]);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
+    } finally {
       setBusy(false);
     }
   };
@@ -262,14 +258,14 @@ export const GuardImportModal = ({
         if (e.target === e.currentTarget && !busy) onClose();
       }}
     >
-      <form className="modal modal-wide" onSubmit={handleSubmit}>
+      <form className="modal modal-wide" role="dialog" aria-modal="true" aria-labelledby="guard-import-title" onSubmit={handleSubmit}>
         <div className="modal-header">
-          <h2 className="modal-title">
+          <h2 id="guard-import-title" className="modal-title">
             {targetLabel
               ? l(`Прикрепить .maFile: ${targetLabel}`, `Attach .maFile: ${targetLabel}`)
               : l('Импорт Steam Guard (.maFile)', 'Import Steam Guard (.maFile)')}
           </h2>
-          <button type="button" className="icon-btn" onClick={onClose} disabled={busy}>
+          <button type="button" className="icon-btn" onClick={onClose} disabled={busy} aria-label={l('Закрыть', 'Close')}>
             <X size={16} />
           </button>
         </div>
@@ -283,6 +279,7 @@ export const GuardImportModal = ({
           <button
             type="button"
             role="tab"
+            disabled={busy}
             aria-selected={tab === 'files'}
             className={`modal-tab ${tab === 'files' ? 'active' : ''}`}
             onClick={() => {
@@ -295,6 +292,7 @@ export const GuardImportModal = ({
           <button
             type="button"
             role="tab"
+            disabled={busy}
             aria-selected={tab === 'paste'}
             className={`modal-tab ${tab === 'paste' ? 'active' : ''}`}
             onClick={() => {
@@ -349,7 +347,7 @@ export const GuardImportModal = ({
                   {files.map((f) => {
                     const match = matchLabelFor(f);
                     return (
-                      <div key={f.name} className="guard-import-row">
+                      <div key={f.id} className="guard-import-row">
                         <FileKey2
                           size={14}
                           style={{
@@ -383,7 +381,7 @@ export const GuardImportModal = ({
                         <button
                           type="button"
                           className="icon-btn"
-                          onClick={() => setFiles((prev) => prev.filter((x) => x.name !== f.name))}
+                          onClick={() => setFiles((prev) => prev.filter((x) => x.id !== f.id))}
                           aria-label={l('Убрать файл', 'Remove file')}
                         >
                           <X size={13} />
@@ -421,6 +419,7 @@ export const GuardImportModal = ({
                   className="textarea"
                   style={{ minHeight: 120 }}
                   value={pasteText}
+                  disabled={busy}
                   onChange={(e) => setPasteText(e.target.value)}
                   placeholder={'{"shared_secret": "...", "identity_secret": "...", "revocation_code": "R12345", ...}'}
                   autoFocus
@@ -452,6 +451,14 @@ export const GuardImportModal = ({
                     )}
                   </div>
                 )}
+                {pastePreview?.sessionTokenMismatch && (
+                  <span className="guard-picker-warn" role="status">
+                    {l(
+                      'Токен сессии из .maFile принадлежит другому аккаунту Steam. Выберите подходящий файл или удалите из него этот токен.',
+                      'The session token in this .maFile belongs to a different Steam account. Choose a matching file or remove the token from it.',
+                    )}
+                  </span>
+                )}
               </div>
 
               {!targetId && (
@@ -467,6 +474,7 @@ export const GuardImportModal = ({
                       id="guard-paste-target"
                       className="input guard-select"
                       value={pasteTargetId}
+                      disabled={busy}
                       onChange={(e) => setPasteTargetId(e.target.value)}
                     >
                       <option value="">{l('Авто / standalone', 'Auto / standalone')}</option>
@@ -494,7 +502,7 @@ export const GuardImportModal = ({
                       value={pasteName}
                       onChange={(e) => setPasteName(e.target.value)}
                       placeholder={pastePreview?.accountName || l('например, smurf_01', 'e.g. smurf_01')}
-                      disabled={Boolean(pasteTargetId)}
+                      disabled={busy || Boolean(pasteTargetId)}
                     />
                   </div>
                 </div>

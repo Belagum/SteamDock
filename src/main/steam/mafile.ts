@@ -81,7 +81,7 @@ export const syncSteamTimeOffset = async (force = false): Promise<SteamTimeSyncI
         };
       }
       const endMs = Date.now();
-      const midLocalSec = Math.round((startMs + endMs) / 2000);
+      const midLocalSec = Math.floor((startMs + endMs) / 2000);
       cachedTimeOffsetSec = Math.round(serverTimeSec - midLocalSec);
       cachedTimeSyncedAt = endMs;
       return {
@@ -311,6 +311,17 @@ const pickInt = (raw: unknown, keys: readonly string[], depth = 0): number | nul
   return null;
 };
 
+const pickEnrollment = (raw: unknown, depth = 0): boolean | undefined => {
+  const obj = asObject(raw);
+  if (!obj || depth > MAX_DEPTH) return undefined;
+  if (typeof obj.fully_enrolled === 'boolean') return obj.fully_enrolled;
+  for (const key of ENVELOPE_KEYS) {
+    const found = pickEnrollment(obj[key], depth + 1);
+    if (found !== undefined) return found;
+  }
+  return undefined;
+};
+
 const pickInSession = (raw: unknown, keys: readonly string[], depth = 0): string | null => {
   const obj = asObject(raw);
   if (!obj || depth > MAX_DEPTH) return null;
@@ -359,19 +370,24 @@ export interface MafileData {
   readonly serverTime: number | null;
   readonly status: number | null;
   readonly sessionRefreshToken: string | null;
+  readonly sessionTokenMismatch?: boolean;
+  readonly pendingFinalize?: boolean;
 }
 
 export const parseMafile = (raw: unknown): MafileData => {
   const rawRefresh = pickInSession(raw, REFRESH_TOKEN_KEYS) ?? pick(raw, REFRESH_TOKEN_KEYS);
   const parsedRefresh = rawRefresh ? parseSteamTokenInput(rawRefresh)?.token ?? null : null;
   const inspected = parsedRefresh ? inspectSteamJwt(parsedRefresh) : null;
-  const sessionRefreshToken = parsedRefresh && inspected?.isRefresh ? parsedRefresh : null;
+  const steamId = extractSteamId(raw);
+  const fullyEnrolled = pickEnrollment(raw);
+  const sessionTokenMismatch = Boolean(steamId && inspected?.steamId && inspected.steamId !== steamId);
+  const sessionRefreshToken = inspected?.isRefresh && !sessionTokenMismatch ? parsedRefresh : null;
 
   return {
     sharedSecret: extractSharedSecret(raw),
     identitySecret: extractIdentitySecret(raw),
     deviceId: extractDeviceId(raw),
-    steamId: extractSteamId(raw) ?? inspected?.steamId ?? null,
+    steamId: steamId ?? inspected?.steamId ?? null,
     accountName: extractAccountName(raw),
     revocationCode: extractRevocationCode(raw),
     serialNumber: pick(raw, SERIAL_NUMBER_KEYS),
@@ -381,6 +397,8 @@ export const parseMafile = (raw: unknown): MafileData => {
     serverTime: pickInt(raw, SERVER_TIME_KEYS),
     status: pickInt(raw, STATUS_KEYS),
     sessionRefreshToken,
+    ...(sessionTokenMismatch ? { sessionTokenMismatch } : {}),
+    ...(fullyEnrolled !== undefined ? { pendingFinalize: !fullyEnrolled } : {}),
   };
 };
 
@@ -400,6 +418,8 @@ export interface ParsedGuardInput {
   status: number | null;
   sessionRefreshToken: string | null;
   sessionTokenPlatform: TokenPlatform | null;
+  sessionTokenMismatch?: boolean;
+  pendingFinalize?: boolean;
 }
 
 const parseOtpAuthUri = (raw: string): ParsedGuardInput | null => {
@@ -466,6 +486,8 @@ export const parseGuardInput = (raw: string): ParsedGuardInput | null => {
       status: mf.status,
       sessionRefreshToken: mf.sessionRefreshToken,
       sessionTokenPlatform: inspected?.platform ?? null,
+      ...(mf.sessionTokenMismatch ? { sessionTokenMismatch: true } : {}),
+      ...(mf.pendingFinalize !== undefined ? { pendingFinalize: mf.pendingFinalize } : {}),
     };
   }
 
@@ -522,6 +544,7 @@ export const previewGuardInput = (raw: string): GuardPreviewInfo => {
     hasRevocationCode: parsed.revocationCode !== null,
     hasSessionToken: parsed.sessionRefreshToken !== null,
     sessionTokenPlatform: parsed.sessionTokenPlatform,
+    sessionTokenMismatch: parsed.sessionTokenMismatch,
   };
 };
 

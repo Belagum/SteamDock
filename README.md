@@ -7,7 +7,7 @@ Minimalist desktop Steam account switcher with refresh token (JWT) login, live S
 ## Features
 
 - **Token login (JWT)** — sign into Steam using a refresh token (`eyAidHlwIjog...` or `login:token`) without entering a password or Steam Guard code. Automatically parses `SteamID64` from the JWT payload.
-- **Password & Steam Guard** — supports `login:password` with optional `.maFile` (JSON), `otpauth://`, or raw `shared_secret`, auto-filling Steam Guard codes and auto-approving push login requests during sign-in.
+- **Password & Steam Guard** — supports `login:password` and automatically fills Steam Guard codes from an optional `.maFile` (JSON), `otpauth://` URI, or raw `shared_secret`. Automatic push login approval also requires a `MobileApp` session token embedded in the `.maFile` or connected in Guard.
 - **Steam Guard Authenticator (`Guard`)** — full mobile authenticator workspace:
   - Live rotating 2FA codes synchronized with Steam server time (`QueryTime`)
   - Trade & Market confirmations with item details and single/batch Accept & Cancel
@@ -39,10 +39,10 @@ Minimalist desktop Steam account switcher with refresh token (JWT) login, live S
 
 | Key | Action |
 | --- | --- |
-| `Ctrl+N` | Add account |
+| `Ctrl+N` | Add account (Tokens / On PC) or import .maFile (Guard) |
 | `Ctrl+F` / `Ctrl+K` | Focus search |
 | `Ctrl+1` / `Ctrl+2` / `Ctrl+3` | Switch between **Tokens**, **On PC**, and **Guard** |
-| `↑` / `↓`, `Enter` | Select and sign into account |
+| `↑` / `↓`, `Enter` | Select and sign into account (Tokens & On PC) |
 | `Right-click` | Account context menu (sign in, check, copy, edit, remove) |
 
 ## How it works
