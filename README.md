@@ -58,6 +58,8 @@ Prebuilt binaries are attached to [GitHub Releases](https://github.com/Belagum/S
 - **macOS (arm64 / x64):** `.dmg` and `.zip`
 - **Linux (x64):** `.AppImage`, `.deb`, and `.tar.gz`
 
+In packaged builds, **Settings → Updates** checks stable GitHub releases and shows release notes. The Windows installer edition can run a verified update from the app. Other builds can save a matching package after SteamDock verifies its SHA-256 hash. Automatic checks, reminders, and version skips are managed from the same window.
+
 ## Build from source
 
 Requires **Node.js 20+** and **pnpm**.

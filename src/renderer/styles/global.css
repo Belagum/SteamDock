@@ -2064,6 +2064,121 @@ button.ban-badge:active:not(:disabled) {
   animation: modal-out 140ms ease-in forwards;
 }
 
+.update-dialog {
+  margin: auto;
+  padding: 0;
+  width: min(558px, calc(100vw - 40px));
+  max-width: none;
+  color: var(--text-primary);
+}
+
+.update-dialog:not([open]) {
+  display: none;
+}
+
+.update-dialog::backdrop {
+  background: rgba(5, 5, 7, 0.7);
+  backdrop-filter: blur(8px);
+}
+
+.update-chip {
+  color: var(--text-primary);
+  border-color: var(--border-strong);
+}
+
+.update-controls,
+.update-notes-header,
+.update-package,
+.update-progress {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.update-auto,
+.update-versions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.update-versions span {
+  padding: 6px 10px;
+  color: var(--text-secondary);
+  background: var(--bg-canvas);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+}
+
+.update-versions strong,
+.update-versions .update-new {
+  color: var(--text-primary);
+}
+
+.update-status:empty {
+  display: none;
+}
+
+.update-error {
+  padding: 9px 12px;
+  border-radius: var(--radius-md);
+  background: rgba(220, 68, 80, 0.13);
+}
+
+.update-notes-header h3 {
+  margin: 0;
+  font-size: 13px;
+}
+
+.update-notes {
+  flex: 0 0 auto;
+  min-height: 54px;
+  max-height: min(184px, 30vh);
+  padding: 10px 12px;
+  overflow: auto;
+  overflow-wrap: anywhere;
+  overscroll-behavior: contain;
+  line-height: 1.55;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg-canvas);
+}
+
+.update-notes h4,
+.update-notes p {
+  margin: 0 0 6px;
+}
+
+.update-note-item {
+  padding-left: 1em;
+}
+
+.update-note-item::before {
+  content: '•';
+  margin-left: -1em;
+  margin-right: 0.5em;
+}
+
+.update-package select {
+  min-width: 0;
+  padding: 6px 8px;
+  color: var(--text-primary);
+  background: var(--bg-canvas);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+}
+
+.update-progress progress {
+  flex: 1;
+  height: 7px;
+  accent-color: var(--text-primary);
+}
+
+.update-actions {
+  flex-wrap: wrap;
+}
+
 .modal-header {
   display: flex;
   align-items: center;

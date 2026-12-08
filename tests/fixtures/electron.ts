@@ -30,3 +30,8 @@ export const dialog = {
     canceled: true,
   }),
 };
+
+export const shell = {
+  openExternal: async (_url: string) => {},
+  showItemInFolder: (_path: string) => {},
+};

@@ -1,5 +1,5 @@
 import type { AppLanguage, AppSettings, SteamStatus } from '@shared/types';
-import { FolderOpen, LogOut, RotateCcw, X } from 'lucide-react';
+import { ArrowUpRight, FolderOpen, LogOut, RotateCcw, X } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { useI18n } from '../i18n';
 import { Tooltip } from './Tooltip';
@@ -11,6 +11,8 @@ interface SettingsModalProps {
   onPickFolder: () => Promise<void>;
   onClearSession: () => Promise<void>;
   onClose: () => void;
+  onOpenUpdates: () => void;
+  version?: string;
 }
 
 export const SettingsModal = ({
@@ -20,6 +22,8 @@ export const SettingsModal = ({
   onPickFolder,
   onClearSession,
   onClose,
+  onOpenUpdates,
+  version,
 }: SettingsModalProps) => {
   const { l } = useI18n();
   const [clearing, setClearing] = useState(false);
@@ -69,6 +73,15 @@ export const SettingsModal = ({
         </div>
 
         <div className="modal-body">
+          <div className="setting-row">
+            <div className="setting-info">
+              <span className="setting-name">{l('Обновления', 'Updates')}</span>
+              {version && <span className="setting-desc">SteamDock {version}</span>}
+            </div>
+            <button type="button" className="btn btn-secondary" onClick={onOpenUpdates}>
+              {l('Открыть', 'Open')} <ArrowUpRight size={14} />
+            </button>
+          </div>
           <div className="setting-row">
             <div className="setting-info">
               <span className="setting-name">{l('Язык интерфейса', 'Language')}</span>

@@ -46,6 +46,7 @@ import { useGuardClock } from './components/guard/useGuardClock';
 import { ModeRail } from './components/ModeRail';
 import { PcAccountRow } from './components/PcAccountRow';
 import { SettingsModal } from './components/SettingsModal';
+import { UpdateDialog, useUpdates } from './components/UpdateDialog';
 import { SteamPathPopover } from './components/SteamPathPopover';
 import { TitleBar } from './components/TitleBar';
 import { Tooltip } from './components/Tooltip';
@@ -127,6 +128,9 @@ export const App = () => {
   const [confirmRemovePc, setConfirmRemovePc] = useState<PcSteamAccountView | null>(null);
   const [removingPcBusy, setRemovingPcBusy] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [updatesOpen, setUpdatesOpen] = useState(false);
+  const updatesOpenedFromSettings = useRef(false);
+  const updates = useUpdates();
 
   const [loggingInId, setLoggingInId] = useState<string | null>(null);
   const [loginStep, setLoginStep] = useState<LoginStep | null>(null);
@@ -591,6 +595,7 @@ export const App = () => {
   const appModalOpen =
     addModal.open ||
     settingsOpen ||
+    updatesOpen ||
     guardPrompt !== null ||
     confirmRemovePc !== null ||
     confirmDeleteVault !== null;
@@ -1571,6 +1576,17 @@ export const App = () => {
         />
 
         <div className="status-right">
+          {updates && (updates.notify || updates.status === 'downloading' || updates.status === 'ready') && (
+            <button type="button" className="status-chip update-chip" disabled={modalOpen}
+              onClick={() => {
+                updatesOpenedFromSettings.current = false;
+                setUpdatesOpen(true);
+              }}>
+              {updates.status === 'downloading' ? l('Загрузка обновления', 'Downloading update')
+                : updates.status === 'ready' ? l('Готово к установке', 'Ready to install')
+                : l('Доступно обновление', 'Update available')}
+            </button>
+          )}
           <Tooltip
             title={
               settings.steamInvisible
@@ -1790,6 +1806,12 @@ export const App = () => {
 
       {settingsOpen && (
         <SettingsModal
+          version={updates?.currentVersion}
+          onOpenUpdates={() => {
+            updatesOpenedFromSettings.current = true;
+            setSettingsOpen(false);
+            setUpdatesOpen(true);
+          }}
           settings={settings}
           steamStatus={steamStatus}
           onUpdate={handleUpdateSettings}
@@ -1797,6 +1819,13 @@ export const App = () => {
           onClearSession={handleClearSession}
           onClose={() => setSettingsOpen(false)}
         />
+      )}
+
+      {updatesOpen && !guardPrompt && (
+        <UpdateDialog state={updates} onClose={() => {
+          setUpdatesOpen(false);
+          if (updatesOpenedFromSettings.current) setSettingsOpen(true);
+        }} />
       )}
 
       {guardPrompt && (

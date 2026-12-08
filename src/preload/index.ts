@@ -35,8 +35,25 @@ import type {
   TwoFactorStatusView,
 } from '@shared/types';
 import { contextBridge, ipcRenderer } from 'electron';
+import type { UpdateState } from '@shared/updates';
 
 const api = {
+  updates: {
+    get: () => ipcRenderer.invoke('updates:get') as Promise<UpdateState>,
+    check: () => ipcRenderer.invoke('updates:check') as Promise<void>,
+    preference: (choice: 'later' | 'skip' | 'enable' | 'disable', version?: string) =>
+      ipcRenderer.invoke('updates:preference', choice, version) as Promise<void>,
+    download: (name: string) => ipcRenderer.invoke('updates:download', name) as Promise<void>,
+    cancel: () => ipcRenderer.invoke('updates:cancel') as Promise<void>,
+    install: () => ipcRenderer.invoke('updates:install') as Promise<void>,
+    openRelease: () => ipcRenderer.invoke('updates:open-release') as Promise<void>,
+    showFile: () => ipcRenderer.invoke('updates:show-file') as Promise<void>,
+    onState: (callback: (state: UpdateState) => void) => {
+      const handler = (_event: Electron.IpcRendererEvent, state: UpdateState) => callback(state);
+      ipcRenderer.on('updates:state', handler);
+      return () => { ipcRenderer.removeListener('updates:state', handler); };
+    },
+  },
   window: {
     minimize: () => ipcRenderer.invoke('window:minimize') as Promise<void>,
     toggleMaximize: () => ipcRenderer.invoke('window:toggle-maximize') as Promise<boolean>,

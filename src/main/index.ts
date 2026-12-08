@@ -20,6 +20,7 @@ import { BrowserWindow, app, clipboard, dialog } from 'electron';
 import { createClipboardWriter } from './clipboard';
 import { m } from './i18n';
 import { mainWindowIpcHandler } from './ipc';
+import { registerUpdates } from './updates';
 import { checkLocalPcSteamAccount, checkSteamAccount } from './steam/checker';
 import { clearSteamSession } from './steam/clear-session';
 import { registerGuardIpc } from './steam/guard-ipc';
@@ -673,6 +674,7 @@ const registerIpc = () => {
 
 app.whenReady().then(() => {
   registerIpc();
+  registerUpdates(() => mainWindow);
   createWindow();
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow();
