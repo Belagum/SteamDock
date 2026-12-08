@@ -96,6 +96,8 @@ const KNOWN_ERROR_PAIRS: readonly [string, string][] = [
   ['Лимит запросов Steam — попробуйте позже', 'Steam rate limit — try again later'],
   ['Для проверки нужен токен или привязанный maFile', 'A token or linked maFile is required for checking'],
   ['Токен истёк или отозван', 'Token expired or revoked'],
+  ['Сохранённый токен Steam невалиден', 'Saved Steam token is invalid'],
+  ['Для проверки нужен токен клиента Steam', 'Checking requires a Steam Client refresh token'],
   ['Неверный логин или пароль Steam', 'Invalid Steam login or password'],
   [
     'Не удалось извлечь токен из local.vdf — требуется повторный вход',

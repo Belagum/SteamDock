@@ -148,12 +148,12 @@ export const TitleBar = ({
                   description={
                     mode === 'vault'
                       ? l(
-                          'Проверяет именно CS2 через Game Coordinator и GCPD: VAC Live, временные баны с датой снятия, VAC/Game Ban CS2 и мут.',
-                          'Queries CS2 Game Coordinator and GCPD: VAC Live, temporary cooldowns with expiry date, CS2 VAC/Game bans, and mute.',
+                          'Сначала проверяет вход в Steam, затем ограничения CS2: VAC Live, временные баны с датой снятия, VAC/Game Ban и мут.',
+                          'Checks Steam sign-in first, then CS2 restrictions: VAC Live, temporary cooldowns with expiry date, VAC/Game bans, and mute.',
                         )
                       : l(
-                          'Полная фоновая проверка CS2 (GC + GCPD: VAC Live, временные баны, мут) для всех аккаунтов на ПК по токенам из базы и local.vdf без запуска и переключения Steam.',
-                          'Background CS2 check (GC + GCPD: VAC Live, cooldowns, mute) for all PC accounts using vault and local.vdf tokens without launching or switching Steam.',
+                          'Сначала проверяет вход по сохранённой сессии, затем ограничения CS2. Работает в фоне без запуска Steam.',
+                          'Checks sign-in with the saved session first, then CS2 restrictions. Runs in the background without launching Steam.',
                         )
                   }
                   placement="bottom"

@@ -10,7 +10,7 @@ import { generateSteamGuardCode, getCachedTimeOffsetSec } from './mafile';
 import { findSteamInstall } from './paths';
 import { decodeProtoFields, encodeVarintField, getAllBytes, getUint32 } from './proto-wire';
 import { steam64ToSteam32 } from './steamid';
-import { isCmClientRefreshToken, parseSteamTokenInput } from './token';
+import { inspectSteamJwt, parseSteamTokenInput } from './token';
 
 const CS2_APP_ID = 730;
 const DEFAULT_CS2_CLIENT_VERSION = 2000952;
@@ -584,14 +584,14 @@ const mapSteamError = (
   const code = err.eresult;
   const msg = err.message || String(err);
 
-  // EResult values: 5=InvalidPassword, 15=AccessDenied, 27=Expired, 63=AccountLogonDenied, 84=RateLimitExceeded, 85=AccountLoginDeniedNeedTwoFactor
-  if (code === 84 || /RateLimit/i.test(msg)) {
+  const result = SteamUser.EResult;
+  if (code === result.RateLimitExceeded || code === result.AccountLoginDeniedThrottle || /RateLimit/i.test(msg)) {
     return {
       status: 'rate_limited',
       message: m('Лимит запросов Steam — попробуйте позже', 'Steam rate limit — try again later'),
     };
   }
-  if (code === 63 || code === 85 || /TwoFactor|Guard|LogonDenied/i.test(msg)) {
+  if (code === result.AccountLogonDenied || code === result.AccountLoginDeniedNeedTwoFactor || /TwoFactor|Guard|LogonDenied/i.test(msg)) {
     return {
       status: 'needs_guard',
       message: m(
@@ -600,7 +600,22 @@ const mapSteamError = (
       ),
     };
   }
-  if (code === 5 || code === 15 || code === 27 || /Expired|InvalidPassword|AccessDenied/i.test(msg)) {
+  if (isToken && (code === result.InvalidSignature || /InvalidSignature/i.test(msg))) {
+    return {
+      status: 'invalid_session',
+      message: m('Сохранённый токен Steam невалиден', 'Saved Steam token is invalid'),
+    };
+  }
+  if (isToken && (code === result.Revoked || code === result.Expired || /Expired|Revoked/i.test(msg))) {
+    return {
+      status: 'token_expired',
+      message: m('Токен истёк или отозван', 'Token expired or revoked'),
+    };
+  }
+  if (
+    code === result.InvalidPassword || code === result.AccessDenied || code === result.AccountNotFound ||
+    /InvalidPassword|AccessDenied|AccountNotFound/i.test(msg)
+  ) {
     return isToken
       ? {
           status: 'token_expired',
@@ -656,7 +671,6 @@ export const checkLocalPcSteamAccount = async (opts: {
   const localToken = await readLocalRefreshToken(customSteamPath, login);
   const mismatched = localToken !== null && parseSteamTokenInput(localToken)?.steamId !== steamId;
   if (!localToken || mismatched) {
-    const pub = await fetchPublicProfile(steamId, signal);
     return {
       checkedAt: Date.now(),
       status: 'invalid_session',
@@ -671,19 +685,19 @@ export const checkLocalPcSteamAccount = async (opts: {
             'Нет сохранённой сессии Steam — требуется вход',
             'No saved Steam session — sign in required',
           ),
-      nickname: pub.nickname,
+      nickname: null,
       steamId,
       cooldown: null,
       communicationCooldown: false,
       cs2Banned: false,
       gcVacCode: 0,
-      vacBanned: pub.vacBanned,
+      vacBanned: false,
       vacBanAppIds: [],
-      gameBanned: pub.gameBanned,
+      gameBanned: false,
       communityBanned: false,
       accountLocked: false,
-      limited: pub.limited,
-      tradeBanState: pub.tradeBanState,
+      limited: null,
+      tradeBanState: null,
       tradeBanExpiresAt: null,
       prime: null,
       cs2Level: null,
@@ -715,31 +729,30 @@ export const checkSteamAccount = async (
   customSteamPath: string | null,
   signal: AbortSignal,
 ): Promise<AccountCheckResult> => {
-  const parsedToken = parseSteamTokenInput(account.secret);
-  const isToken = Boolean(parsedToken?.token);
+  const isToken = account.authKind === 'token';
+  const parsedToken = isToken ? parseSteamTokenInput(account.secret) : null;
   const knownSteamId = parsedToken?.steamId ?? account.steamId;
 
   const baseError = (
     status: AccountCheckResult['status'],
     error: string,
-    pub?: PublicProfileState,
   ): AccountCheckResult => ({
     checkedAt: Date.now(),
     status,
     error,
-    nickname: pub?.nickname ?? null,
+    nickname: null,
     steamId: knownSteamId,
     cooldown: null,
     communicationCooldown: false,
     cs2Banned: false,
     gcVacCode: 0,
-    vacBanned: pub?.vacBanned ?? false,
+    vacBanned: false,
     vacBanAppIds: [],
-    gameBanned: pub?.gameBanned ?? false,
+    gameBanned: false,
     communityBanned: false,
     accountLocked: false,
-    limited: pub?.limited ?? null,
-    tradeBanState: pub?.tradeBanState ?? null,
+    limited: null,
+    tradeBanState: null,
     tradeBanExpiresAt: null,
     prime: null,
     cs2Level: null,
@@ -748,6 +761,22 @@ export const checkSteamAccount = async (
   });
 
   if (signal.aborted) return baseError('error', m('Проверка отменена', 'Check canceled'));
+
+  if (isToken) {
+    const token = parsedToken && inspectSteamJwt(parsedToken.token);
+    if (!token?.steamId || token.iss !== 'steam' || !token.isRefresh) {
+      return baseError('invalid_session', m('Сохранённый токен Steam невалиден', 'Saved Steam token is invalid'));
+    }
+    if (token.expMs !== null && token.expMs <= Date.now()) {
+      return baseError('token_expired', m('Токен истёк или отозван', 'Token expired or revoked'));
+    }
+    if (!token.aud.includes('client')) {
+      return baseError('needs_guard', m(
+        'Для проверки нужен токен клиента Steam',
+        'Checking requires a Steam Client refresh token',
+      ));
+    }
+  }
 
   // Connect via steam-user without setting Online persona (stays invisible/offline)
   const client = new SteamUser({
@@ -882,13 +911,6 @@ export const checkSteamAccount = async (
         done({ ok: false, status: mapped.status, message: mapped.message });
       });
 
-      if (parsedToken && !isCmClientRefreshToken(parsedToken.token)) {
-        done({ ok: false, status: 'needs_guard', message: m(
-          'Для проверки нужен токен клиента Steam',
-          'Checking requires a Steam Client refresh token',
-        ) });
-        return;
-      }
       if (parsedToken) {
         client.logOn({
           refreshToken: parsedToken.token,
@@ -912,10 +934,7 @@ export const checkSteamAccount = async (
     });
 
     if (!logonOutcome.ok) {
-      onWebAbort();
-      safeLogOff();
-      const pub = knownSteamId ? await fetchPublicProfile(knownSteamId, signal) : undefined;
-      return baseError(logonOutcome.status, logonOutcome.message, pub);
+      return baseError(logonOutcome.status, logonOutcome.message);
     }
 
     // Attach silent error handler post-logon so disconnect during GC doesn't crash main
