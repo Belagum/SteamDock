@@ -381,30 +381,31 @@ export const App = () => {
     [l, loggingInId, refreshAll, showToast],
   );
 
-  // Global keyboard shortcuts: Ctrl+F / Ctrl+K search, Ctrl+N add, Ctrl+1/2 mode, Up/Down/Enter switch
+  // Global keyboard shortcuts (layout-independent via KeyboardEvent.code)
   const modalOpen =
     addModal.open || settingsOpen || guardPrompt !== null || confirmRemovePc !== null;
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && (e.key.toLowerCase() === 'k' || e.key.toLowerCase() === 'f')) {
+      const mod = (e.ctrlKey || e.metaKey) && !e.altKey;
+      if (mod && (e.code === 'KeyK' || e.code === 'KeyF')) {
         if (modalOpen) return;
         e.preventDefault();
         focusSearchWithAnimation();
         return;
       }
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'n') {
+      if (mod && e.code === 'KeyN') {
         e.preventDefault();
         setContextMenu(null);
         setEditing(null);
         setAddModal({ open: true, tab: 'token' });
         return;
       }
-      if ((e.ctrlKey || e.metaKey) && e.key === '1') {
+      if (mod && (e.code === 'Digit1' || e.code === 'Numpad1')) {
         e.preventDefault();
         switchMode('vault');
         return;
       }
-      if ((e.ctrlKey || e.metaKey) && e.key === '2') {
+      if (mod && (e.code === 'Digit2' || e.code === 'Numpad2')) {
         e.preventDefault();
         switchMode('pc');
         return;
