@@ -10,6 +10,9 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
+permissions:
+  contents: write
+
 jobs:
   build:
     strategy:
@@ -74,3 +77,34 @@ jobs:
           path: dist-assets/*
           if-no-files-found: error
           retention-days: 14
+
+  publish:
+    needs: build
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: all-assets
+          merge-multiple: true
+
+      - name: Publish nightly pre-release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: nightly
+          FULL_SHA: ${{ github.sha }}
+        run: |
+          ls -lh all-assets/
+          NOTES="Latest build from \`main\` (${FULL_SHA:0:7})."
+          if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "$TAG" all-assets/* --clobber --repo "${{ github.repository }}"
+            gh release edit "$TAG" --repo "${{ github.repository }}" --notes "$NOTES"
+          else
+            gh release create "$TAG" all-assets/* \
+              --repo "${{ github.repository }}" \
+              --target "${{ github.sha }}" \
+              --title "SteamDock Nightly" \
+              --notes "$NOTES" \
+              --prerelease
+          fi
