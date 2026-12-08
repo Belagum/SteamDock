@@ -44,6 +44,12 @@ export const computeConnectCacheHdr = (login: string): string => {
   return `${value.toString(16)}1`;
 };
 
+export const connectCacheKeys = (login: string): string[] => {
+  const base = computeConnectCacheHdr(login);
+  const padded = base.slice(0, -1).padStart(8, '0') + '1';
+  return base === padded ? [base] : [base, padded];
+};
+
 /** Encrypts `refreshToken` the way the client for `layout` expects, as hex. */
 export const encryptConnectCacheToken = async (
   layout: SteamLayout,
@@ -125,10 +131,7 @@ export const readLocalRefreshToken = async (
     const cache = findVdfObjectCaseInsensitive(steamNode, 'ConnectCache');
     if (!cache) return null;
 
-    const base = computeConnectCacheHdr(cleanLogin).toLowerCase();
-    const hexPart = base.slice(0, -1);
-    const padded = `${hexPart.padStart(8, '0')}1`;
-    const candidates = new Set([base, padded, `${hexPart.replace(/^0+/, '') || '0'}1`]);
+    const candidates = new Set(connectCacheKeys(cleanLogin));
 
     let entry: string | null = null;
     for (const [k, v] of Object.entries(cache)) {

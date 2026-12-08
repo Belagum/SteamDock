@@ -309,6 +309,7 @@ export const AccountRow = ({
               <button
                 type="button"
                 className="icon-btn"
+                disabled={loginStep === 'launching-steam' || loginStep === 'done'}
                 onClick={onCancelLogin}
                 aria-label={l('Отменить вход', 'Cancel sign-in')}
               >

@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { promises as fs } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { detectLanguageFromLocale, normalizeLanguage } from '@shared/i18n';
 import type {
   AccountCheckResult,
@@ -40,96 +40,136 @@ const makeDefaultSettings = (): AppSettings => ({
 });
 
 let cache: PersistedData | null = null;
+let loading: Promise<PersistedData> | null = null;
+let pendingWrite = Promise.resolve();
 
 const dataFilePath = () => join(app.getPath('userData'), 'steamdock-vault.dat');
 
-const encodeVault = (data: PersistedData): Buffer => {
-  const json = JSON.stringify(data);
-  if (safeStorage.isEncryptionAvailable()) {
-    const encrypted = safeStorage.encryptString(json);
-    return Buffer.concat([Buffer.from('SDV1'), encrypted]);
-  }
-  return Buffer.concat([Buffer.from('SDJ1'), Buffer.from(json, 'utf8')]);
+const withVaultWrite = <Args extends unknown[], Result>(
+  mutate: (...args: Args) => Promise<Result>,
+) => (...args: Args): Promise<Result> => {
+  const write = pendingWrite.then(() => mutate(...args));
+  pendingWrite = write.then(() => {}, () => {});
+  return write;
 };
 
-const decodeVault = (raw: Buffer): PersistedData | null => {
-  if (raw.length < 4) return null;
-  const magic = raw.subarray(0, 4).toString('ascii');
-  const body = raw.subarray(4);
+const encryptionAvailable = (): boolean =>
+  safeStorage.isEncryptionAvailable() &&
+  (process.platform !== 'linux' || safeStorage.getSelectedStorageBackend() !== 'basic_text');
+
+const saveData = async (data: PersistedData): Promise<void> => {
+  if (!encryptionAvailable()) {
+    throw new Error(m(
+      'Недоступно системное шифрование. Подключите системное хранилище ключей, чтобы сохранить изменения.',
+      'System encryption is unavailable. Unlock or configure the system key store to save changes.',
+    ));
+  }
+  let encrypted: Buffer;
   try {
-    let jsonStr: string;
-    if (magic === 'SDV1') {
-      jsonStr = safeStorage.decryptString(body);
-    } else if (magic === 'SDJ1') {
-      jsonStr = body.toString('utf8');
-    } else {
-      return null;
-    }
-    const parsed = JSON.parse(jsonStr) as Partial<PersistedData>;
-    const defaults = makeDefaultSettings();
-    const savedLang = normalizeLanguage(parsed.settings?.language);
-    return {
-      version: 1,
+    encrypted = safeStorage.encryptString(JSON.stringify(data));
+  } catch (err) {
+    throw new Error(m('Не удалось зашифровать хранилище SteamDock', 'Could not encrypt the SteamDock vault'), { cause: err });
+  }
+  const target = dataFilePath();
+  const tmp = target + '.' + randomUUID() + '.tmp';
+  await fs.mkdir(dirname(target), { recursive: true });
+  try {
+    await fs.writeFile(tmp, Buffer.concat([Buffer.from('SDV1'), encrypted]), { flag: 'wx', mode: 0o600 });
+    await fs.rename(tmp, target);
+  } catch (err) {
+    await fs.unlink(tmp).catch(() => {});
+    throw err;
+  }
+  cache = data;
+};
+
+const decodeVault = (raw: Buffer): { data: PersistedData; legacy: boolean } => {
+  const magic = raw.subarray(0, 4).toString('ascii');
+  if (magic !== 'SDV1' && magic !== 'SDJ1') throw new Error('Unrecognized vault format');
+  const body = raw.subarray(4);
+  const legacy = magic === 'SDJ1';
+  const parsed = JSON.parse(legacy ? body.toString('utf8') : safeStorage.decryptString(body)) as PersistedData;
+  if (parsed?.version !== 1 || !Array.isArray(parsed.accounts) ||
+      !parsed.settings || typeof parsed.settings !== 'object' || Array.isArray(parsed.settings)) {
+    throw new Error('Invalid vault structure');
+  }
+
+  const defaults = makeDefaultSettings();
+  return {
+    legacy,
+    data: {
+      ...parsed,
       settings: {
         ...defaults,
-        ...(parsed.settings ?? {}),
-        language: savedLang ?? defaults.language,
+        ...parsed.settings,
+        language: normalizeLanguage(parsed.settings.language) ?? defaults.language,
       },
-      accounts: Array.isArray(parsed.accounts) ? parsed.accounts : [],
-      pcChecks:
-        parsed.pcChecks && typeof parsed.pcChecks === 'object' ? parsed.pcChecks : {},
-    };
-  } catch {
-    return null;
+      pcChecks: parsed.pcChecks ?? {},
+    },
+  };
+};
+
+const readVault = async (): Promise<PersistedData> => {
+  const defaults = makeDefaultSettings();
+  setMainLanguage(defaults.language);
+  let raw: Buffer;
+  try {
+    raw = await fs.readFile(dataFilePath());
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+      cache = { version: 1, settings: defaults, accounts: [] };
+      return cache;
+    }
+    throw new Error(m(
+      'Не удалось прочитать хранилище SteamDock. Проверьте доступ к файлу steamdock-vault.dat.',
+      'Could not read the SteamDock vault. Check access to steamdock-vault.dat.',
+    ), { cause: err });
   }
+
+  let data: PersistedData;
+  let legacy: boolean;
+  try {
+    ({ data, legacy } = decodeVault(raw));
+    // Repair older entries that stored a Steam JWT as a password.
+    data.accounts = data.accounts.map((acc) => {
+      if (!acc || typeof acc.secret !== 'string') throw new Error('Invalid vault account');
+      if (acc.authKind !== 'password') return acc;
+      const parsed = parseSteamTokenInput(acc.secret);
+      if (!parsed?.steamId) return acc;
+      return {
+        ...acc,
+        authKind: 'token',
+        secret: parsed.token,
+        steamId: parsed.steamId,
+        login: acc.login || parsed.login || '',
+      };
+    });
+  } catch (err) {
+    throw new Error(m(
+      'Не удалось открыть хранилище SteamDock. Проверьте системное хранилище ключей или восстановите файл из копии.',
+      'Could not open the SteamDock vault. Check the system key store or restore the vault from a backup.',
+    ), { cause: err });
+  }
+
+  setMainLanguage(data.settings.language);
+  if (legacy && encryptionAvailable()) {
+    try {
+      await saveData(data);
+    } catch (err) {
+      throw new Error(m(
+        'Не удалось зашифровать прежнее хранилище SteamDock. Проверьте хранилище ключей и доступ к файлу.',
+        'Could not encrypt the legacy SteamDock vault. Check the system key store and file permissions.',
+      ), { cause: err });
+    }
+  }
+  cache = data;
+  return data;
 };
 
 const loadData = async (): Promise<PersistedData> => {
   if (cache) return cache;
-  try {
-    const raw = await fs.readFile(dataFilePath());
-    const decoded = decodeVault(raw);
-    if (decoded) {
-      // Auto-repair any previously saved Steam JWT token that was classified as a password.
-      let migrated = false;
-      decoded.accounts = decoded.accounts.map((acc) => {
-        if (acc.authKind === 'password') {
-          const parsed = parseSteamTokenInput(acc.secret);
-          if (parsed?.steamId) {
-            migrated = true;
-            return {
-              ...acc,
-              authKind: 'token' as const,
-              secret: parsed.token,
-              steamId: parsed.steamId,
-              login: acc.login || parsed.login || acc.login,
-            };
-          }
-        }
-        return acc;
-      });
-      cache = decoded;
-      setMainLanguage(decoded.settings.language);
-      if (migrated) {
-        await saveData(decoded).catch(() => {});
-      }
-      return cache;
-    }
-  } catch {
-    // First run
-  }
-  const defaults = makeDefaultSettings();
-  setMainLanguage(defaults.language);
-  cache = { version: 1, settings: defaults, accounts: [] };
-  return cache;
-};
-
-const saveData = async (data: PersistedData): Promise<void> => {
-  cache = data;
-  const target = dataFilePath();
-  const tmp = `${target}.tmp`;
-  await fs.writeFile(tmp, encodeVault(data));
-  await fs.rename(tmp, target);
+  loading ??= readVault().finally(() => { loading = null; });
+  return loading;
 };
 
 export const toAccountView = (a: StoredSteamAccount): SteamAccountView => ({
@@ -155,7 +195,7 @@ export const getStoredAccount = async (id: string): Promise<StoredSteamAccount |
   return data.accounts.find((a) => a.id === id) ?? null;
 };
 
-export const upsertAccount = async (
+export const upsertAccount = withVaultWrite(async (
   input: SteamAccountInput,
 ): Promise<{ ok: true; account: SteamAccountView } | { ok: false; error: string }> => {
   const data = await loadData();
@@ -184,12 +224,17 @@ export const upsertAccount = async (
     rawLogin = parsedFromLogin.login ?? '';
   } else if (rawSecret) {
     authKind = looksLikeSteamJwt(rawSecret) ? 'token' : 'password';
-    if (authKind === 'password') steamId = existing?.steamId ?? null;
+    steamId = authKind === 'password' && existing?.authKind === 'password' ? existing.steamId : null;
   }
 
   if (!rawLogin) {
     return { ok: false, error: m('Укажите логин Steam', 'Enter a Steam login') };
   }
+  const loginChanged = existing !== null && existing.login.toLowerCase() !== rawLogin.toLowerCase();
+  if (loginChanged && !rawSecret && !parsedFromLogin) {
+    return { ok: false, error: m('Укажите пароль или токен нового аккаунта', 'Enter a password or token for the new account') };
+  }
+  if (loginChanged && authKind === 'password') steamId = null;
   if (!secret) {
     return { ok: false, error: m('Укажите токен или пароль', 'Enter a token or password') };
   }
@@ -203,7 +248,8 @@ export const upsertAccount = async (
     };
   }
 
-  let sharedSecret = existing?.sharedSecret ?? null;
+  const identityChanged = loginChanged || Boolean(existing && existing.steamId !== steamId);
+  let sharedSecret = identityChanged ? null : (existing?.sharedSecret ?? null);
   if (input.clearGuard) {
     sharedSecret = null;
   } else if (input.guard && input.guard.trim().length > 0) {
@@ -233,6 +279,8 @@ export const upsertAccount = async (
       secret,
       sharedSecret,
       note,
+      lastLoginAt: identityChanged ? null : existing.lastLoginAt,
+      lastCheck: identityChanged || existing.secret !== secret || existing.sharedSecret !== sharedSecret ? null : existing.lastCheck,
     };
     const nextAccounts = data.accounts.map((a) => (a.id === existing.id ? updated : a));
     await saveData({ ...data, accounts: nextAccounts });
@@ -253,13 +301,10 @@ export const upsertAccount = async (
   };
   await saveData({ ...data, accounts: [created, ...data.accounts] });
   return { ok: true, account: toAccountView(created) };
-};
+});
 
-export const bulkImportAccounts = async (text: string): Promise<BulkImportResult> => {
-  const lines = text
-    .split(/\r?\n/)
-    .map((l) => l.trim())
-    .filter((l) => l.length > 0);
+export const bulkImportAccounts = withVaultWrite(async (text: string): Promise<BulkImportResult> => {
+  const lines = text.split(/\r?\n/);
 
   let added = 0;
   let skipped = 0;
@@ -268,7 +313,8 @@ export const bulkImportAccounts = async (text: string): Promise<BulkImportResult
   const nextAccounts = [...data.accounts];
 
   for (let i = 0; i < lines.length; i++) {
-    const line = lines[i]!;
+    const line = lines[i]!.trim();
+    if (!line) continue;
     const parsedJwt = parseSteamTokenInput(line);
     if (parsedJwt) {
       if (!parsedJwt.login) {
@@ -304,10 +350,10 @@ export const bulkImportAccounts = async (text: string): Promise<BulkImportResult
       continue;
     }
 
-    const parts = line.split(/[:;|\t]/);
-    const login = parts[0]?.trim() ?? '';
-    const password = parts[1]?.trim() ?? '';
-    const guardRaw = parts[2]?.trim() ?? '';
+    const fields = line.match(/^([^:;|\t]*)[:;|\t]([^:;|\t]*)(?:[:;|\t](.*))?$/);
+    const login = fields?.[1]?.trim() ?? '';
+    const password = fields?.[2]?.trim() ?? '';
+    const guardRaw = fields?.[3]?.trim() ?? '';
     if (!login || !password) {
       skipped++;
       errors.push(
@@ -319,6 +365,11 @@ export const bulkImportAccounts = async (text: string): Promise<BulkImportResult
       continue;
     }
     const sharedSecret = guardRaw ? parseGuardSecret(guardRaw) : null;
+    if (guardRaw && !sharedSecret) {
+      skipped++;
+      errors.push(m('Строка ' + (i + 1) + ': некорректный Steam Guard', 'Line ' + (i + 1) + ': invalid Steam Guard'));
+      continue;
+    }
     nextAccounts.unshift({
       id: randomUUID(),
       label: login,
@@ -338,14 +389,14 @@ export const bulkImportAccounts = async (text: string): Promise<BulkImportResult
     await saveData({ ...data, accounts: nextAccounts });
   }
   return { added, skipped, errors: errors.slice(0, 5) };
-};
+});
 
-export const deleteAccount = async (id: string): Promise<void> => {
+export const deleteAccount = withVaultWrite(async (id: string): Promise<void> => {
   const data = await loadData();
   await saveData({ ...data, accounts: data.accounts.filter((a) => a.id !== id) });
-};
+});
 
-export const markLastLogin = async (id: string, steamId?: string): Promise<void> => {
+export const markLastLogin = withVaultWrite(async (id: string, steamId?: string): Promise<void> => {
   const data = await loadData();
   const next = data.accounts.map((a) =>
     a.id === id
@@ -353,20 +404,26 @@ export const markLastLogin = async (id: string, steamId?: string): Promise<void>
       : a,
   );
   await saveData({ ...data, accounts: next });
-};
+});
 
-export const saveAccountCheck = async (
-  id: string,
+export const saveAccountCheck = withVaultWrite(async (
+  checked: StoredSteamAccount,
   result: AccountCheckResult,
-): Promise<void> => {
+): Promise<boolean> => {
   const data = await loadData();
-  const next = data.accounts.map((a) =>
-    a.id === id
-      ? { ...a, steamId: result.steamId ?? a.steamId, lastCheck: result }
-      : a,
+  const current = data.accounts.find((account) => account.id === checked.id);
+  if (!current || current.login.toLowerCase() !== checked.login.toLowerCase() ||
+      current.secret !== checked.secret || current.sharedSecret !== checked.sharedSecret) {
+    return false;
+  }
+  const next = data.accounts.map((account) =>
+    account.id === current.id
+      ? { ...account, steamId: result.steamId ?? account.steamId, lastCheck: result }
+      : account,
   );
   await saveData({ ...data, accounts: next });
-};
+  return true;
+});
 
 export const getAllStoredAccounts = async (): Promise<StoredSteamAccount[]> => {
   const data = await loadData();
@@ -378,7 +435,7 @@ export const getPcChecks = async (): Promise<Record<string, AccountCheckResult>>
   return { ...(data.pcChecks ?? {}) };
 };
 
-export const savePcCheck = async (
+export const savePcCheck = withVaultWrite(async (
   steamId: string,
   result: AccountCheckResult,
 ): Promise<void> => {
@@ -387,22 +444,22 @@ export const savePcCheck = async (
     ...data,
     pcChecks: { ...(data.pcChecks ?? {}), [steamId]: result },
   });
-};
+});
 
-export const deletePcCheck = async (steamId: string): Promise<void> => {
+export const deletePcCheck = withVaultWrite(async (steamId: string): Promise<void> => {
   const data = await loadData();
   if (!data.pcChecks || !(steamId in data.pcChecks)) return;
   const next = { ...data.pcChecks };
   delete next[steamId];
   await saveData({ ...data, pcChecks: next });
-};
+});
 
 export const getSettings = async (): Promise<AppSettings> => {
   const data = await loadData();
   return data.settings;
 };
 
-export const updateSettings = async (patch: Partial<AppSettings>): Promise<AppSettings> => {
+export const updateSettings = withVaultWrite(async (patch: Partial<AppSettings>): Promise<AppSettings> => {
   const data = await loadData();
   const currentPaths = Array.isArray(data.settings.steamPaths) ? data.settings.steamPaths : [];
   let steamPaths = patch.steamPaths !== undefined ? [...patch.steamPaths] : [...currentPaths];
@@ -423,12 +480,12 @@ export const updateSettings = async (patch: Partial<AppSettings>): Promise<AppSe
     steamPaths,
     language: nextLang,
   };
-  setMainLanguage(nextLang);
   await saveData({ ...data, settings: next });
+  setMainLanguage(nextLang);
   return next;
-};
+});
 
-export const removeSavedSteamPath = async (dir: string): Promise<AppSettings> => {
+export const removeSavedSteamPath = withVaultWrite(async (dir: string): Promise<AppSettings> => {
   const data = await loadData();
   const currentPaths = Array.isArray(data.settings.steamPaths) ? data.settings.steamPaths : [];
   const nextPaths = currentPaths.filter((p) => !samePath(p, dir));
@@ -443,4 +500,4 @@ export const removeSavedSteamPath = async (dir: string): Promise<AppSettings> =>
   };
   await saveData({ ...data, settings: next });
   return next;
-};
+});

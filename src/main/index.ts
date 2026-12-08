@@ -17,7 +17,7 @@ import { BrowserWindow, app, clipboard, dialog, ipcMain } from 'electron';
 import { m } from './i18n';
 import { checkLocalPcSteamAccount, checkSteamAccount } from './steam/checker';
 import { clearSteamSession } from './steam/clear-session';
-import { loginSteamAccount } from './steam/index';
+import { type StoredSteamAccount, loginSteamAccount } from './steam/index';
 import {
   removePcSteamAccount,
   scanPcSteamAccounts,
@@ -29,8 +29,8 @@ import {
   findSteamInstall,
   isValidSteamDir,
   normalizeSteamDir,
-  readActiveSteamUser,
 } from './steam/paths';
+import { readAutoLoginUser } from './steam/registry';
 import {
   bulkImportAccounts,
   deleteAccount,
@@ -111,6 +111,30 @@ app.on('second-instance', () => {
   mainWindow.focus();
 });
 
+const matchVaultAccount = (
+  accounts: StoredSteamAccount[],
+  target: { steamId: string; login: string },
+  allowUnverified = false,
+): StoredSteamAccount | undefined => {
+  const login = target.login.toLowerCase();
+  const candidates = accounts.filter((account) => account.login.toLowerCase() === login);
+  return candidates.find((account) => account.steamId === target.steamId) ??
+    (allowUnverified ? candidates.find((account) => account.steamId === null) : undefined);
+};
+
+let steamChangeInProgress = false;
+const busySteamMessage = () => m('Операция Steam уже выполняется', 'Another Steam operation is in progress');
+
+const withSteamChange = async <Result>(busy: Result, run: () => Promise<Result>): Promise<Result> => {
+  if (steamChangeInProgress) return busy;
+  steamChangeInProgress = true;
+  try {
+    return await run();
+  } finally {
+    steamChangeInProgress = false;
+  }
+};
+
 const registerIpc = () => {
   ipcMain.handle('window:minimize', () => mainWindow?.minimize());
   ipcMain.handle('window:toggle-maximize', () => {
@@ -147,12 +171,12 @@ const registerIpc = () => {
 
   ipcMain.handle('steam:status', async (): Promise<SteamStatus> => {
     const settings = await getSettings();
-    const [install, autoInstall, detectedPaths, activeUser] = await Promise.all([
+    const [install, autoInstall, detectedPaths] = await Promise.all([
       findSteamInstall(settings.steamPath),
       findSteamInstall(null),
       discoverSteamPaths(),
-      readActiveSteamUser(),
     ]);
+    const activeUser = install ? await readAutoLoginUser(install.layout).catch(() => null) : null;
     return {
       found: install !== null,
       path: install?.layout.steamDir ?? (settings.steamPath ? normalizeSteamDir(settings.steamPath) : null),
@@ -187,10 +211,10 @@ const registerIpc = () => {
 
   ipcMain.handle('steam:remove-saved-dir', (_e, dir: string) => removeSavedSteamPath(dir));
 
-  ipcMain.handle('steam:clear-session', async () => {
-    const settings = await getSettings();
-    return clearSteamSession(settings.steamPath);
-  });
+  ipcMain.handle('steam:clear-session', () => withSteamChange(
+    { ok: false, message: busySteamMessage() },
+    async () => clearSteamSession((await getSettings()).steamPath),
+  ));
 
   // Ban & temporary cooldown checks (CS2 GC + GCPD + Steam CM + Public Profile)
   const sendCheckProgress = (evt: CheckProgressEvent) => {
@@ -227,10 +251,8 @@ const registerIpc = () => {
 
       try {
         const result = await checkSteamAccount(acc, settings.steamPath, controller.signal);
-        if (!controller.signal.aborted) {
-          await saveAccountCheck(acc.id, result);
-          if (result.steamId) await savePcCheck(result.steamId, result);
-        }
+        const saved = !controller.signal.aborted && await saveAccountCheck(acc, result);
+        if (saved && result.steamId) await savePcCheck(result.steamId, result);
         sendCheckProgress({
           scope: 'vault',
           bulk: false,
@@ -238,9 +260,9 @@ const registerIpc = () => {
           state: result.status === 'ok' ? 'done' : 'error',
           completed: 1,
           total: 1,
-          result,
+          ...(saved ? { result } : {}),
         });
-        return result;
+        return saved ? result : null;
       } finally {
         prevAbort?.signal.removeEventListener('abort', onPrevAbort);
       }
@@ -280,8 +302,8 @@ const registerIpc = () => {
           const result = await checkSteamAccount(acc, settings.steamPath, controller.signal);
           if (controller.signal.aborted) break;
 
-          await saveAccountCheck(acc.id, result);
-          if (result.steamId) await savePcCheck(result.steamId, result);
+          const saved = await saveAccountCheck(acc, result);
+          if (saved && result.steamId) await savePcCheck(result.steamId, result);
           completed += 1;
           sendCheckProgress({
             scope: 'vault',
@@ -290,7 +312,7 @@ const registerIpc = () => {
             state: result.status === 'ok' ? 'done' : 'error',
             completed,
             total,
-            result,
+            ...(saved ? { result } : {}),
           });
 
           // Gentle pause between accounts to avoid Steam GC rate limits
@@ -324,14 +346,10 @@ const registerIpc = () => {
     ]);
     const scanned = await scanPcSteamAccounts(settings.steamPath);
     return scanned.map((acc) => {
-      const matched =
-        vaultAccounts.find(
-          (v) =>
-            (v.steamId && v.steamId === acc.steamId) ||
-            v.login.toLowerCase() === acc.login.toLowerCase(),
-        ) ?? null;
-      const vCheck = matched?.lastCheck ?? null;
-      const pCheck = pcChecks[acc.steamId] ?? null;
+      const matched = matchVaultAccount(vaultAccounts, acc);
+      const vCheck = matched?.lastCheck?.steamId === acc.steamId ? matched.lastCheck : null;
+      const savedPc = pcChecks[acc.steamId];
+      const pCheck = savedPc?.steamId === acc.steamId ? savedPc : null;
       const lastCheck =
         vCheck && pCheck
           ? vCheck.checkedAt >= pCheck.checkedAt
@@ -346,41 +364,66 @@ const registerIpc = () => {
     });
   };
 
+  const checkPcAccount = async (
+    target: { steamId: string; login: string; hasSavedSession: boolean },
+    vaultAccounts: StoredSteamAccount[],
+    steamPath: string | null,
+    signal: AbortSignal,
+  ): Promise<AccountCheckResult> => {
+    const matched = matchVaultAccount(vaultAccounts, target, true);
+    if (matched) {
+      const result = await checkSteamAccount(matched, steamPath, signal);
+      const saved = !signal.aborted && await saveAccountCheck(matched, result);
+      if (saved && result.steamId === target.steamId) {
+        await savePcCheck(target.steamId, result);
+        return result;
+      }
+    }
+
+    const result = await checkLocalPcSteamAccount({ ...target, customSteamPath: steamPath, signal });
+    if (!signal.aborted && result.steamId === target.steamId) await savePcCheck(target.steamId, result);
+    return result;
+  };
+
   ipcMain.handle('pc:list', () => buildPcAccountList());
 
   ipcMain.handle(
     'pc:login',
-    async (_e, req: { steamId: string; login: string }): Promise<LoginResult> => {
-      activeLoginAbort?.abort();
-      const controller = new AbortController();
-      activeLoginAbort = controller;
-      const settings = await getSettings();
-      const sendProgress = (evt: LoginProgressEvent) => {
-        if (mainWindow && !mainWindow.isDestroyed()) {
-          mainWindow.webContents.send('steam:login-progress', evt);
+    (_e, req: { steamId: string; login: string }): Promise<LoginResult> => withSteamChange(
+      { ok: false, error: busySteamMessage() },
+      async () => {
+        const controller = new AbortController();
+        activeLoginAbort = controller;
+        const sendProgress = (evt: LoginProgressEvent) => {
+          if (mainWindow && !mainWindow.isDestroyed()) {
+            mainWindow.webContents.send('steam:login-progress', evt);
+          }
+        };
+        try {
+          const settings = await getSettings();
+          return await switchToPcSteamAccount({
+            steamId: req.steamId,
+            login: req.login,
+            customSteamPath: settings.steamPath,
+            invisible: settings.steamInvisible,
+            onProgress: sendProgress,
+            signal: controller.signal,
+          });
+        } finally {
+          if (activeLoginAbort === controller) activeLoginAbort = null;
         }
-      };
-      try {
-        return await switchToPcSteamAccount({
-          steamId: req.steamId,
-          login: req.login,
-          customSteamPath: settings.steamPath,
-          invisible: settings.steamInvisible,
-          onProgress: sendProgress,
-          signal: controller.signal,
-        });
-      } finally {
-        if (activeLoginAbort === controller) activeLoginAbort = null;
-      }
-    },
+      },
+    ),
   );
 
-  ipcMain.handle('pc:remove', async (_e, req: { steamId: string; login: string }) => {
-    const settings = await getSettings();
-    const res = await removePcSteamAccount(req.steamId, req.login, settings.steamPath);
-    if (res.ok) await deletePcCheck(req.steamId);
-    return res;
-  });
+  ipcMain.handle('pc:remove', (_e, req: { steamId: string; login: string }) => withSteamChange(
+    { ok: false, error: busySteamMessage() }, async () => {
+      const settings = await getSettings();
+      const res = await removePcSteamAccount(req.steamId, req.login, settings.steamPath);
+      if (res.ok) await deletePcCheck(req.steamId);
+      return res;
+    },
+  ));
 
   ipcMain.handle(
     'pc:check',
@@ -400,35 +443,14 @@ const registerIpc = () => {
       });
 
       try {
-        const vaultAccounts = await getAllStoredAccounts();
-        const matched =
-          vaultAccounts.find(
-            (v) =>
-              (v.steamId && v.steamId === req.steamId) ||
-              v.login.toLowerCase() === req.login.toLowerCase(),
-          ) ?? null;
-
-        let result: AccountCheckResult;
-        if (matched) {
-          result = await checkSteamAccount(matched, settings.steamPath, controller.signal);
-          if (!controller.signal.aborted) {
-            await saveAccountCheck(matched.id, result);
-            await savePcCheck(req.steamId, result);
-          }
-        } else {
-          const scanned = await scanPcSteamAccounts(settings.steamPath);
-          const pcAcc = scanned.find((a) => a.steamId === req.steamId);
-          result = await checkLocalPcSteamAccount({
-            steamId: req.steamId,
-            login: pcAcc?.login ?? req.login,
-            hasSavedSession: pcAcc?.hasSavedSession ?? true,
-            customSteamPath: settings.steamPath,
-            signal: controller.signal,
-          });
-          if (!controller.signal.aborted) {
-            await savePcCheck(req.steamId, result);
-          }
-        }
+        const [vaultAccounts, scanned] = await Promise.all([
+          getAllStoredAccounts(),
+          scanPcSteamAccounts(settings.steamPath),
+        ]);
+        const pcAcc = scanned.find((account) => account.steamId === req.steamId);
+        const result = await checkPcAccount(
+          pcAcc ?? { ...req, hasSavedSession: true }, vaultAccounts, settings.steamPath, controller.signal,
+        );
 
         sendCheckProgress({
           scope: 'pc',
@@ -480,29 +502,7 @@ const registerIpc = () => {
             total,
           });
 
-          const matched = acc.vaultAccountId
-            ? vaultAccounts.find((v) => v.id === acc.vaultAccountId) ?? null
-            : null;
-
-          let result: AccountCheckResult;
-          if (matched) {
-            result = await checkSteamAccount(matched, settings.steamPath, controller.signal);
-            if (!controller.signal.aborted) {
-              await saveAccountCheck(matched.id, result);
-              await savePcCheck(acc.steamId, result);
-            }
-          } else {
-            result = await checkLocalPcSteamAccount({
-              steamId: acc.steamId,
-              login: acc.login,
-              hasSavedSession: acc.hasSavedSession,
-              customSteamPath: settings.steamPath,
-              signal: controller.signal,
-            });
-            if (!controller.signal.aborted) {
-              await savePcCheck(acc.steamId, result);
-            }
-          }
+          const result = await checkPcAccount(acc, vaultAccounts, settings.steamPath, controller.signal);
 
           if (controller.signal.aborted) break;
 
@@ -554,52 +554,59 @@ const registerIpc = () => {
       resolve(null);
     }
     activeLoginAbort?.abort();
-    activeLoginAbort = null;
   });
 
-  ipcMain.handle('steam:login', async (_e, accountId: string): Promise<LoginResult> => {
-    const acc = await getStoredAccount(accountId);
-    if (!acc) return { ok: false, error: m('Аккаунт не найден', 'Account not found') };
+  ipcMain.handle('steam:login', (_e, accountId: string): Promise<LoginResult> => withSteamChange(
+    { ok: false, error: busySteamMessage() },
+    async () => {
+      const controller = new AbortController();
+      activeLoginAbort = controller;
 
-    activeLoginAbort?.abort();
-    const controller = new AbortController();
-    activeLoginAbort = controller;
+      const sendProgress = (evt: LoginProgressEvent) => {
+        if (evt.step !== 'waiting-guard' && pendingGuardResolve) {
+          const resolve = pendingGuardResolve;
+          pendingGuardResolve = null;
+          resolve(null);
+        }
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send('steam:login-progress', evt);
+        }
+      };
 
-    const settings = await getSettings();
-    const sendProgress = (evt: LoginProgressEvent) => {
-      if (mainWindow && !mainWindow.isDestroyed()) {
-        mainWindow.webContents.send('steam:login-progress', evt);
+      try {
+        const acc = await getStoredAccount(accountId);
+        if (!acc) return { ok: false, error: m('Аккаунт не найден', 'Account not found') };
+        const settings = await getSettings();
+        const result = await loginSteamAccount({
+          account: acc,
+          customSteamPath: settings.steamPath,
+          invisible: settings.steamInvisible,
+          onProgress: sendProgress,
+          askGuardCode: (kind) =>
+            new Promise<string | null>((resolve) => {
+              pendingGuardResolve = resolve;
+              const req: GuardPromptRequest = { accountId: acc.id, login: acc.login, kind };
+              if (mainWindow && !mainWindow.isDestroyed()) {
+                mainWindow.webContents.send('steam:guard-prompt', req);
+              } else {
+                resolve(null);
+              }
+            }),
+          signal: controller.signal,
+        });
+
+        if (result.ok) {
+          await markLastLogin(acc.id).catch((err) => console.warn('[steam] could not save last login', err));
+        }
+        return result;
+      } finally {
+        if (activeLoginAbort === controller) activeLoginAbort = null;
+        const resolve = pendingGuardResolve;
+        pendingGuardResolve = null;
+        resolve?.(null);
       }
-    };
-
-    try {
-      const result = await loginSteamAccount({
-        account: acc,
-        customSteamPath: settings.steamPath,
-        invisible: settings.steamInvisible,
-        onProgress: sendProgress,
-        askGuardCode: (kind) =>
-          new Promise<string | null>((resolve) => {
-            pendingGuardResolve = resolve;
-            const req: GuardPromptRequest = { accountId: acc.id, login: acc.login, kind };
-            if (mainWindow && !mainWindow.isDestroyed()) {
-              mainWindow.webContents.send('steam:guard-prompt', req);
-            } else {
-              resolve(null);
-            }
-          }),
-        signal: controller.signal,
-      });
-
-      if (result.ok) {
-        await markLastLogin(acc.id);
-      }
-      return result;
-    } finally {
-      if (activeLoginAbort === controller) activeLoginAbort = null;
-      pendingGuardResolve = null;
-    }
-  });
+    },
+  ));
 };
 
 app.whenReady().then(() => {

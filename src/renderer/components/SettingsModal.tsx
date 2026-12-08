@@ -7,7 +7,7 @@ import { Tooltip } from './Tooltip';
 interface SettingsModalProps {
   settings: AppSettings;
   steamStatus: SteamStatus | null;
-  onUpdate: (patch: Partial<AppSettings>) => Promise<void>;
+  onUpdate: (patch: Partial<AppSettings>) => Promise<boolean>;
   onPickFolder: () => Promise<void>;
   onClearSession: () => Promise<void>;
   onClose: () => void;
@@ -175,8 +175,8 @@ export const SettingsModal = ({
               </span>
               <span className="setting-desc">
                 {l(
-                  'Закроет Steam и удалит сохранённый автологин',
-                  'Closes Steam and clears saved auto-login',
+                  'Закроет Steam и удалит данные входа для текущего аккаунта',
+                  'Closes Steam and clears sign-in data for the current account',
                 )}
               </span>
             </div>

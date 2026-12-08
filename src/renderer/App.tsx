@@ -5,6 +5,7 @@ import {
   localizeCheckError,
 } from '@shared/i18n';
 import type {
+  AccountCheckResult,
   AppMode,
   AppSettings,
   GuardPromptRequest,
@@ -35,7 +36,7 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AccountRow } from './components/AccountRow';
 import { AddAccountModal } from './components/AddAccountModal';
-import { hasActiveBanOrCooldown, isCs2Banned, isInvalidCheck } from './components/BanBadge';
+import { hasActiveBanOrCooldown, isCompleteCs2Check, isCs2Banned, isInvalidCheck } from './components/BanBadge';
 import { ContextMenu, type ContextMenuEntry } from './components/ContextMenu';
 import { GuardCodePrompt } from './components/GuardCodePrompt';
 import { ModeRail } from './components/ModeRail';
@@ -84,6 +85,7 @@ export const App = () => {
   useEffect(() => {
     document.documentElement.lang = lang;
   }, [lang]);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [steamStatus, setSteamStatus] = useState<SteamStatus | null>(null);
   const [search, setSearch] = useState('');
   const [filterKind, setFilterKind] = useState<FilterKind>('all');
@@ -156,6 +158,7 @@ export const App = () => {
     setPcAccounts(pcList);
     setSettings(cfg);
     setSteamStatus(status);
+    setLoadError(null);
   }, []);
 
   const rescanPc = useCallback(async (announce = false) => {
@@ -181,14 +184,23 @@ export const App = () => {
     }
   }, [lang, l, showToast]);
 
-  useEffect(() => {
-    void refreshAll();
+  const loadAccounts = useCallback(async () => {
+    try {
+      await refreshAll();
+    } catch (err) {
+      setLoadError(err instanceof Error ? err.message : String(err));
+    }
   }, [refreshAll]);
+
+  useEffect(() => {
+    void loadAccounts();
+  }, [loadAccounts]);
 
   useEffect(() => {
     const offProgress = window.steamDock.steam.onLoginProgress((evt) => {
       setLoggingInId(evt.accountId);
       setLoginStep(evt.step);
+      if (evt.step !== 'waiting-guard') setGuardPrompt(null);
     });
     const offGuard = window.steamDock.steam.onGuardPrompt((req) => {
       setGuardPrompt(req);
@@ -337,7 +349,7 @@ export const App = () => {
       try {
         const res = await window.steamDock.steam.login(account.id);
         if (res.ok) {
-          showToast('ok', l(`Вход выполнен: ${account.login}`, `Signed in: ${account.login}`));
+          showToast('ok', l(`Steam запущен для ${account.login}`, `Started Steam for ${account.login}`));
           await refreshAll();
         } else {
           showToast('err', res.error ?? l('Не удалось войти в аккаунт', 'Failed to sign in'));
@@ -479,6 +491,8 @@ export const App = () => {
           'err',
           `${account.label}: ${l('красная табличка (КТ)', 'account locked')}`,
         );
+      } else if (!isCompleteCs2Check(res)) {
+        showToast('err', account.label + ': ' + l('неполная проверка CS2', 'incomplete CS2 check'));
       } else {
         showToast(
           'ok',
@@ -522,10 +536,12 @@ export const App = () => {
           'err',
           `${account.login}: ${l('перманентный бан в CS2', 'permanent CS2 ban')}`,
         );
-      } else if (!res.gcOk && !res.gcpdOk) {
+      } else if (res.accountLocked) {
+        showToast('err', account.login + ': ' + l('красная табличка (КТ)', 'account locked'));
+      } else if (!isCompleteCs2Check(res)) {
         showToast(
           'err',
-          `${account.login}: ${l('CS2 GC не ответил', 'CS2 GC did not respond')}`,
+          `${account.login}: ${l('неполная проверка CS2', 'incomplete CS2 check')}`,
         );
       } else {
         showToast(
@@ -538,6 +554,18 @@ export const App = () => {
     } catch (err) {
       showToast('err', err instanceof Error ? err.message : l('Ошибка проверки', 'Check error'));
     }
+  };
+
+  const showBulkCheckResult = (checked: number, results: Array<AccountCheckResult | null>) => {
+    const flagged = results.filter((result) => hasActiveBanOrCooldown(result)).length;
+    const invalid = results.filter(isInvalidCheck).length;
+    const incomplete = results.filter((result) => !isInvalidCheck(result) && !isCompleteCs2Check(result)).length;
+    const parts: string[] = [];
+    if (flagged) parts.push(l('ограничений CS2 — ' + flagged, 'CS2 flagged: ' + flagged));
+    if (invalid) parts.push(l('невалидных — ' + invalid, 'invalid: ' + invalid));
+    if (incomplete) parts.push(l('неполных проверок — ' + incomplete, 'incomplete: ' + incomplete));
+    const details = parts.length ? parts.join(', ') : l('в CS2 все чистые', 'all clean in CS2');
+    showToast(parts.length ? 'err' : 'ok', l('Проверено ', 'Checked ') + checked + ' · ' + details);
   };
 
   const handleCheckAll = async () => {
@@ -558,19 +586,7 @@ export const App = () => {
             ),
           );
         } else {
-          const foundBans = fresh.filter((a) => hasActiveBanOrCooldown(a.lastCheck)).length;
-          showToast(
-            foundBans > 0 ? 'err' : 'ok',
-            foundBans > 0
-              ? l(
-                  `Проверено ${summary.checked}: банов CS2 — ${foundBans}`,
-                  `Checked ${summary.checked}: ${foundBans} CS2 flagged`,
-                )
-              : l(
-                  `Проверено ${summary.checked}: в CS2 все чистые`,
-                  `Checked ${summary.checked}: all clean in CS2`,
-                ),
-          );
+          showBulkCheckResult(summary.checked, fresh.map((account) => account.lastCheck));
         }
       } catch (err) {
         showToast('err', err instanceof Error ? err.message : l('Ошибка проверки', 'Check error'));
@@ -600,23 +616,7 @@ export const App = () => {
           ),
         );
       } else {
-        const flagged = freshPc.filter((p) => hasPcFlag(p)).length;
-        const invalid = freshPc.filter((p) => isInvalidCheck(p.lastCheck)).length;
-        const parts: string[] = [];
-        if (flagged > 0) parts.push(l(`банов CS2 — ${flagged}`, `${flagged} CS2 flagged`));
-        if (invalid > 0) parts.push(l(`невалид — ${invalid}`, `${invalid} invalid`));
-        showToast(
-          flagged > 0 || invalid > 0 ? 'err' : 'ok',
-          parts.length > 0
-            ? l(
-                `Проверено ${summary.checked}: ${parts.join(', ')}`,
-                `Checked ${summary.checked}: ${parts.join(', ')}`,
-              )
-            : l(
-                `Проверено ${summary.checked}: все валидны и чисты в CS2`,
-                `Checked ${summary.checked}: all valid and clean in CS2`,
-              ),
-        );
+        showBulkCheckResult(summary.checked, freshPc.map((account) => account.lastCheck));
       }
     } catch (err) {
       showToast('err', err instanceof Error ? err.message : l('Ошибка проверки', 'Check error'));
@@ -633,14 +633,20 @@ export const App = () => {
 
   const handleDeleteVault = async (account: SteamAccountView) => {
     setDeletingIds((prev) => new Set(prev).add(account.id));
-    await new Promise((r) => setTimeout(r, 195));
-    await window.steamDock.accounts.delete(account.id);
-    setDeletingIds((prev) => {
-      const next = new Set(prev);
-      next.delete(account.id);
-      return next;
-    });
-    await refreshAll();
+    try {
+      await new Promise((r) => setTimeout(r, 195));
+      await window.steamDock.accounts.delete(account.id);
+      await refreshAll();
+    } catch (err) {
+      showToast('err', err instanceof Error ? err.message : l('Не удалось удалить аккаунт', 'Could not delete the account'));
+      return;
+    } finally {
+      setDeletingIds((prev) => {
+        const next = new Set(prev);
+        next.delete(account.id);
+        return next;
+      });
+    }
     showToast('ok', l(`Удалён: ${account.label}`, `Deleted: ${account.label}`));
   };
 
@@ -690,18 +696,19 @@ export const App = () => {
   };
 
   const handleUpdateSettings = async (patch: Partial<AppSettings>) => {
-    const next = await window.steamDock.settings.update(patch);
-    setSettings(next);
-    const [status, pcList] = await Promise.all([
-      window.steamDock.steam.status(),
-      window.steamDock.pc.list(),
-    ]);
-    setSteamStatus(status);
-    setPcAccounts(pcList);
+    try {
+      const next = await window.steamDock.settings.update(patch);
+      setSettings(next);
+      await refreshAll();
+      return true;
+    } catch (err) {
+      showToast('err', err instanceof Error ? err.message : l('Не удалось обновить настройки', 'Could not update settings'));
+      return false;
+    }
   };
 
   const handleSelectSteamPath = async (path: string | null) => {
-    await handleUpdateSettings({ steamPath: path });
+    if (!(await handleUpdateSettings({ steamPath: path }))) return;
     showToast(
       'ok',
       path
@@ -717,7 +724,7 @@ export const App = () => {
       showToast('err', l('В выбранной папке не найден Steam.exe', 'Steam.exe not found in selected folder'));
       return;
     }
-    await handleUpdateSettings({ steamPath: res.path });
+    if (!(await handleUpdateSettings({ steamPath: res.path }))) return;
     showToast('ok', l(`Выбрана папка Steam: ${res.path}`, `Selected Steam folder: ${res.path}`));
   };
 
@@ -733,12 +740,16 @@ export const App = () => {
   };
 
   const handleClearSession = async () => {
-    const res = await window.steamDock.steam.clearSession();
-    if (res.ok) {
-      showToast('ok', l('Сессия Steam сброшена', 'Steam session cleared'));
+    try {
+      const res = await window.steamDock.steam.clearSession();
+      if (!res.ok) {
+        showToast('err', res.message ?? l('Не удалось сбросить сессию', 'Failed to clear session'));
+        return;
+      }
       await refreshAll();
-    } else {
-      showToast('err', res.message ?? l('Не удалось сбросить сессию', 'Failed to clear session'));
+      showToast('ok', l('Сессия Steam сброшена', 'Steam session cleared'));
+    } catch (err) {
+      showToast('err', err instanceof Error ? err.message : l('Не удалось сбросить сессию', 'Failed to clear session'));
     }
   };
 
@@ -783,7 +794,16 @@ export const App = () => {
         />
 
         <main key={mode} className="main-content mode-pane-anim">
-          {mode === 'vault' ? (
+          {loadError ? (
+            <div className="empty-state" role="alert">
+              <AlertCircle size={24} aria-hidden="true" />
+              <h1 className="empty-title">{l('Не удалось загрузить аккаунты', 'Could not load accounts')}</h1>
+              <p className="empty-desc">{loadError}</p>
+              <button type="button" className="btn btn-secondary" onClick={() => void loadAccounts()}>
+                {l('Повторить', 'Retry')}
+              </button>
+            </div>
+          ) : mode === 'vault' ? (
             accounts.length === 0 ? (
               <div className="empty-state">
                 <div className="empty-emblem" aria-hidden="true">

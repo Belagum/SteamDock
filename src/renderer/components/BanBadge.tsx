@@ -62,6 +62,9 @@ export const hasActiveBanOrCooldown = (
   return false;
 };
 
+export const isCompleteCs2Check = (check: AccountCheckResult | null): boolean =>
+  Boolean(check?.status === 'ok' && check.gcOk && check.gcpdOk);
+
 const pad2 = (n: number) => String(n).padStart(2, '0');
 
 const formatShortDate = (ms: number, nowMs: number, lang: AppLanguage): string => {
@@ -464,10 +467,10 @@ export const BanBadge = ({ check, checking, phase, onRecheck, disabled }: BanBad
       `Trade ban until ${formatShortDate(activeTradeBan, nowMs, lang)}`,
     );
     Icon = Clock;
-  } else if (!check.gcOk && !check.gcpdOk) {
+  } else if (!isCompleteCs2Check(check)) {
     variant = 'warn';
-    title = l('CS2 GC не ответил', 'CS2 GC no response');
-    text = l('GC не ответил', 'No GC');
+    title = l('Получены не все данные CS2', 'Some CS2 data is missing');
+    text = l('Неполная проверка', 'Incomplete check');
     Icon = AlertTriangle;
   } else if (hasUnverifiedProfileBan) {
     variant = 'warn';

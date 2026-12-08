@@ -1,6 +1,7 @@
 import { type ChildProcess, execFile, spawn } from 'node:child_process';
 import { sep } from 'node:path';
 import { promisify } from 'node:util';
+import { m } from '../i18n';
 import {
   type SteamInstall,
   readActiveSteamPid,
@@ -22,6 +23,7 @@ import { cleanSpawnEnv } from './spawn-env';
 
 const execFileAsync = promisify(execFile);
 const FLATPAK_APP = 'com.valvesoftware.Steam';
+const FLATPAK_STARTUP_GRACE_MS = 2000;
 
 type Logger = { info: (msg: string) => void; warn: (msg: string, err?: unknown) => void };
 
@@ -65,7 +67,7 @@ const flatpakKill = async (): Promise<void> => {
 const WIN32_EXIT_URI_DELAY_MS = 3500;
 const WIN32_POST_EXIT_SETTLE_MS = 250;
 
-const spawnWin32ShellStart = (target: string, log: Logger): void => {
+const spawnWin32ShellStart = (target: string): ChildProcess => {
   const cmd = process.env.ComSpec || resolveWin32SystemExe('cmd.exe');
   const child = spawn(cmd, ['/c', 'start', '', target], {
     detached: true,
@@ -74,8 +76,35 @@ const spawnWin32ShellStart = (target: string, log: Logger): void => {
     shell: false,
     env: cleanSpawnEnv(),
   });
-  child.on('error', (err) => log.warn(`[steam] cmd start failed for ${target}`, err));
-  child.unref();
+  return child;
+};
+
+const waitForSpawn = (child: ChildProcess, startupGraceMs = 0): Promise<void> => new Promise((resolve, reject) => {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const finish = (err?: Error) => {
+    clearTimeout(timer);
+    child.off('error', finish);
+    child.off('spawn', onSpawn);
+    child.off('exit', onExit);
+    child.unref();
+    if (err) reject(err);
+    else resolve();
+  };
+  const onSpawn = () => {
+    if (startupGraceMs > 0) timer = setTimeout(finish, startupGraceMs);
+    else finish();
+  };
+  const onExit = (code: number | null, signal: NodeJS.Signals | null) => {
+    if (code === 0) finish();
+    else finish(new Error(m('Сбой запуска Steam через Flatpak: ', 'Steam Flatpak launcher failed: ') + (signal ?? code)));
+  };
+  child.once('error', finish);
+  child.once('spawn', onSpawn);
+  if (startupGraceMs > 0) child.once('exit', onExit);
+});
+
+const requestShellExit = (log: Logger): void => {
+  void waitForSpawn(spawnWin32ShellStart('steam://exit')).catch((err) => log.warn('[steam] cmd start failed for Steam exit', err));
 };
 
 const requestShutdown = (
@@ -107,11 +136,11 @@ const requestWin32ExitUri = async (install: SteamInstall, log: Logger): Promise<
       shell: false,
       env: cleanSpawnEnv(),
     });
-    asker.on('error', () => spawnWin32ShellStart('steam://exit', log));
+    asker.on('error', () => requestShellExit(log));
     asker.unref();
     return;
   }
-  spawnWin32ShellStart('steam://exit', log);
+  requestShellExit(log);
 };
 
 const finishWin32WebHelpers = async (signal?: AbortSignal): Promise<boolean> => {
@@ -250,12 +279,12 @@ export const shutdownSteam = async (
   return shutdownPosix(install, log, timeoutMs, signal);
 };
 
-export const launchSteam = (
+export const launchSteam = async (
   install: SteamInstall,
   target: string | null,
   log: Logger = console,
   extraArgs: readonly string[] = [],
-): ChildProcess => {
+): Promise<void> => {
   const isWin = install.layout.flavor === 'win32';
   const args = isWin
     ? [...install.launcher.args, ...extraArgs, ...(target ? ['--', target] : [])]
@@ -267,12 +296,11 @@ export const launchSteam = (
     shell: false,
     env: cleanSpawnEnv(),
   });
-  child.on('error', (err) => {
+  try {
+    const startupGraceMs = install.layout.flavor === 'linux-flatpak' ? FLATPAK_STARTUP_GRACE_MS : 0;
+    await waitForSpawn(child, startupGraceMs);
+  } catch (err) {
     log.warn('[steam] launcher failed to start', err);
-    if (isWin) {
-      spawnWin32ShellStart(target ?? install.launcher.command, log);
-    }
-  });
-  child.unref();
-  return child;
+    throw err;
+  }
 };

@@ -654,12 +654,15 @@ export const checkLocalPcSteamAccount = async (opts: {
   }
 
   const localToken = await readLocalRefreshToken(customSteamPath, login);
-  if (!localToken) {
+  const mismatched = localToken !== null && parseSteamTokenInput(localToken)?.steamId !== steamId;
+  if (!localToken || mismatched) {
     const pub = await fetchPublicProfile(steamId, signal);
     return {
       checkedAt: Date.now(),
       status: 'invalid_session',
-      error: hasSavedSession
+      error: mismatched
+        ? m('Сохранённая сессия принадлежит другому аккаунту', 'Saved session belongs to another account')
+        : hasSavedSession
         ? m(
             'Не удалось извлечь токен из local.vdf — требуется повторный вход',
             'Could not extract token from local.vdf — sign in again',
@@ -761,11 +764,18 @@ export const checkSteamAccount = async (
   let resolvedSteamId: string | null = knownSteamId;
   let accountId32: number | null = knownSteamId ? Number(steam64ToSteam32(knownSteamId)) : null;
 
-  let webCookiesResolve: ((cookies: string[]) => void) | null = null;
-  const webCookiesPromise = new Promise<string[]>((resolve) => {
-    webCookiesResolve = resolve;
-    setTimeout(() => resolve([]), 4500);
-  });
+  let webCookiesResolve!: (cookies: string[]) => void;
+  let webCookiesTimer: ReturnType<typeof setTimeout> | undefined;
+  let webCookiesSettled = false;
+  const webCookiesPromise = new Promise<string[]>((resolve) => { webCookiesResolve = resolve; });
+  const finishWebCookies = (cookies: string[]) => {
+    if (webCookiesSettled) return;
+    webCookiesSettled = true;
+    clearTimeout(webCookiesTimer);
+    signal.removeEventListener('abort', onWebAbort);
+    webCookiesResolve(cookies);
+  };
+  const onWebAbort = () => finishWebCookies([]);
 
   client.on('vacBans', (numBans: number, appids: number[]) => {
     if (numBans > 0) vacBannedCm = true;
@@ -782,8 +792,7 @@ export const checkSteamAccount = async (
   );
 
   client.on('webSession', (_sessionId: string, cookies: string[]) => {
-    webCookiesResolve?.(Array.isArray(cookies) ? cookies : []);
-    webCookiesResolve = null;
+    if (Array.isArray(cookies) && cookies.length > 0) finishWebCookies(cookies);
   });
 
   // Never hang on interactive Steam Guard callback during automated check
@@ -894,6 +903,7 @@ export const checkSteamAccount = async (
     });
 
     if (!logonOutcome.ok) {
+      onWebAbort();
       safeLogOff();
       const pub = knownSteamId ? await fetchPublicProfile(knownSteamId, signal) : undefined;
       return baseError(logonOutcome.status, logonOutcome.message, pub);
@@ -902,10 +912,12 @@ export const checkSteamAccount = async (
     // Attach silent error handler post-logon so disconnect during GC doesn't crash main
     client.on('error', () => {});
 
-    // Trigger web session in parallel for GCPD check
-    try {
-      client.webLogOn();
-    } catch {}
+    // Start the web session deadline after CM login. The listener also accepts early cookies.
+    if (!webCookiesSettled) {
+      webCookiesTimer = setTimeout(onWebAbort, 4500);
+      if (signal.aborted) onWebAbort();
+      else signal.addEventListener('abort', onWebAbort, { once: true });
+    }
 
     const cs2Version = await resolveCs2ClientVersion(customSteamPath);
     const sid = resolvedSteamId ?? '';
@@ -995,6 +1007,7 @@ export const checkSteamAccount = async (
       gcpdOk: gcpd.ok,
     };
   } finally {
+    onWebAbort();
     safeLogOff();
   }
 };
