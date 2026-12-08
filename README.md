@@ -34,9 +34,10 @@ Minimalist desktop Steam account switcher with refresh token (JWT) login, live S
 | Key | Action |
 | --- | --- |
 | `Ctrl+N` | Add account |
-| `Ctrl+K` | Focus search |
+| `Ctrl+F` / `Ctrl+K` | Focus search |
 | `Ctrl+1` / `Ctrl+2` | Switch between **Tokens** and **On PC** |
 | `↑` / `↓`, `Enter` | Select and sign into account |
+| `Right-click` | Account context menu (sign in, check, copy, edit, remove) |
 
 ## How it works
 

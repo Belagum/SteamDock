@@ -16,13 +16,19 @@ import type {
 import {
   AlertCircle,
   CheckCircle2,
+  Copy,
   EyeOff,
+  Fingerprint,
   KeyRound,
   ListPlus,
   Lock,
+  LogIn,
   Monitor,
+  Pencil,
   RefreshCw,
   Search,
+  Shield,
+  ShieldCheck,
   Trash2,
   X,
 } from 'lucide-react';
@@ -30,6 +36,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AccountRow } from './components/AccountRow';
 import { AddAccountModal } from './components/AddAccountModal';
 import { hasActiveBanOrCooldown, isCs2Banned, isInvalidCheck } from './components/BanBadge';
+import { ContextMenu, type ContextMenuEntry } from './components/ContextMenu';
 import { GuardCodePrompt } from './components/GuardCodePrompt';
 import { ModeRail } from './components/ModeRail';
 import { PcAccountRow } from './components/PcAccountRow';
@@ -106,10 +113,31 @@ export const App = () => {
   const [deletingIds, setDeletingIds] = useState<ReadonlySet<string>>(() => new Set());
   const [guardPrompt, setGuardPrompt] = useState<GuardPromptRequest | null>(null);
   const [toast, setToast] = useState<ToastState | null>(null);
+  const [searchPulseSeq, setSearchPulseSeq] = useState(0);
+  const [searchPulsing, setSearchPulsing] = useState(false);
+  const [contextMenu, setContextMenu] = useState<
+    | { seq: number; kind: 'vault'; x: number; y: number; account: SteamAccountView }
+    | { seq: number; kind: 'pc'; x: number; y: number; account: PcSteamAccountView }
+    | null
+  >(null);
 
   const searchRef = useRef<HTMLInputElement | null>(null);
+  const searchPulseTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const contextMenuSeq = useRef(0);
   const toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const toastSeq = useRef(0);
+
+  const focusSearchWithAnimation = useCallback(() => {
+    setContextMenu(null);
+    const input = searchRef.current;
+    if (!input) return;
+    input.focus();
+    if (input.value) input.select();
+    setSearchPulseSeq((s) => s + 1);
+    setSearchPulsing(true);
+    if (searchPulseTimer.current) clearTimeout(searchPulseTimer.current);
+    searchPulseTimer.current = setTimeout(() => setSearchPulsing(false), 540);
+  }, []);
 
   const showToast = useCallback((kind: 'ok' | 'err', text: string) => {
     if (toastTimer.current) clearTimeout(toastTimer.current);
@@ -250,6 +278,7 @@ export const App = () => {
 
   const switchMode = (next: AppMode) => {
     if (next === mode) return;
+    setContextMenu(null);
     setMode(next);
     setSelectedIndex(0);
     setOnlyBanned(false);
@@ -352,18 +381,20 @@ export const App = () => {
     [l, loggingInId, refreshAll, showToast],
   );
 
-  // Global keyboard shortcuts: Ctrl+K search, Ctrl+N add, Ctrl+1/2 mode, Up/Down/Enter switch
+  // Global keyboard shortcuts: Ctrl+F / Ctrl+K search, Ctrl+N add, Ctrl+1/2 mode, Up/Down/Enter switch
   const modalOpen =
     addModal.open || settingsOpen || guardPrompt !== null || confirmRemovePc !== null;
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+      if ((e.ctrlKey || e.metaKey) && (e.key.toLowerCase() === 'k' || e.key.toLowerCase() === 'f')) {
+        if (modalOpen) return;
         e.preventDefault();
-        searchRef.current?.focus();
+        focusSearchWithAnimation();
         return;
       }
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'n') {
         e.preventDefault();
+        setContextMenu(null);
         setEditing(null);
         setAddModal({ open: true, tab: 'token' });
         return;
@@ -378,7 +409,7 @@ export const App = () => {
         switchMode('pc');
         return;
       }
-      if (modalOpen || currentListLen === 0) return;
+      if (modalOpen || contextMenu !== null || currentListLen === 0) return;
 
       if (e.key === 'ArrowDown') {
         e.preventDefault();
@@ -403,12 +434,14 @@ export const App = () => {
     return () => window.removeEventListener('keydown', onKey);
   }, [
     modalOpen,
+    contextMenu,
     mode,
     currentListLen,
     filteredVault,
     filteredPc,
     selectedIndex,
     loggingInId,
+    focusSearchWithAnimation,
     handleLoginVault,
     handleLoginPc,
   ]);
@@ -640,6 +673,21 @@ export const App = () => {
     showToast('ok', l(`Логин скопирован: ${login}`, `Copied login: ${login}`));
   };
 
+  const handleCopySteamId = (steamId: string) => {
+    void window.steamDock.copyText(steamId);
+    showToast('ok', l(`SteamID64 скопирован: ${steamId}`, `Copied SteamID64: ${steamId}`));
+  };
+
+  const handleCopyGuardCode = async (account: SteamAccountView) => {
+    const info = await window.steamDock.accounts.guardCode(account.id);
+    if (!info) {
+      showToast('err', l('Не удалось получить код Guard', 'Could not get Steam Guard code'));
+      return;
+    }
+    void window.steamDock.copyText(info.code);
+    showToast('ok', l(`Код Guard скопирован: ${info.code}`, `Copied Guard code: ${info.code}`));
+  };
+
   const handleUpdateSettings = async (patch: Partial<AppSettings>) => {
     const next = await window.steamDock.settings.update(patch);
     setSettings(next);
@@ -844,7 +892,10 @@ export const App = () => {
               </div>
             ) : (
               <>
-                <div className="command-bar">
+                <div className={`command-bar ${searchPulsing ? 'search-pulsing' : ''}`}>
+                  {searchPulsing && (
+                    <span key={searchPulseSeq} className="command-bar-sweep" aria-hidden="true" />
+                  )}
                   <Search size={15} className="command-search-icon" />
                   <input
                     ref={searchRef}
@@ -854,6 +905,13 @@ export const App = () => {
                     onChange={(e) => {
                       setSearch(e.target.value);
                       setSelectedIndex(0);
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Escape') {
+                        e.preventDefault();
+                        if (search) setSearch('');
+                        else e.currentTarget.blur();
+                      }
                     }}
                     placeholder={l(
                       'Поиск по логину, нику, заметке или SteamID…',
@@ -942,7 +1000,7 @@ export const App = () => {
                       ))}
                     </div>
                   )}
-                  {!search && <kbd className="kbd">Ctrl K</kbd>}
+                  {!search && <kbd className="kbd">Ctrl F</kbd>}
                 </div>
 
                 {filteredVault.length === 0 ? (
@@ -992,6 +1050,15 @@ export const App = () => {
                         }}
                         onDelete={(a) => void handleDeleteVault(a)}
                         onCopyLogin={handleCopyLogin}
+                        onContextMenu={(e, a) => {
+                          setContextMenu({
+                            seq: ++contextMenuSeq.current,
+                            kind: 'vault',
+                            x: e.clientX,
+                            y: e.clientY,
+                            account: a,
+                          });
+                        }}
                       />
                     ))}
                   </div>
@@ -1042,7 +1109,10 @@ export const App = () => {
             </div>
           ) : (
             <>
-              <div className="command-bar">
+              <div className={`command-bar ${searchPulsing ? 'search-pulsing' : ''}`}>
+                {searchPulsing && (
+                  <span key={searchPulseSeq} className="command-bar-sweep" aria-hidden="true" />
+                )}
                 <Search size={15} className="command-search-icon" />
                 <input
                   ref={searchRef}
@@ -1052,6 +1122,13 @@ export const App = () => {
                   onChange={(e) => {
                     setSearch(e.target.value);
                     setSelectedIndex(0);
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Escape') {
+                      e.preventDefault();
+                      if (search) setSearch('');
+                      else e.currentTarget.blur();
+                    }
                   }}
                   placeholder={l(
                     'Поиск среди аккаунтов Steam на этом ПК…',
@@ -1117,7 +1194,7 @@ export const App = () => {
                     <RefreshCw size={13.5} className={scanningPc ? 'spin' : ''} />
                   </button>
                 </Tooltip>
-                {!search && <kbd className="kbd">Ctrl K</kbd>}
+                {!search && <kbd className="kbd">Ctrl F</kbd>}
               </div>
 
               {filteredPc.length === 0 ? (
@@ -1173,6 +1250,15 @@ export const App = () => {
                       }}
                       onDelete={(a) => setConfirmRemovePc(a)}
                       onCopyLogin={handleCopyLogin}
+                      onContextMenu={(e, a) => {
+                        setContextMenu({
+                          seq: ++contextMenuSeq.current,
+                          kind: 'pc',
+                          x: e.clientX,
+                          y: e.clientY,
+                          account: a,
+                        });
+                      }}
                     />
                   ))}
                 </div>
@@ -1357,6 +1443,204 @@ export const App = () => {
           }}
         />
       )}
+
+      {contextMenu &&
+        (() => {
+          if (contextMenu.kind === 'vault') {
+            const acc = contextMenu.account;
+            const isLogging = loggingInId === acc.id;
+            const anyBusy = loggingInId !== null;
+            const isChecking = checkingIds.has(acc.id);
+            const items: ContextMenuEntry[] = [
+              isLogging
+                ? {
+                    kind: 'item',
+                    id: 'cancel-login',
+                    label: l('Отменить вход', 'Cancel sign-in'),
+                    icon: <X size={14} />,
+                    onClick: handleCancelLogin,
+                  }
+                : {
+                    kind: 'item',
+                    id: 'login',
+                    label: l('Войти в Steam', 'Sign in to Steam'),
+                    icon: <LogIn size={14} />,
+                    accent: true,
+                    disabled: anyBusy,
+                    hint: 'Enter',
+                    onClick: () => void handleLoginVault(acc),
+                  },
+              {
+                kind: 'item',
+                id: 'check',
+                label: isChecking
+                  ? l('Проверка…', 'Checking…')
+                  : l('Проверить баны CS2', 'Check CS2 bans'),
+                icon: <ShieldCheck size={14} />,
+                disabled: isChecking || isLogging,
+                onClick: () => void handleCheckVaultOne(acc),
+              },
+              { kind: 'divider', id: 'div-copy' },
+              {
+                kind: 'item',
+                id: 'copy-login',
+                label: l('Скопировать логин', 'Copy login'),
+                icon: <Copy size={14} />,
+                onClick: () => handleCopyLogin(acc.login),
+              },
+              ...(acc.steamId
+                ? [
+                    {
+                      kind: 'item' as const,
+                      id: 'copy-sid',
+                      label: l('Скопировать SteamID64', 'Copy SteamID64'),
+                      icon: <Fingerprint size={14} />,
+                      onClick: () => handleCopySteamId(acc.steamId!),
+                    },
+                  ]
+                : []),
+              ...(acc.hasGuard
+                ? [
+                    {
+                      kind: 'item' as const,
+                      id: 'copy-guard',
+                      label: l('Скопировать код Guard', 'Copy Guard code'),
+                      icon: <Shield size={14} />,
+                      onClick: () => void handleCopyGuardCode(acc),
+                    },
+                  ]
+                : []),
+              { kind: 'divider', id: 'div-edit' },
+              {
+                kind: 'item',
+                id: 'edit',
+                label: l('Редактировать', 'Edit account'),
+                icon: <Pencil size={14} />,
+                disabled: anyBusy,
+                onClick: () => {
+                  setEditing(acc);
+                  setAddModal({ open: true, tab: acc.authKind });
+                },
+              },
+              { kind: 'divider', id: 'div-del' },
+              {
+                kind: 'item',
+                id: 'delete',
+                label: l('Удалить аккаунт', 'Delete account'),
+                icon: <Trash2 size={14} />,
+                danger: true,
+                disabled: anyBusy,
+                onClick: () => void handleDeleteVault(acc),
+              },
+            ];
+            return (
+              <ContextMenu
+                key={contextMenu.seq}
+                x={contextMenu.x}
+                y={contextMenu.y}
+                headerTitle={acc.label}
+                headerSubtitle={acc.label !== acc.login ? acc.login : acc.steamId ?? undefined}
+                items={items}
+                onClose={() => setContextMenu(null)}
+              />
+            );
+          }
+
+          const acc = contextMenu.account;
+          const isLogging = loggingInId === acc.steamId;
+          const anyBusy = loggingInId !== null;
+          const isChecking = checkingIds.has(acc.steamId);
+          const items: ContextMenuEntry[] = [
+            isLogging
+              ? {
+                  kind: 'item',
+                  id: 'cancel-login',
+                  label: l('Отменить вход', 'Cancel sign-in'),
+                  icon: <X size={14} />,
+                  onClick: handleCancelLogin,
+                }
+              : {
+                  kind: 'item',
+                  id: 'login',
+                  label: l('Войти в Steam', 'Sign in to Steam'),
+                  icon: <LogIn size={14} />,
+                  accent: true,
+                  disabled: anyBusy,
+                  hint: 'Enter',
+                  onClick: () => void handleLoginPc(acc),
+                },
+            isChecking && !bulkCheck
+              ? {
+                  kind: 'item',
+                  id: 'cancel-check',
+                  label: l('Остановить проверку', 'Stop check'),
+                  icon: <X size={14} />,
+                  onClick: handleCancelCheck,
+                }
+              : {
+                  kind: 'item',
+                  id: 'check',
+                  label: isChecking
+                    ? l('Проверка…', 'Checking…')
+                    : l('Проверить баны CS2', 'Check CS2 bans'),
+                  icon: <ShieldCheck size={14} />,
+                  disabled: isChecking || isLogging || bulkCheck !== null,
+                  onClick: () => void handleCheckPcOne(acc),
+                },
+            ...(!acc.vaultAccountId
+              ? [
+                  {
+                    kind: 'item' as const,
+                    id: 'link-token',
+                    label: l('Добавить токен в базу', 'Add to vault'),
+                    icon: <KeyRound size={14} />,
+                    disabled: anyBusy,
+                    onClick: () => {
+                      setEditing(null);
+                      setAddModal({ open: true, tab: 'token', initialLogin: acc.login });
+                    },
+                  },
+                ]
+              : []),
+            { kind: 'divider', id: 'div-copy' },
+            {
+              kind: 'item',
+              id: 'copy-login',
+              label: l('Скопировать логин', 'Copy login'),
+              icon: <Copy size={14} />,
+              onClick: () => handleCopyLogin(acc.login),
+            },
+            {
+              kind: 'item',
+              id: 'copy-sid',
+              label: l('Скопировать SteamID64', 'Copy SteamID64'),
+              icon: <Fingerprint size={14} />,
+              onClick: () => handleCopySteamId(acc.steamId),
+            },
+            { kind: 'divider', id: 'div-del' },
+            {
+              kind: 'item',
+              id: 'remove-pc',
+              label: l('Удалить из Steam на ПК', 'Remove from Steam on PC'),
+              icon: <Trash2 size={14} />,
+              danger: true,
+              disabled: anyBusy,
+              onClick: () => setConfirmRemovePc(acc),
+            },
+          ];
+          const title = acc.personaName || acc.login;
+          return (
+            <ContextMenu
+              key={contextMenu.seq}
+              x={contextMenu.x}
+              y={contextMenu.y}
+              headerTitle={title}
+              headerSubtitle={title.toLowerCase() !== acc.login.toLowerCase() ? acc.login : acc.steamId}
+              items={items}
+              onClose={() => setContextMenu(null)}
+            />
+          );
+        })()}
 
       {toast && (
         <div key={toast.id} className={`toast ${toast.kind}`} role="status">

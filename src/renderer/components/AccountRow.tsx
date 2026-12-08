@@ -61,6 +61,7 @@ interface AccountRowProps {
   onEdit: (account: SteamAccountView) => void;
   onDelete: (account: SteamAccountView) => void;
   onCopyLogin: (login: string) => void;
+  onContextMenu: (e: React.MouseEvent, account: SteamAccountView) => void;
 }
 
 export const AccountRow = ({
@@ -79,6 +80,7 @@ export const AccountRow = ({
   onEdit,
   onDelete,
   onCopyLogin,
+  onContextMenu,
 }: AccountRowProps) => {
   const { lang, l } = useI18n();
   const [guard, setGuard] = useState<GuardCodeInfo | null>(null);
@@ -142,6 +144,11 @@ export const AccountRow = ({
       } ${isLoggingIn ? 'is-logging-in' : ''} ${isDeleting ? 'is-deleting' : ''}`}
       style={{ '--row-i': Math.min(index, 10) } as React.CSSProperties}
       onMouseEnter={onSelect}
+      onContextMenu={(e) => {
+        e.preventDefault();
+        onSelect();
+        onContextMenu(e, account);
+      }}
     >
       <div className="acc-left">
         <div className="acc-avatar" style={avatarStyle} aria-hidden="true">

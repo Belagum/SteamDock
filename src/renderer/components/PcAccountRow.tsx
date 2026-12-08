@@ -78,6 +78,7 @@ interface PcAccountRowProps {
   onLinkToken: (account: PcSteamAccountView) => void;
   onDelete: (account: PcSteamAccountView) => void;
   onCopyLogin: (login: string) => void;
+  onContextMenu: (e: React.MouseEvent, account: PcSteamAccountView) => void;
 }
 
 export const PcAccountRow = ({
@@ -99,6 +100,7 @@ export const PcAccountRow = ({
   onLinkToken,
   onDelete,
   onCopyLogin,
+  onContextMenu,
 }: PcAccountRowProps) => {
   const { lang, l } = useI18n();
   const avatarStyle = useMemo(() => avatarStyleFor(account.login), [account.login]);
@@ -136,6 +138,11 @@ export const PcAccountRow = ({
       } ${isLoggingIn ? 'is-logging-in' : ''} ${isDeleting ? 'is-deleting' : ''}`}
       style={{ '--row-i': Math.min(index, 10) } as React.CSSProperties}
       onMouseEnter={onSelect}
+      onContextMenu={(e) => {
+        e.preventDefault();
+        onSelect();
+        onContextMenu(e, account);
+      }}
     >
       <div className="acc-left">
         <div className="acc-avatar" style={avatarStyle} aria-hidden="true">
