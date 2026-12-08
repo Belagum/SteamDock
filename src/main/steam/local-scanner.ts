@@ -1,11 +1,12 @@
 import { join } from 'node:path';
 import type { LoginProgressEvent, LoginResult } from '@shared/types';
-import { computeConnectCacheHdr } from './connect-cache';
+import { connectCacheKeys } from './connect-cache';
 import { m } from '../i18n';
-import { launchSteam, shutdownSteam } from './control';
+import { shutdownSteam } from './control';
 import { userConfigDir } from './layout';
-import { findSteamInstall, readActiveSteamUser } from './paths';
-import { clearAutoLoginUser, setAutoLoginUser } from './registry';
+import { commitSteamLogin } from './login-transaction';
+import { findSteamInstall } from './paths';
+import { clearAutoLoginUser, readAutoLoginUser } from './registry';
 import { steam64ToSteam32 } from './steamid';
 import { mergeLoginUsersVdf, readExisting, writeLocalConfigVdf, writeVdfFile } from './vdf';
 import { type VdfObject, getObj, writeVdfString } from './vdf-parse';
@@ -58,13 +59,6 @@ const readConnectCacheKeys = async (localVdfPath: string): Promise<Set<string>> 
   return keys;
 };
 
-const cacheKeyCandidates = (login: string): string[] => {
-  const base = computeConnectCacheHdr(login).toLowerCase();
-  const hexPart = base.slice(0, -1);
-  const padded = `${hexPart.padStart(8, '0')}1`;
-  return base === padded ? [base] : [base, padded];
-};
-
 /** Scans Steam accounts remembered in `loginusers.vdf` (and `config.vdf`) on this PC. */
 export const scanPcSteamAccounts = async (
   customSteamPath: string | null,
@@ -81,7 +75,7 @@ export const scanPcSteamAccounts = async (
 
   const bySteamId = new Map<string, ScannedPcAccount>();
   const hasSession = (login: string) =>
-    cacheKeyCandidates(login).some((k) => cacheKeys.has(k));
+    connectCacheKeys(login).some((k) => cacheKeys.has(k));
 
   const usersNode = loginUsersRoot?.users;
   if (usersNode && typeof usersNode === 'object') {
@@ -178,24 +172,16 @@ export const switchToPcSteamAccount = async (opts: {
   }
 
   onProgress({ accountId: steamId, step: 'writing-vdf' });
-  try {
-    const steamId32 = steam64ToSteam32(steamId);
-    await writeLocalConfigVdf(join(userConfigDir(layout, steamId32), 'localconfig.vdf'), invisible);
-    await mergeLoginUsersVdf(join(layout.configDir, 'loginusers.vdf'), login, steamId, layout.flavor);
-    await setAutoLoginUser(layout, login);
-  } catch (err) {
-    const detail = err instanceof Error ? err.message : String(err);
-    return {
-      ok: false,
-      error: m(`Ошибка переключения Steam: ${detail}`, `Failed to switch Steam: ${detail}`),
-    };
-  }
-
-  onProgress({ accountId: steamId, step: 'launching-steam' });
-  launchSteam(install, 'steam://open/games');
-  onProgress({ accountId: steamId, step: 'done' });
-  return { ok: true };
+  const localConfig = join(userConfigDir(layout, steam64ToSteam32(steamId)), 'localconfig.vdf');
+  const loginUsers = join(layout.configDir, 'loginusers.vdf');
+  const result = await commitSteamLogin(install, login, [
+    { path: localConfig, write: () => writeLocalConfigVdf(localConfig, invisible) },
+    { path: loginUsers, write: () => mergeLoginUsersVdf(loginUsers, login, steamId, layout.flavor) },
+  ], signal, () => onProgress({ accountId: steamId, step: 'launching-steam' }));
+  if (result.ok) onProgress({ accountId: steamId, step: 'done' });
+  return result;
 };
+
 
 /** Removes a remembered account from Steam login files on this PC (keeps userdata configs). */
 export const removePcSteamAccount = async (
@@ -223,8 +209,9 @@ export const removePcSteamAccount = async (
   }
 
   try {
+    const activeUser = await readAutoLoginUser(layout);
     const loginUsersPath = join(layout.configDir, 'loginusers.vdf');
-    const luRoot = await readExisting(loginUsersPath);
+    const luRoot = await readExisting(loginUsersPath, true);
     if (luRoot?.users && typeof luRoot.users === 'object') {
       const users = luRoot.users as VdfObject;
       if (steamId in users) {
@@ -234,7 +221,7 @@ export const removePcSteamAccount = async (
     }
 
     const configPath = join(layout.configDir, 'config.vdf');
-    const cfgRoot = await readExisting(configPath);
+    const cfgRoot = await readExisting(configPath, true);
     if (cfgRoot?.InstallConfigStore && typeof cfgRoot.InstallConfigStore === 'object') {
       const steam = getObj(
         getObj(getObj(cfgRoot.InstallConfigStore as VdfObject, 'Software'), 'Valve'),
@@ -253,7 +240,7 @@ export const removePcSteamAccount = async (
       }
     }
 
-    const localRoot = await readExisting(layout.localVdfPath);
+    const localRoot = await readExisting(layout.localVdfPath, true);
     if (localRoot?.MachineUserConfigStore && typeof localRoot.MachineUserConfigStore === 'object') {
       const steam = getObj(
         getObj(getObj(localRoot.MachineUserConfigStore as VdfObject, 'Software'), 'Valve'),
@@ -261,7 +248,7 @@ export const removePcSteamAccount = async (
       );
       if (steam.ConnectCache && typeof steam.ConnectCache === 'object') {
         const cache = steam.ConnectCache as VdfObject;
-        const targets = new Set(cacheKeyCandidates(login));
+        const targets = new Set(connectCacheKeys(login));
         let changed = false;
         for (const k of Object.keys(cache)) {
           if (targets.has(k.toLowerCase())) {
@@ -273,7 +260,6 @@ export const removePcSteamAccount = async (
       }
     }
 
-    const activeUser = await readActiveSteamUser();
     if (activeUser && activeUser.toLowerCase() === login.toLowerCase()) {
       await clearAutoLoginUser(layout);
     }

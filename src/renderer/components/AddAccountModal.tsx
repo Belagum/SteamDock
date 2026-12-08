@@ -120,10 +120,11 @@ export const AddAccountModal = ({
           res.skipped > 0
             ? l(` (пропущено: ${res.skipped})`, ` (skipped: ${res.skipped})`)
             : '';
+        const firstError = res.errors[0] ? '. ' + res.errors[0] : '';
         onSaved(
           l(
-            `Добавлено аккаунтов: ${res.added}${extra}`,
-            `Imported ${res.added} ${res.added === 1 ? 'account' : 'accounts'}${extra}`,
+            `Добавлено аккаунтов: ${res.added}${extra}${firstError}`,
+            `Imported ${res.added} ${res.added === 1 ? 'account' : 'accounts'}${extra}${firstError}`,
           ),
         );
         return;

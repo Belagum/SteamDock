@@ -65,7 +65,7 @@ const flatpakKill = async (): Promise<void> => {
 const WIN32_EXIT_URI_DELAY_MS = 3500;
 const WIN32_POST_EXIT_SETTLE_MS = 250;
 
-const spawnWin32ShellStart = (target: string, log: Logger): void => {
+const spawnWin32ShellStart = (target: string): ChildProcess => {
   const cmd = process.env.ComSpec || resolveWin32SystemExe('cmd.exe');
   const child = spawn(cmd, ['/c', 'start', '', target], {
     detached: true,
@@ -74,8 +74,19 @@ const spawnWin32ShellStart = (target: string, log: Logger): void => {
     shell: false,
     env: cleanSpawnEnv(),
   });
-  child.on('error', (err) => log.warn(`[steam] cmd start failed for ${target}`, err));
-  child.unref();
+  return child;
+};
+
+const waitForSpawn = (child: ChildProcess): Promise<void> => new Promise((resolve, reject) => {
+  child.once('error', reject);
+  child.once('spawn', () => {
+    child.unref();
+    resolve();
+  });
+});
+
+const requestShellExit = (log: Logger): void => {
+  void waitForSpawn(spawnWin32ShellStart('steam://exit')).catch((err) => log.warn('[steam] cmd start failed for Steam exit', err));
 };
 
 const requestShutdown = (
@@ -107,11 +118,11 @@ const requestWin32ExitUri = async (install: SteamInstall, log: Logger): Promise<
       shell: false,
       env: cleanSpawnEnv(),
     });
-    asker.on('error', () => spawnWin32ShellStart('steam://exit', log));
+    asker.on('error', () => requestShellExit(log));
     asker.unref();
     return;
   }
-  spawnWin32ShellStart('steam://exit', log);
+  requestShellExit(log);
 };
 
 const finishWin32WebHelpers = async (signal?: AbortSignal): Promise<boolean> => {
@@ -250,12 +261,12 @@ export const shutdownSteam = async (
   return shutdownPosix(install, log, timeoutMs, signal);
 };
 
-export const launchSteam = (
+export const launchSteam = async (
   install: SteamInstall,
   target: string | null,
   log: Logger = console,
   extraArgs: readonly string[] = [],
-): ChildProcess => {
+): Promise<void> => {
   const isWin = install.layout.flavor === 'win32';
   const args = isWin
     ? [...install.launcher.args, ...extraArgs, ...(target ? ['--', target] : [])]
@@ -267,12 +278,10 @@ export const launchSteam = (
     shell: false,
     env: cleanSpawnEnv(),
   });
-  child.on('error', (err) => {
+  try {
+    await waitForSpawn(child);
+  } catch (err) {
     log.warn('[steam] launcher failed to start', err);
-    if (isWin) {
-      spawnWin32ShellStart(target ?? install.launcher.command, log);
-    }
-  });
-  child.unref();
-  return child;
+    throw err;
+  }
 };

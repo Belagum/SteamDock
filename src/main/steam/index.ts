@@ -2,10 +2,10 @@ import { join } from 'node:path';
 import type { AccountCheckResult, LoginProgressEvent, LoginResult } from '@shared/types';
 import { m } from '../i18n';
 import { computeConnectCacheHdr, encryptConnectCacheToken } from './connect-cache';
-import { launchSteam, shutdownSteam } from './control';
+import { shutdownSteam } from './control';
 import { userConfigDir } from './layout';
 import { findSteamInstall } from './paths';
-import { setAutoLoginUser } from './registry';
+import { canceledLogin, commitSteamLogin } from './login-transaction';
 import { acquireRefreshToken } from './session';
 import { steam64ToSteam32 } from './steamid';
 import { parseSteamTokenInput } from './token';
@@ -36,6 +36,7 @@ export interface LoginSteamOptions {
 
 export const loginSteamAccount = async (opts: LoginSteamOptions): Promise<LoginResult> => {
   const { account, customSteamPath, invisible, onProgress, askGuardCode, signal } = opts;
+  if (signal.aborted) return canceledLogin();
 
   const install = await findSteamInstall(customSteamPath);
   if (!install) {
@@ -90,7 +91,21 @@ export const loginSteamAccount = async (opts: LoginSteamOptions): Promise<LoginR
     login = res.data.accountName || account.login;
   }
 
-  if (signal.aborted) return { ok: false, error: m('Вход отменён', 'Sign-in canceled') };
+  if (signal.aborted) return canceledLogin();
+
+  onProgress({ accountId: account.id, step: 'encrypting-token' });
+  let encryptedHex: string;
+  try {
+    encryptedHex = await encryptConnectCacheToken(layout, refreshToken, login);
+  } catch (err) {
+    if (signal.aborted) return canceledLogin();
+    const detail = err instanceof Error ? err.message : String(err);
+    return {
+      ok: false,
+      error: m('Ошибка шифрования токена: ', 'Failed to encrypt token: ') + detail,
+    };
+  }
+  if (signal.aborted) return canceledLogin();
 
   const steamId32 = steam64ToSteam32(steamId);
 
@@ -108,54 +123,15 @@ export const loginSteamAccount = async (opts: LoginSteamOptions): Promise<LoginR
   }
 
   onProgress({ accountId: account.id, step: 'writing-vdf' });
-  try {
-    await writeLocalConfigVdf(join(userConfigDir(layout, steamId32), 'localconfig.vdf'), invisible);
-    await mergeConfigVdf(join(layout.configDir, 'config.vdf'), login, steamId);
-    await mergeLoginUsersVdf(join(layout.configDir, 'loginusers.vdf'), login, steamId, layout.flavor);
-  } catch (err) {
-    const detail = err instanceof Error ? err.message : String(err);
-    return {
-      ok: false,
-      error: m(`Ошибка записи VDF: ${detail}`, `Failed to write VDF: ${detail}`),
-    };
-  }
-
-  onProgress({ accountId: account.id, step: 'encrypting-token' });
-  let encryptedHex: string;
-  try {
-    encryptedHex = await encryptConnectCacheToken(layout, refreshToken, login);
-  } catch (err) {
-    const detail = err instanceof Error ? err.message : String(err);
-    return {
-      ok: false,
-      error: m(`Ошибка шифрования токена: ${detail}`, `Failed to encrypt token: ${detail}`),
-    };
-  }
-
-  const hdr = computeConnectCacheHdr(login);
-  try {
-    await mergeLocalVdf(layout.localVdfPath, hdr, encryptedHex);
-  } catch (err) {
-    const detail = err instanceof Error ? err.message : String(err);
-    return {
-      ok: false,
-      error: m(`Ошибка записи local.vdf: ${detail}`, `Failed to write local.vdf: ${detail}`),
-    };
-  }
-
-  try {
-    await setAutoLoginUser(layout, login);
-  } catch (err) {
-    const detail = err instanceof Error ? err.message : String(err);
-    return {
-      ok: false,
-      error: m(`Ошибка записи AutoLoginUser: ${detail}`, `Failed to write AutoLoginUser: ${detail}`),
-    };
-  }
-
-  onProgress({ accountId: account.id, step: 'launching-steam' });
-  launchSteam(install, 'steam://open/games');
-
-  onProgress({ accountId: account.id, step: 'done' });
-  return { ok: true };
+  const localConfig = join(userConfigDir(layout, steamId32), 'localconfig.vdf');
+  const config = join(layout.configDir, 'config.vdf');
+  const loginUsers = join(layout.configDir, 'loginusers.vdf');
+  const result = await commitSteamLogin(install, login, [
+    { path: localConfig, write: () => writeLocalConfigVdf(localConfig, invisible) },
+    { path: config, write: () => mergeConfigVdf(config, login, steamId) },
+    { path: loginUsers, write: () => mergeLoginUsersVdf(loginUsers, login, steamId, layout.flavor) },
+    { path: layout.localVdfPath, write: () => mergeLocalVdf(layout.localVdfPath, computeConnectCacheHdr(login), encryptedHex) },
+  ], signal, () => onProgress({ accountId: account.id, step: 'launching-steam' }));
+  if (result.ok) onProgress({ accountId: account.id, step: 'done' });
+  return result;
 };

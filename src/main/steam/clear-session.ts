@@ -1,34 +1,33 @@
-import { promises as fs } from 'node:fs';
 import { join } from 'node:path';
 import { m } from '../i18n';
+import { connectCacheKeys } from './connect-cache';
 import { shutdownSteam } from './control';
 import { findSteamInstall } from './paths';
-import { clearAutoLoginUser } from './registry';
-import { writeVdfFile } from './vdf';
-import { type VdfObject, getObj, parseVdf, writeVdfString } from './vdf-parse';
+import { clearAutoLoginUser, readAutoLoginUser } from './registry';
+import { readExisting, writeVdfFile } from './vdf';
+import { type VdfObject, findVdfKey, findVdfObject, writeVdfString } from './vdf-parse';
 
 export interface ClearSteamSessionResult {
   ok: boolean;
   message?: string;
 }
 
-const rewriteVdf = async (path: string, mutate: (root: VdfObject) => boolean): Promise<void> => {
-  let text: string;
-  try {
-    text = await fs.readFile(path, 'utf8');
-  } catch {
-    return;
-  }
-  const root = parseVdf(text);
-  if (!mutate(root)) return;
-  await writeVdfFile(path, writeVdfString(root));
+const field = (obj: VdfObject, name: string): string | null => {
+  const key = findVdfKey(obj, name);
+  const value = key === undefined ? undefined : obj[key];
+  return typeof value === 'string' ? value.trim() : null;
 };
 
-const clearObject = (obj: VdfObject): boolean => {
-  const keys = Object.keys(obj);
-  if (keys.length === 0) return false;
-  for (const key of keys) delete obj[key];
-  return true;
+const deleteKeys = (obj: VdfObject | null, keys: ReadonlySet<string>): boolean => {
+  if (!obj) return false;
+  let changed = false;
+  for (const key of Object.keys(obj)) {
+    if (keys.has(key.toLowerCase())) {
+      delete obj[key];
+      changed = true;
+    }
+  }
+  return changed;
 };
 
 export const clearSteamSession = async (
@@ -50,31 +49,64 @@ export const clearSteamSession = async (
     };
   }
 
-  await rewriteVdf(join(layout.configDir, 'loginusers.vdf'), (root) => {
-    const users = root.users;
-    if (!users || typeof users !== 'object') return false;
-    return clearObject(users);
-  });
+  try {
+    const usersPath = join(layout.configDir, 'loginusers.vdf');
+    const configPath = join(layout.configDir, 'config.vdf');
+    const [usersDoc, configDoc, localDoc, autoLogin] = await Promise.all([
+      readExisting(usersPath, true),
+      readExisting(configPath, true),
+      readExisting(layout.localVdfPath, true),
+      readAutoLoginUser(layout),
+    ]);
+    const users = findVdfObject(usersDoc, 'users');
+    const accounts = findVdfObject(configDoc, 'InstallConfigStore', 'Software', 'Valve', 'Steam', 'Accounts');
+    const cache = findVdfObject(localDoc, 'MachineUserConfigStore', 'Software', 'Valve', 'Steam', 'ConnectCache');
+    const userLogins = new Map<string, string>();
+    for (const [id, user] of Object.entries(users ?? {})) {
+      if (!/^\d{17}$/.test(id) || typeof user !== 'object') continue;
+      const login = field(user, 'AccountName')?.toLowerCase();
+      if (!login) continue;
+      userLogins.set(id, login);
+    }
 
-  await rewriteVdf(join(layout.configDir, 'config.vdf'), (root) => {
-    const store = root.InstallConfigStore;
-    if (!store || typeof store !== 'object') return false;
-    const steam = getObj(getObj(getObj(store, 'Software'), 'Valve'), 'Steam');
-    const accounts = steam.Accounts;
-    if (!accounts || typeof accounts !== 'object') return false;
-    return clearObject(accounts);
-  });
+    const login = autoLogin?.toLowerCase();
+    if (!login) {
+      return {
+        ok: false,
+        message: m('Не удалось определить текущий аккаунт Steam', 'Could not identify the current Steam account'),
+      };
+    }
 
-  await rewriteVdf(layout.localVdfPath, (root) => {
-    const store = root.MachineUserConfigStore;
-    if (!store || typeof store !== 'object') return false;
-    const steam = getObj(getObj(getObj(store, 'Software'), 'Valve'), 'Steam');
-    const cache = steam.ConnectCache;
-    if (!cache || typeof cache !== 'object') return false;
-    return clearObject(cache);
-  });
+    const cacheKeys = new Set(connectCacheKeys(login));
+    const otherLogins = [...userLogins.values(), ...Object.keys(accounts ?? {}).map((key) => key.toLowerCase())];
+    if (otherLogins.some((other) => other !== login && connectCacheKeys(other).some((key) => cacheKeys.has(key)))) {
+      return {
+        ok: false,
+        message: m('У аккаунтов Steam совпали ключи кэша сессии', 'Steam accounts share the same session cache key'),
+      };
+    }
 
-  await clearAutoLoginUser(layout);
+    const userIds = new Set([...userLogins].filter(([, name]) => name === login).map(([id]) => id));
+    if (localDoc && deleteKeys(cache, cacheKeys)) {
+      await writeVdfFile(layout.localVdfPath, writeVdfString(localDoc));
+    }
+    if (configDoc && deleteKeys(accounts, new Set([login]))) {
+      await writeVdfFile(configPath, writeVdfString(configDoc));
+    }
+    if (usersDoc && deleteKeys(users, userIds)) {
+      await writeVdfFile(usersPath, writeVdfString(usersDoc));
+    }
+    await clearAutoLoginUser(layout);
+    if ((await readAutoLoginUser(layout))?.toLowerCase() === login) {
+      throw new Error(m('Сохранённый автологин остался включён', 'Saved auto-login is still enabled'));
+    }
 
-  return { ok: true };
+    return { ok: true };
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    return {
+      ok: false,
+      message: m('Не удалось сбросить сессию Steam: ' + detail, 'Failed to clear Steam session: ' + detail),
+    };
+  }
 };
