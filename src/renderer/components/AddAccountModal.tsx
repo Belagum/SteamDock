@@ -1,7 +1,8 @@
-import type { SteamAccountView } from '@shared/types';
-import { Check, X } from 'lucide-react';
-import { type FormEvent, useEffect, useMemo, useState } from 'react';
+import type { GuardEntryView, PickedMafileItem, SteamAccountView } from '@shared/types';
+import { Check, FileKey2, FolderOpen, Shield, X } from 'lucide-react';
+import { type FormEvent, useCallback, useEffect, useMemo, useState } from 'react';
 import { useI18n } from '../i18n';
+import { MafilePickerField } from './MafilePickerField';
 
 type Tab = 'token' | 'password' | 'bulk';
 
@@ -9,6 +10,7 @@ interface AddAccountModalProps {
   initialTab?: Tab;
   initialLogin?: string;
   editing?: SteamAccountView | null;
+  standaloneGuards?: GuardEntryView[];
   onClose: () => void;
   onSaved: (message: string) => void;
 }
@@ -52,6 +54,7 @@ export const AddAccountModal = ({
   initialTab = 'token',
   initialLogin = '',
   editing = null,
+  standaloneGuards = [],
   onClose,
   onSaved,
 }: AddAccountModalProps) => {
@@ -62,17 +65,20 @@ export const AddAccountModal = ({
   const [secret, setSecret] = useState('');
   const [guard, setGuard] = useState('');
   const [clearGuard, setClearGuard] = useState(false);
+  const [autoLinkStandalone, setAutoLinkStandalone] = useState(true);
   const [note, setNote] = useState(editing?.note ?? '');
   const [bulkText, setBulkText] = useState('');
+  const [bulkMafiles, setBulkMafiles] = useState<PickedMafileItem[]>([]);
+  const [importUnmatchedStandalone, setImportUnmatchedStandalone] = useState(true);
   const [busy, setBusy] = useState(false);
   const [closing, setClosing] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const requestClose = () => {
+  const requestClose = useCallback(() => {
     if (busy || closing) return;
     setClosing(true);
     setTimeout(onClose, 135);
-  };
+  }, [busy, closing, onClose]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -80,7 +86,7 @@ export const AddAccountModal = ({
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [busy, closing]);
+  }, [requestClose]);
 
   const tabIndex = tab === 'token' ? 0 : tab === 'password' ? 1 : 2;
 
@@ -89,11 +95,63 @@ export const AddAccountModal = ({
     return decodeSteamIdPreview(secret);
   }, [tab, secret]);
 
+  const effectiveSteamId = tokenPreview.steamId ?? editing?.steamId ?? null;
+
+  const matchedStandalone = useMemo(() => {
+    if (guard.trim() || (editing && editing.hasGuard && !clearGuard)) return null;
+    if (standaloneGuards.length === 0) return null;
+    if (effectiveSteamId) {
+      const bySid = standaloneGuards.find((g) => g.steamId === effectiveSteamId);
+      if (bySid) return bySid;
+    }
+    const lower = login.trim().toLowerCase();
+    if (!lower) return null;
+    return standaloneGuards.find((g) => g.login.trim().toLowerCase() === lower) ?? null;
+  }, [guard, editing, clearGuard, standaloneGuards, effectiveSteamId, login]);
+
   const handleTokenChange = (value: string) => {
     setSecret(value);
     const parsed = decodeSteamIdPreview(value);
     if (parsed.login && !login.trim()) {
       setLogin(parsed.login);
+    }
+  };
+
+  const handleDetectedGuardName = useCallback((name: string) => {
+    setLogin((prev) => (prev.trim() ? prev : name));
+  }, []);
+
+  const pickBulkMafiles = async () => {
+    const res = await window.steamDock.guard.pickFiles({ multi: true });
+    if (res.canceled) return;
+    if (res.files.length > 0) {
+      setBulkMafiles((prev) => {
+        const seen = new Set(prev.map((f) => f.name.toLowerCase()));
+        return [...prev, ...res.files.filter((f) => !seen.has(f.name.toLowerCase()))];
+      });
+    }
+    if (res.errors.length > 0) setError(res.errors[0]!);
+  };
+
+  const handleBulkDrop = async (e: React.DragEvent) => {
+    const files = [...(e.dataTransfer.files ?? [])];
+    if (files.length === 0) return;
+    e.preventDefault();
+    const added: PickedMafileItem[] = [];
+    for (const file of files) {
+      if (file.size > 512 * 1024) continue;
+      const content = await file.text().catch(() => '');
+      if (!content.trim()) continue;
+      const preview = await window.steamDock.guard.preview(content);
+      if (preview.valid) {
+        added.push({ name: file.name, content, preview });
+      }
+    }
+    if (added.length > 0) {
+      setBulkMafiles((prev) => {
+        const seen = new Set(prev.map((f) => f.name.toLowerCase()));
+        return [...prev, ...added.filter((f) => !seen.has(f.name.toLowerCase()))];
+      });
     }
   };
 
@@ -105,16 +163,44 @@ export const AddAccountModal = ({
 
     try {
       if (tab === 'bulk') {
-        if (!bulkText.trim()) {
-          setError(l('Вставьте хотя бы одну строку', 'Paste at least one line'));
+        if (!bulkText.trim() && bulkMafiles.length === 0) {
+          setError(
+            l(
+              'Вставьте хотя бы одну строку или прикрепите .maFile',
+              'Paste at least one line or attach .maFile files',
+            ),
+          );
           setBusy(false);
           return;
         }
-        const res = await window.steamDock.accounts.bulkImport(bulkText);
-        if (res.added === 0) {
+        const res = await window.steamDock.accounts.bulkImport(bulkText, {
+          ...(bulkMafiles.length > 0
+            ? {
+                mafiles: bulkMafiles.map((f) => ({ name: f.name, content: f.content })),
+                importUnmatchedAsStandalone: importUnmatchedStandalone,
+              }
+            : {}),
+        });
+        const totalOk = res.added + (res.linkedMafiles ?? 0) + (res.addedStandalone ?? 0);
+        if (totalOk === 0) {
           setError(res.errors[0] ?? l('Не удалось распознать строки', 'Could not parse any lines'));
           setBusy(false);
           return;
+        }
+        const parts: string[] = [];
+        if (res.added > 0) {
+          parts.push(
+            l(
+              `аккаунтов: ${res.added}`,
+              `${res.added} ${res.added === 1 ? 'account' : 'accounts'}`,
+            ),
+          );
+        }
+        if ((res.linkedMafiles ?? 0) > 0) {
+          parts.push(l(`maFile привязано: ${res.linkedMafiles}`, `maFiles linked: ${res.linkedMafiles}`));
+        }
+        if ((res.addedStandalone ?? 0) > 0) {
+          parts.push(l(`standalone Guard: ${res.addedStandalone}`, `standalone Guard: ${res.addedStandalone}`));
         }
         const extra =
           res.skipped > 0
@@ -122,10 +208,7 @@ export const AddAccountModal = ({
             : '';
         const firstError = res.errors[0] ? '. ' + res.errors[0] : '';
         onSaved(
-          l(
-            `Добавлено аккаунтов: ${res.added}${extra}${firstError}`,
-            `Imported ${res.added} ${res.added === 1 ? 'account' : 'accounts'}${extra}${firstError}`,
-          ),
+          `${l('Импортировано', 'Imported')}: ${parts.join(', ')}${extra}${firstError}`,
         );
         return;
       }
@@ -135,8 +218,14 @@ export const AddAccountModal = ({
         label: label.trim() || undefined,
         login: login.trim(),
         secret: secret.trim(),
-        guard: tab === 'password' ? guard.trim() : undefined,
-        clearGuard: tab === 'password' ? clearGuard : undefined,
+        guard: guard.trim() || undefined,
+        clearGuard,
+        linkStandaloneGuardId:
+          matchedStandalone && autoLinkStandalone
+            ? matchedStandalone.id
+            : matchedStandalone && !autoLinkStandalone
+              ? null
+              : undefined,
         note: note.trim(),
       });
 
@@ -146,10 +235,14 @@ export const AddAccountModal = ({
         return;
       }
 
+      const linkedNote = res.linkedStandaloneGuard
+        ? l(' (привязан maFile из Guard)', ' (linked maFile from Guard)')
+        : '';
+
       onSaved(
         editing
-          ? l('Изменения сохранены', 'Changes saved')
-          : l(`Аккаунт ${res.account.label} добавлен`, `Added ${res.account.label}`),
+          ? l('Изменения сохранены', 'Changes saved') + linkedNote
+          : l(`Аккаунт ${res.account.label} добавлен`, `Added ${res.account.label}`) + linkedNote,
       );
     } catch (err) {
       setError(err instanceof Error ? err.message : l('Неизвестная ошибка', 'Unknown error'));
@@ -164,7 +257,7 @@ export const AddAccountModal = ({
         if (e.target === e.currentTarget) requestClose();
       }}
     >
-      <form className="modal" onSubmit={handleSubmit}>
+      <form className="modal modal-wide" onSubmit={handleSubmit}>
         <div className="modal-header">
           <h2 className="modal-title">
             {editing
@@ -222,80 +315,156 @@ export const AddAccountModal = ({
           </div>
         )}
 
-        <div className="modal-body">
+        <div className="modal-body modal-body-scroll">
           <div key={tab} className="tab-panel-anim">
-          {tab === 'bulk' ? (
-            <div className="field">
-              <label className="field-label" htmlFor="bulk-input">
-                <span>{l('Аккаунты (по одному на строку)', 'Accounts (one per line)')}</span>
-              </label>
-              <textarea
-                id="bulk-input"
-                className="textarea"
-                style={{ minHeight: 150 }}
-                value={bulkText}
-                onChange={(e) => setBulkText(e.target.value)}
-                placeholder={'login:eyAidHlwIjoiSldUIi...\nlogin2:password\nlogin3:password:shared_secret'}
-                autoFocus
-                spellCheck={false}
-              />
-              <span className="field-hint">
-                {l(
-                  'Поддерживаются форматы login:token, login:password и login:password:shared_secret.',
-                  'Supports login:token, login:password, and login:password:shared_secret.',
-                )}
-              </span>
-            </div>
-          ) : (
-            <>
-              <div className="field">
-                <label className="field-label" htmlFor="acc-login">
-                  <span>{l('Логин Steam', 'Steam login')}</span>
-                </label>
-                <input
-                  id="acc-login"
-                  className="input"
-                  value={login}
-                  onChange={(e) => setLogin(e.target.value)}
-                  placeholder={l('например, player_one', 'e.g. player_one')}
-                  autoComplete="off"
-                  spellCheck={false}
-                  autoFocus
-                />
-              </div>
-
-              {tab === 'token' ? (
-                <div className="field">
-                  <label className="field-label" htmlFor="acc-token">
-                    <span>Steam Refresh Token (JWT)</span>
+            {tab === 'bulk' ? (
+              <>
+                <div
+                  className="field"
+                  onDragOver={(e) => e.preventDefault()}
+                  onDrop={(e) => void handleBulkDrop(e)}
+                >
+                  <label className="field-label" htmlFor="bulk-input">
+                    <span>{l('Аккаунты (по одному на строку)', 'Accounts (one per line)')}</span>
+                    <button
+                      type="button"
+                      className="btn-ghost guard-picker-link"
+                      onClick={() => void pickBulkMafiles()}
+                    >
+                      <FolderOpen size={11.5} />
+                      <span>
+                        {bulkMafiles.length > 0
+                          ? l(`Файлы .maFile (${bulkMafiles.length})`, `.maFile files (${bulkMafiles.length})`)
+                          : l('Прикрепить .maFile', 'Attach .maFile')}
+                      </span>
+                    </button>
                   </label>
                   <textarea
-                    id="acc-token"
+                    id="bulk-input"
                     className="textarea"
-                    value={secret}
-                    onChange={(e) => handleTokenChange(e.target.value)}
+                    style={{ minHeight: 136 }}
+                    value={bulkText}
+                    onChange={(e) => setBulkText(e.target.value)}
                     placeholder={
-                      editing
-                        ? l(
-                            'Оставьте пустым, чтобы не менять сохранённый токен',
-                            'Leave blank to keep existing token',
-                          )
-                        : l(
-                            'Вставьте токен eyAidHlwIjoiSldUIi... или строку login:token',
-                            'Paste eyAidHlwIjoiSldUIi... or login:token',
-                          )
+                      'login:eyAidHlwIjoiSldUIi...\nlogin:eyAidHlwIjoiSldUIi...:shared_secret\nlogin2:password\nlogin3:password:shared_secret'
                     }
+                    autoFocus
                     spellCheck={false}
                   />
-                  {tokenPreview.steamId && (
-                    <div className="detected-pill">
-                      <Check size={13} />
-                      <span>SteamID64: {tokenPreview.steamId}</span>
-                    </div>
-                  )}
+                  <span className="field-hint">
+                    {l(
+                      'Форматы: login:token, login:token:shared_secret, login:password, login:password:shared_secret. Файлы .maFile можно перетащить сюда — они привяжутся по SteamID или логину.',
+                      'Supports login:token, login:token:shared_secret, login:password, and login:password:shared_secret. Drop .maFile files here to auto-match by SteamID or login.',
+                    )}
+                  </span>
                 </div>
-              ) : (
-                <>
+
+                {bulkMafiles.length > 0 && (
+                  <div className="guard-bulk-files">
+                    <div className="guard-bulk-files-head">
+                      <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                        <FileKey2 size={13} style={{ color: 'var(--ok)' }} />
+                        <span>
+                          {l(
+                            `Прикреплено .maFile: ${bulkMafiles.length}`,
+                            `Attached .maFile files: ${bulkMafiles.length}`,
+                          )}
+                        </span>
+                      </span>
+                      <button
+                        type="button"
+                        className="btn-ghost guard-picker-link"
+                        onClick={() => setBulkMafiles([])}
+                      >
+                        {l('Очистить', 'Clear')}
+                      </button>
+                    </div>
+                    <div className="guard-bulk-chips">
+                      {bulkMafiles.slice(0, 8).map((f) => (
+                        <span key={f.name} className="guard-cap-chip">
+                          <span>{f.preview.accountName || f.name}</span>
+                          <button
+                            type="button"
+                            className="guard-chip-x"
+                            onClick={() =>
+                              setBulkMafiles((prev) => prev.filter((x) => x.name !== f.name))
+                            }
+                            aria-label={l('Убрать', 'Remove')}
+                          >
+                            <X size={10} />
+                          </button>
+                        </span>
+                      ))}
+                      {bulkMafiles.length > 8 && (
+                        <span className="guard-cap-chip">+{bulkMafiles.length - 8}</span>
+                      )}
+                    </div>
+                    <label className="guard-checkbox-row">
+                      <input
+                        type="checkbox"
+                        checked={importUnmatchedStandalone}
+                        onChange={(e) => setImportUnmatchedStandalone(e.target.checked)}
+                      />
+                      <span>
+                        {l(
+                          'Несовпавшие .maFile сохранить как standalone в разделе Guard',
+                          'Save unmatched .maFile files as standalone in Guard',
+                        )}
+                      </span>
+                    </label>
+                  </div>
+                )}
+              </>
+            ) : (
+              <>
+                <div className="field">
+                  <label className="field-label" htmlFor="acc-login">
+                    <span>{l('Логин Steam', 'Steam login')}</span>
+                  </label>
+                  <input
+                    id="acc-login"
+                    className="input"
+                    value={login}
+                    onChange={(e) => setLogin(e.target.value)}
+                    placeholder={l('например, player_one', 'e.g. player_one')}
+                    autoComplete="off"
+                    spellCheck={false}
+                    autoFocus
+                  />
+                </div>
+
+                {tab === 'token' ? (
+                  <div className="field">
+                    <label className="field-label" htmlFor="acc-token">
+                      <span>Steam Refresh Token (JWT)</span>
+                    </label>
+                    <textarea
+                      id="acc-token"
+                      className="textarea"
+                      style={{ minHeight: 68 }}
+                      value={secret}
+                      onChange={(e) => handleTokenChange(e.target.value)}
+                      placeholder={
+                        editing
+                          ? l(
+                              'Оставьте пустым, чтобы не менять сохранённый токен',
+                              'Leave blank to keep existing token',
+                            )
+                          : l(
+                              'Вставьте токен eyAidHlwIjoiSldUIi... или строку login:token',
+                              'Paste eyAidHlwIjoiSldUIi... or login:token',
+                            )
+                      }
+                      spellCheck={false}
+                    />
+                    {tokenPreview.steamId && (
+                      <div className="detected-pill">
+                        <Check size={13} />
+                        <span>SteamID64: {tokenPreview.steamId}</span>
+                      </div>
+                    )}
+                  </div>
+                ) : (
                   <div className="field">
                     <label className="field-label" htmlFor="acc-pass">
                       <span>{l('Пароль', 'Password')}</span>
@@ -308,83 +477,88 @@ export const AddAccountModal = ({
                       onChange={(e) => setSecret(e.target.value)}
                       placeholder={
                         editing
-                          ? l('Оставьте пустым, чтобы не менять пароль', 'Leave blank to keep existing password')
+                          ? l(
+                              'Оставьте пустым, чтобы не менять пароль',
+                              'Leave blank to keep existing password',
+                            )
                           : ''
                       }
                       autoComplete="off"
                     />
                   </div>
+                )}
 
-                  <div className="field">
-                    <label className="field-label" htmlFor="acc-guard">
-                      <span>{l('Steam Guard (необязательно)', 'Steam Guard (optional)')}</span>
-                      {editing?.hasGuard && !clearGuard && (
-                        <button
-                          type="button"
-                          className="btn-ghost"
-                          style={{ fontSize: 11.5, padding: '2px 6px', borderRadius: 4 }}
-                          onClick={() => setClearGuard(true)}
-                        >
-                          {l('Отвязать Guard', 'Unlink Guard')}
-                        </button>
+                <MafilePickerField
+                  value={guard}
+                  onChange={(next) => setGuard(next)}
+                  existingCapabilities={editing?.guardCapabilities ?? null}
+                  clearExisting={clearGuard}
+                  onClearExisting={setClearGuard}
+                  expectedLogin={login}
+                  expectedSteamId={effectiveSteamId}
+                  onDetectedAccountName={handleDetectedGuardName}
+                  compact
+                />
+
+                {tab === 'password' && (guard.trim() || (editing?.hasGuard && !clearGuard)) && (
+                  <span className="field-hint" style={{ marginTop: -4 }}>
+                    {l(
+                      'Коды Steam Guard и подтверждения входа будут подставляться автоматически при входе и проверках.',
+                      'Steam Guard codes and login confirmations will be handled automatically during sign-in and checks.',
+                    )}
+                  </span>
+                )}
+
+                {matchedStandalone && (
+                  <div className="guard-autolink-banner">
+                    <Shield size={13.5} style={{ color: 'var(--ok)', flexShrink: 0 }} />
+                    <span style={{ flex: 1 }}>
+                      {l(
+                        `Найден standalone maFile «${matchedStandalone.label}» в Guard`,
+                        `Found standalone maFile "${matchedStandalone.label}" in Guard`,
                       )}
+                    </span>
+                    <label className="guard-checkbox-inline">
+                      <input
+                        type="checkbox"
+                        checked={autoLinkStandalone}
+                        onChange={(e) => setAutoLinkStandalone(e.target.checked)}
+                      />
+                      <span>{l('Привязать', 'Link')}</span>
                     </label>
-                    <textarea
-                      id="acc-guard"
-                      className="textarea"
-                      style={{ minHeight: 64 }}
-                      value={guard}
-                      onChange={(e) => {
-                        setGuard(e.target.value);
-                        if (e.target.value) setClearGuard(false);
-                      }}
-                      placeholder={
-                        editing?.hasGuard && !clearGuard
-                          ? l(
-                              'Steam Guard уже привязан. Вставьте новый maFile для замены.',
-                              'Steam Guard is linked. Paste a new maFile to replace it.',
-                            )
-                          : l(
-                              'Вставьте maFile (JSON) или shared_secret',
-                              'Paste maFile (JSON) or shared_secret',
-                            )
-                      }
-                      spellCheck={false}
+                  </div>
+                )}
+
+                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+                  <div className="field">
+                    <label className="field-label" htmlFor="acc-label">
+                      <span>{l('Название', 'Label')}</span>
+                    </label>
+                    <input
+                      id="acc-label"
+                      className="input"
+                      value={label}
+                      onChange={(e) => setLabel(e.target.value)}
+                      placeholder={l('По умолчанию = логин', 'Defaults to login')}
+                      maxLength={64}
                     />
                   </div>
-                </>
-              )}
-
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
-                <div className="field">
-                  <label className="field-label" htmlFor="acc-label">
-                    <span>{l('Название', 'Label')}</span>
-                  </label>
-                  <input
-                    id="acc-label"
-                    className="input"
-                    value={label}
-                    onChange={(e) => setLabel(e.target.value)}
-                    placeholder={l('По умолчанию = логин', 'Defaults to login')}
-                    maxLength={64}
-                  />
+                  <div className="field">
+                    <label className="field-label" htmlFor="acc-note">
+                      <span>{l('Заметка', 'Note')}</span>
+                    </label>
+                    <input
+                      id="acc-note"
+                      className="input"
+                      value={note}
+                      onChange={(e) => setNote(e.target.value)}
+                      placeholder={l('например, CS2 / основа', 'e.g. CS2 / main')}
+                      maxLength={64}
+                    />
+                  </div>
                 </div>
-                <div className="field">
-                  <label className="field-label" htmlFor="acc-note">
-                    <span>{l('Заметка', 'Note')}</span>
-                  </label>
-                  <input
-                    id="acc-note"
-                    className="input"
-                    value={note}
-                    onChange={(e) => setNote(e.target.value)}
-                    placeholder={l('например, CS2 / основа', 'e.g. CS2 / main')}
-                    maxLength={64}
-                  />
-                </div>
-              </div>
-            </>
-          )}
+              </>
+            )}
           </div>
 
           {error && <div className="form-error">{error}</div>}

@@ -6,7 +6,7 @@ import SteamUser from 'steam-user';
 import { getMainLanguage, m } from '../i18n';
 import { readLocalRefreshToken } from './connect-cache';
 import type { StoredSteamAccount } from './index';
-import { generateSteamGuardCode } from './mafile';
+import { generateSteamGuardCode, getCachedTimeOffsetSec } from './mafile';
 import { findSteamInstall } from './paths';
 import { decodeProtoFields, encodeVarintField, getAllBytes, getUint32 } from './proto-wire';
 import { steam64ToSteam32 } from './steamid';
@@ -798,9 +798,10 @@ export const checkSteamAccount = async (
   // Never hang on interactive Steam Guard callback during automated check
   let needsGuardTriggered = false;
   client.on('steamGuard', (_domain: string | null, callback: (code: string) => void) => {
-    if (account.sharedSecret) {
+    const secret = account.guard?.sharedSecret ?? account.sharedSecret;
+    if (secret) {
       try {
-        callback(generateSteamGuardCode(account.sharedSecret));
+        callback(generateSteamGuardCode(secret, Date.now(), getCachedTimeOffsetSec()));
         return;
       } catch {}
     }
@@ -888,8 +889,9 @@ export const checkSteamAccount = async (
           autoRelogin: false,
         });
       } else {
-        const twoFactorCode = account.sharedSecret
-          ? generateSteamGuardCode(account.sharedSecret)
+        const guardSecret = account.guard?.sharedSecret ?? account.sharedSecret;
+        const twoFactorCode = guardSecret
+          ? generateSteamGuardCode(guardSecret, Date.now(), getCachedTimeOffsetSec())
           : undefined;
         client.logOn({
           accountName: account.login,

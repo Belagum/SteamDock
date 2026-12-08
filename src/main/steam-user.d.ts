@@ -43,5 +43,10 @@ declare module 'steam-user' {
       payload: Buffer,
       callback?: (appid: number, msgType: number, payload: Buffer) => void,
     ): void;
+    _sendUnified(
+      methodName: string,
+      methodData: Record<string, unknown>,
+      callback?: (body: Record<string, unknown>, hdr?: { eresult?: number; error_message?: string }) => void,
+    ): void;
   }
 }

@@ -1,27 +1,74 @@
 import { randomUUID } from 'node:crypto';
 import { promises as fs } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { detectLanguageFromLocale, normalizeLanguage } from '@shared/i18n';
 import type {
   AccountCheckResult,
   AppLanguage,
   AppSettings,
+  BulkImportOptions,
   BulkImportResult,
+  GuardCapabilities,
+  GuardEntryView,
+  MafileImportRequestItem,
+  MafileImportResult,
   SteamAccountInput,
   SteamAccountView,
+  TokenPlatform,
 } from '@shared/types';
 import { app, safeStorage } from 'electron';
 import { m, setMainLanguage } from './i18n';
-import type { StoredSteamAccount } from './steam/index';
+import type {
+  StoredGuardData,
+  StoredStandaloneGuard,
+  StoredSteamAccount,
+} from './steam/index';
+import {
+  type ParsedGuardInput,
+  deriveDeviceId,
+  parseGuardInput,
+} from './steam/mafile';
 import { normalizeSteamDir, samePath } from './steam/paths';
-import { looksLikeSteamJwt, parseGuardSecret, parseSteamTokenInput } from './steam/token';
+import { inspectSteamJwt, looksLikeSteamJwt, parseSteamTokenInput } from './steam/token';
 
 interface PersistedData {
   version: 1;
   settings: AppSettings;
   accounts: StoredSteamAccount[];
+  guards?: StoredStandaloneGuard[];
   pcChecks?: Record<string, AccountCheckResult>;
 }
+
+export type GuardTarget =
+  | {
+      id: string;
+      source: 'account';
+      account: StoredSteamAccount;
+      guard: StoredGuardData | null;
+      label: string;
+      login: string;
+      steamId: string | null;
+    }
+  | {
+      id: string;
+      source: 'standalone';
+      account: null;
+      standalone: StoredStandaloneGuard;
+      guard: StoredGuardData;
+      label: string;
+      login: string;
+      steamId: string | null;
+    }
+  | {
+      id: string;
+      source: 'pc';
+      account: null;
+      guard: null;
+      label: string;
+      login: string;
+      steamId: string;
+      hasSavedSession: boolean;
+    };
 
 const detectSystemLanguage = (): AppLanguage => {
   const locale =
@@ -68,13 +115,19 @@ const saveData = async (data: PersistedData): Promise<void> => {
   try {
     encrypted = safeStorage.encryptString(JSON.stringify(data));
   } catch (err) {
-    throw new Error(m('Не удалось зашифровать хранилище SteamDock', 'Could not encrypt the SteamDock vault'), { cause: err });
+    throw new Error(
+      m('Не удалось зашифровать хранилище SteamDock', 'Could not encrypt the SteamDock vault'),
+      { cause: err },
+    );
   }
   const target = dataFilePath();
   const tmp = target + '.' + randomUUID() + '.tmp';
   await fs.mkdir(dirname(target), { recursive: true });
   try {
-    await fs.writeFile(tmp, Buffer.concat([Buffer.from('SDV1'), encrypted]), { flag: 'wx', mode: 0o600 });
+    await fs.writeFile(tmp, Buffer.concat([Buffer.from('SDV1'), encrypted]), {
+      flag: 'wx',
+      mode: 0o600,
+    });
     await fs.rename(tmp, target);
   } catch (err) {
     await fs.unlink(tmp).catch(() => {});
@@ -83,18 +136,160 @@ const saveData = async (data: PersistedData): Promise<void> => {
   cache = data;
 };
 
+const normalizeStoredGuard = (
+  raw: StoredGuardData | null | undefined,
+  legacySharedSecret: string | null,
+  fallback: { login: string; steamId: string | null; createdAt: number },
+): StoredGuardData | null => {
+  if (raw && typeof raw === 'object' && typeof raw.sharedSecret === 'string' && raw.sharedSecret) {
+    return {
+      sharedSecret: raw.sharedSecret,
+      identitySecret: raw.identitySecret ?? null,
+      deviceId: raw.deviceId ?? null,
+      revocationCode: raw.revocationCode ?? null,
+      serialNumber: raw.serialNumber ?? null,
+      tokenGid: raw.tokenGid ?? null,
+      secret1: raw.secret1 ?? null,
+      uri: raw.uri ?? null,
+      accountName: raw.accountName ?? (fallback.login || null),
+      steamId: raw.steamId ?? fallback.steamId ?? null,
+      serverTime: typeof raw.serverTime === 'number' ? raw.serverTime : null,
+      status: typeof raw.status === 'number' ? raw.status : null,
+      ...(raw.pendingFinalize ? { pendingFinalize: true } : {}),
+      mobileRefreshToken: raw.mobileRefreshToken ?? null,
+      addedAt: typeof raw.addedAt === 'number' ? raw.addedAt : fallback.createdAt,
+    };
+  }
+  if (legacySharedSecret) {
+    return {
+      sharedSecret: legacySharedSecret,
+      identitySecret: null,
+      deviceId: fallback.steamId ? deriveDeviceId(fallback.steamId) : null,
+      revocationCode: null,
+      serialNumber: null,
+      tokenGid: null,
+      secret1: null,
+      uri: null,
+      accountName: fallback.login || null,
+      steamId: fallback.steamId ?? null,
+      serverTime: null,
+      status: null,
+      mobileRefreshToken: null,
+      addedAt: fallback.createdAt,
+    };
+  }
+  return null;
+};
+
+export const buildStoredGuardFromParsed = (
+  parsed: ParsedGuardInput,
+  opts?: {
+    existing?: StoredGuardData | null;
+    login?: string;
+    steamId?: string | null;
+  },
+): StoredGuardData => {
+  const existing = opts?.existing ?? null;
+  const sameSecret = existing !== null && existing.sharedSecret === parsed.sharedSecret;
+  const steamId = parsed.steamId ?? (sameSecret ? existing.steamId : null) ?? opts?.steamId ?? null;
+  const accountName =
+    parsed.accountName ?? (sameSecret ? existing.accountName : null) ?? (opts?.login || null);
+
+  return {
+    sharedSecret: parsed.sharedSecret,
+    identitySecret: parsed.identitySecret ?? (sameSecret ? existing.identitySecret : null),
+    deviceId:
+      parsed.deviceId ??
+      (sameSecret ? existing.deviceId : null) ??
+      (steamId ? deriveDeviceId(steamId) : null),
+    revocationCode: parsed.revocationCode ?? (sameSecret ? existing.revocationCode : null),
+    serialNumber: parsed.serialNumber ?? (sameSecret ? existing.serialNumber : null),
+    tokenGid: parsed.tokenGid ?? (sameSecret ? existing.tokenGid : null),
+    secret1: parsed.secret1 ?? (sameSecret ? existing.secret1 : null),
+    uri: parsed.uri ?? (sameSecret ? existing.uri : null),
+    accountName,
+    steamId,
+    serverTime: parsed.serverTime ?? (sameSecret ? existing.serverTime : null),
+    status: parsed.status ?? (sameSecret ? existing.status : null),
+    mobileRefreshToken:
+      parsed.sessionRefreshToken ?? (sameSecret ? existing.mobileRefreshToken : null),
+    addedAt: Date.now(),
+  };
+};
+
+const getAccountTokenPlatform = (acc: StoredSteamAccount): TokenPlatform | null => {
+  if (acc.authKind !== 'token') return null;
+  return inspectSteamJwt(acc.secret)?.platform ?? 'unknown';
+};
+
+export const computeGuardCapabilities = (
+  guard: StoredGuardData | null,
+  account: StoredSteamAccount | null,
+): GuardCapabilities => {
+  const tokenPlatform = account ? getAccountTokenPlatform(account) : null;
+  const sessionPlatform = guard?.mobileRefreshToken
+    ? (inspectSteamJwt(guard.mobileRefreshToken)?.platform ?? 'unknown')
+    : null;
+
+  const hasMobileSession = sessionPlatform === 'mobile' || tokenPlatform === 'mobile';
+  const hasWebSession =
+    hasMobileSession ||
+    sessionPlatform === 'web' ||
+    sessionPlatform === 'client' ||
+    tokenPlatform === 'web' ||
+    tokenPlatform === 'client' ||
+    account?.authKind === 'password';
+
+  return {
+    hasTotp: Boolean(guard?.sharedSecret),
+    hasConfirmations: Boolean(guard?.identitySecret),
+    hasRevocationCode: Boolean(guard?.revocationCode),
+    hasMobileSession,
+    hasWebSession,
+    pendingFinalize: Boolean(guard?.pendingFinalize),
+  };
+};
+
 const decodeVault = (raw: Buffer): { data: PersistedData; legacy: boolean } => {
   const magic = raw.subarray(0, 4).toString('ascii');
   if (magic !== 'SDV1' && magic !== 'SDJ1') throw new Error('Unrecognized vault format');
   const body = raw.subarray(4);
   const legacy = magic === 'SDJ1';
-  const parsed = JSON.parse(legacy ? body.toString('utf8') : safeStorage.decryptString(body)) as PersistedData;
-  if (parsed?.version !== 1 || !Array.isArray(parsed.accounts) ||
-      !parsed.settings || typeof parsed.settings !== 'object' || Array.isArray(parsed.settings)) {
+  const parsed = JSON.parse(
+    legacy ? body.toString('utf8') : safeStorage.decryptString(body),
+  ) as PersistedData;
+  if (
+    parsed?.version !== 1 ||
+    !Array.isArray(parsed.accounts) ||
+    !parsed.settings ||
+    typeof parsed.settings !== 'object' ||
+    Array.isArray(parsed.settings)
+  ) {
     throw new Error('Invalid vault structure');
   }
 
   const defaults = makeDefaultSettings();
+  const guards = Array.isArray(parsed.guards)
+    ? parsed.guards
+        .filter((g) => g && typeof g === 'object' && typeof g.id === 'string' && g.guard?.sharedSecret)
+        .map((g) => {
+          const normalized = normalizeStoredGuard(g.guard, g.guard.sharedSecret, {
+            login: g.login ?? '',
+            steamId: g.steamId ?? null,
+            createdAt: typeof g.createdAt === 'number' ? g.createdAt : Date.now(),
+          })!;
+          return {
+            ...g,
+            label: g.label || g.login || normalized.accountName || 'Steam Guard',
+            login: g.login || normalized.accountName || '',
+            steamId: g.steamId ?? normalized.steamId ?? null,
+            note: g.note ?? '',
+            guard: normalized,
+            createdAt: typeof g.createdAt === 'number' ? g.createdAt : Date.now(),
+          };
+        })
+    : [];
+
   return {
     legacy,
     data: {
@@ -104,6 +299,7 @@ const decodeVault = (raw: Buffer): { data: PersistedData; legacy: boolean } => {
         ...parsed.settings,
         language: normalizeLanguage(parsed.settings.language) ?? defaults.language,
       },
+      guards,
       pcChecks: parsed.pcChecks ?? {},
     },
   };
@@ -117,38 +313,58 @@ const readVault = async (): Promise<PersistedData> => {
     raw = await fs.readFile(dataFilePath());
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
-      cache = { version: 1, settings: defaults, accounts: [] };
+      cache = { version: 1, settings: defaults, accounts: [], guards: [] };
       return cache;
     }
-    throw new Error(m(
-      'Не удалось прочитать хранилище SteamDock. Проверьте доступ к файлу steamdock-vault.dat.',
-      'Could not read the SteamDock vault. Check access to steamdock-vault.dat.',
-    ), { cause: err });
+    throw new Error(
+      m(
+        'Не удалось прочитать хранилище SteamDock. Проверьте доступ к файлу steamdock-vault.dat.',
+        'Could not read the SteamDock vault. Check access to steamdock-vault.dat.',
+      ),
+      { cause: err },
+    );
   }
 
   let data: PersistedData;
   let legacy: boolean;
   try {
     ({ data, legacy } = decodeVault(raw));
-    // Repair older entries that stored a Steam JWT as a password.
+    // Repair older entries that stored a Steam JWT as a password and hydrate full guard object.
     data.accounts = data.accounts.map((acc) => {
       if (!acc || typeof acc.secret !== 'string') throw new Error('Invalid vault account');
-      if (acc.authKind !== 'password') return acc;
-      const parsed = parseSteamTokenInput(acc.secret);
-      if (!parsed?.steamId) return acc;
+      let next = acc;
+      if (acc.authKind === 'password') {
+        const parsed = parseSteamTokenInput(acc.secret);
+        if (parsed?.steamId) {
+          next = {
+            ...acc,
+            authKind: 'token',
+            secret: parsed.token,
+            steamId: parsed.steamId,
+            login: acc.login || parsed.login || '',
+          };
+        }
+      }
+      const guard = normalizeStoredGuard(next.guard, next.sharedSecret ?? null, {
+        login: next.login,
+        steamId: next.steamId,
+        createdAt: next.createdAt,
+      });
       return {
-        ...acc,
-        authKind: 'token',
-        secret: parsed.token,
-        steamId: parsed.steamId,
-        login: acc.login || parsed.login || '',
+        ...next,
+        steamId: next.steamId ?? guard?.steamId ?? null,
+        sharedSecret: guard?.sharedSecret ?? null,
+        guard,
       };
     });
   } catch (err) {
-    throw new Error(m(
-      'Не удалось открыть хранилище SteamDock. Проверьте системное хранилище ключей или восстановите файл из копии.',
-      'Could not open the SteamDock vault. Check the system key store or restore the vault from a backup.',
-    ), { cause: err });
+    throw new Error(
+      m(
+        'Не удалось открыть хранилище SteamDock. Проверьте системное хранилище ключей или восстановите файл из копии.',
+        'Could not open the SteamDock vault. Check the system key store or restore the vault from a backup.',
+      ),
+      { cause: err },
+    );
   }
 
   setMainLanguage(data.settings.language);
@@ -156,10 +372,13 @@ const readVault = async (): Promise<PersistedData> => {
     try {
       await saveData(data);
     } catch (err) {
-      throw new Error(m(
-        'Не удалось зашифровать прежнее хранилище SteamDock. Проверьте хранилище ключей и доступ к файлу.',
-        'Could not encrypt the legacy SteamDock vault. Check the system key store and file permissions.',
-      ), { cause: err });
+      throw new Error(
+        m(
+          'Не удалось зашифровать прежнее хранилище SteamDock. Проверьте хранилище ключей и доступ к файлу.',
+          'Could not encrypt the legacy SteamDock vault. Check the system key store and file permissions.',
+        ),
+        { cause: err },
+      );
     }
   }
   cache = data;
@@ -168,21 +387,81 @@ const readVault = async (): Promise<PersistedData> => {
 
 const loadData = async (): Promise<PersistedData> => {
   if (cache) return cache;
-  loading ??= readVault().finally(() => { loading = null; });
+  loading ??= readVault().finally(() => {
+    loading = null;
+  });
   return loading;
 };
 
-export const toAccountView = (a: StoredSteamAccount): SteamAccountView => ({
-  id: a.id,
-  label: a.label,
-  login: a.login,
-  steamId: a.steamId,
-  authKind: a.authKind,
-  hasGuard: a.sharedSecret !== null,
-  note: a.note,
-  createdAt: a.createdAt,
-  lastLoginAt: a.lastLoginAt,
-  lastCheck: a.lastCheck ?? null,
+export const toAccountView = (a: StoredSteamAccount): SteamAccountView => {
+  const guard = a.guard ?? null;
+  const hasGuard = Boolean(guard?.sharedSecret ?? a.sharedSecret);
+  return {
+    id: a.id,
+    label: a.label,
+    login: a.login,
+    steamId: a.steamId,
+    authKind: a.authKind,
+    tokenPlatform: getAccountTokenPlatform(a),
+    hasGuard,
+    guardCapabilities: hasGuard ? computeGuardCapabilities(guard, a) : null,
+    note: a.note,
+    createdAt: a.createdAt,
+    lastLoginAt: a.lastLoginAt,
+    lastCheck: a.lastCheck ?? null,
+  };
+};
+
+export const toGuardEntryViewFromAccount = (a: StoredSteamAccount): GuardEntryView | null => {
+  const guard = a.guard ?? null;
+  if (!guard) return null;
+  return {
+    id: a.id,
+    source: 'account',
+    accountId: a.id,
+    label: a.label,
+    login: a.login,
+    steamId: a.steamId ?? guard.steamId,
+    note: a.note,
+    authKind: a.authKind,
+    tokenPlatform: getAccountTokenPlatform(a),
+    onPc: false,
+    pcLogin: null,
+    pcSteamId: null,
+    hasPcSession: false,
+    deviceId: guard.deviceId,
+    tokenGid: guard.tokenGid,
+    serialNumber: guard.serialNumber,
+    hasUri: Boolean(guard.uri),
+    capabilities: computeGuardCapabilities(guard, a),
+    createdAt: a.createdAt,
+    addedAt: guard.addedAt,
+  };
+};
+
+export const toGuardEntryViewFromStandalone = (g: StoredStandaloneGuard): GuardEntryView => ({
+  id: g.id,
+  source: 'standalone',
+  accountId: null,
+  label: g.label,
+  login: g.login,
+  steamId: g.steamId ?? g.guard.steamId,
+  note: g.note,
+  authKind: null,
+  tokenPlatform: g.guard.mobileRefreshToken
+    ? (inspectSteamJwt(g.guard.mobileRefreshToken)?.platform ?? 'unknown')
+    : null,
+  onPc: false,
+  pcLogin: null,
+  pcSteamId: null,
+  hasPcSession: false,
+  deviceId: g.guard.deviceId,
+  tokenGid: g.guard.tokenGid,
+  serialNumber: g.guard.serialNumber,
+  hasUri: Boolean(g.guard.uri),
+  capabilities: computeGuardCapabilities(g.guard, null),
+  createdAt: g.createdAt,
+  addedAt: g.guard.addedAt,
 });
 
 export const listAccounts = async (): Promise<SteamAccountView[]> => {
@@ -190,240 +469,1010 @@ export const listAccounts = async (): Promise<SteamAccountView[]> => {
   return data.accounts.map(toAccountView);
 };
 
+export const listGuardEntries = async (): Promise<GuardEntryView[]> => {
+  const data = await loadData();
+  const fromAccounts = data.accounts
+    .map(toGuardEntryViewFromAccount)
+    .filter((v): v is GuardEntryView => v !== null);
+  const fromStandalone = (data.guards ?? []).map(toGuardEntryViewFromStandalone);
+  return [...fromAccounts, ...fromStandalone];
+};
+
+export const getGuardTarget = async (id: string): Promise<GuardTarget | null> => {
+  const data = await loadData();
+  const acc = data.accounts.find((a) => a.id === id);
+  if (acc) {
+    return {
+      id: acc.id,
+      source: 'account',
+      account: acc,
+      guard: acc.guard ?? null,
+      label: acc.label,
+      login: acc.login,
+      steamId: acc.steamId ?? acc.guard?.steamId ?? null,
+    };
+  }
+  const standalone = (data.guards ?? []).find((g) => g.id === id);
+  if (standalone) {
+    return {
+      id: standalone.id,
+      source: 'standalone',
+      account: null,
+      standalone,
+      guard: standalone.guard,
+      label: standalone.label,
+      login: standalone.login,
+      steamId: standalone.steamId ?? standalone.guard.steamId ?? null,
+    };
+  }
+  return null;
+};
+
+export const getAllGuardTargets = async (): Promise<GuardTarget[]> => {
+  const data = await loadData();
+  const out: GuardTarget[] = [];
+  for (const acc of data.accounts) {
+    if (!acc.guard) continue;
+    out.push({
+      id: acc.id,
+      source: 'account',
+      account: acc,
+      guard: acc.guard,
+      label: acc.label,
+      login: acc.login,
+      steamId: acc.steamId ?? acc.guard.steamId ?? null,
+    });
+  }
+  for (const standalone of data.guards ?? []) {
+    out.push({
+      id: standalone.id,
+      source: 'standalone',
+      account: null,
+      standalone,
+      guard: standalone.guard,
+      label: standalone.label,
+      login: standalone.login,
+      steamId: standalone.steamId ?? standalone.guard.steamId ?? null,
+    });
+  }
+  return out;
+};
+
 export const getStoredAccount = async (id: string): Promise<StoredSteamAccount | null> => {
   const data = await loadData();
   return data.accounts.find((a) => a.id === id) ?? null;
 };
 
-export const upsertAccount = withVaultWrite(async (
-  input: SteamAccountInput,
-): Promise<{ ok: true; account: SteamAccountView } | { ok: false; error: string }> => {
-  const data = await loadData();
-  const existing = input.id ? data.accounts.find((a) => a.id === input.id) ?? null : null;
-
-  let rawLogin = (input.login ?? '').trim();
-  const rawSecret = (input.secret ?? '').trim();
-
-  // Auto-detect "<login>:<jwt>" pasted into either field
-  const parsedFromSecret = parseSteamTokenInput(rawSecret);
-  const parsedFromLogin = !parsedFromSecret ? parseSteamTokenInput(rawLogin) : null;
-
-  let secret = rawSecret || existing?.secret || '';
-  let authKind: 'token' | 'password' = existing?.authKind ?? 'password';
-  let steamId: string | null = existing?.steamId ?? null;
-
-  if (parsedFromSecret) {
-    secret = parsedFromSecret.token;
-    authKind = 'token';
-    steamId = parsedFromSecret.steamId;
-    if (!rawLogin && parsedFromSecret.login) rawLogin = parsedFromSecret.login;
-  } else if (parsedFromLogin) {
-    secret = parsedFromLogin.token;
-    authKind = 'token';
-    steamId = parsedFromLogin.steamId;
-    rawLogin = parsedFromLogin.login ?? '';
-  } else if (rawSecret) {
-    authKind = looksLikeSteamJwt(rawSecret) ? 'token' : 'password';
-    steamId = authKind === 'password' && existing?.authKind === 'password' ? existing.steamId : null;
+const findMatchingStandaloneGuard = (
+  guards: StoredStandaloneGuard[],
+  identity: { login: string; steamId: string | null },
+  explicitId?: string | null,
+): StoredStandaloneGuard | null => {
+  if (explicitId === null) return null;
+  if (explicitId) {
+    return guards.find((g) => g.id === explicitId) ?? null;
   }
+  if (identity.steamId) {
+    const bySid = guards.find(
+      (g) => g.steamId === identity.steamId || g.guard.steamId === identity.steamId,
+    );
+    if (bySid) return bySid;
+  }
+  const lower = identity.login.trim().toLowerCase();
+  if (!lower) return null;
+  return (
+    guards.find(
+      (g) =>
+        g.login.trim().toLowerCase() === lower ||
+        (g.guard.accountName?.trim().toLowerCase() ?? '') === lower,
+    ) ?? null
+  );
+};
 
-  if (!rawLogin) {
-    return { ok: false, error: m('Укажите логин Steam', 'Enter a Steam login') };
-  }
-  const loginChanged = existing !== null && existing.login.toLowerCase() !== rawLogin.toLowerCase();
-  if (loginChanged && !rawSecret && !parsedFromLogin) {
-    return { ok: false, error: m('Укажите пароль или токен нового аккаунта', 'Enter a password or token for the new account') };
-  }
-  if (loginChanged && authKind === 'password') steamId = null;
-  if (!secret) {
-    return { ok: false, error: m('Укажите токен или пароль', 'Enter a token or password') };
-  }
-  if (authKind === 'token' && !steamId) {
-    return {
-      ok: false,
-      error: m(
-        'Токен не содержит SteamID64 — проверьте формат JWT',
-        'Token does not contain SteamID64 — check JWT format',
-      ),
-    };
-  }
+export const upsertAccount = withVaultWrite(
+  async (
+    input: SteamAccountInput,
+  ): Promise<
+    | { ok: true; account: SteamAccountView; linkedStandaloneGuard?: boolean }
+    | { ok: false; error: string }
+  > => {
+    const data = await loadData();
+    const existing = input.id ? (data.accounts.find((a) => a.id === input.id) ?? null) : null;
 
-  const identityChanged = loginChanged || Boolean(existing && existing.steamId !== steamId);
-  let sharedSecret = identityChanged ? null : (existing?.sharedSecret ?? null);
-  if (input.clearGuard) {
-    sharedSecret = null;
-  } else if (input.guard && input.guard.trim().length > 0) {
-    const parsed = parseGuardSecret(input.guard);
-    if (!parsed) {
+    let rawLogin = (input.login ?? '').trim();
+    const rawSecret = (input.secret ?? '').trim();
+
+    // Auto-detect "<login>:<jwt>" pasted into either field
+    const parsedFromSecret = parseSteamTokenInput(rawSecret);
+    const parsedFromLogin = !parsedFromSecret ? parseSteamTokenInput(rawLogin) : null;
+
+    let secret = rawSecret || existing?.secret || '';
+    let authKind: 'token' | 'password' = existing?.authKind ?? 'password';
+    let steamId: string | null = existing?.steamId ?? null;
+
+    if (parsedFromSecret) {
+      secret = parsedFromSecret.token;
+      authKind = 'token';
+      steamId = parsedFromSecret.steamId;
+      if (!rawLogin && parsedFromSecret.login) rawLogin = parsedFromSecret.login;
+    } else if (parsedFromLogin) {
+      secret = parsedFromLogin.token;
+      authKind = 'token';
+      steamId = parsedFromLogin.steamId;
+      rawLogin = parsedFromLogin.login ?? '';
+    } else if (rawSecret) {
+      authKind = looksLikeSteamJwt(rawSecret) ? 'token' : 'password';
+      steamId =
+        authKind === 'password' && existing?.authKind === 'password' ? existing.steamId : null;
+    }
+
+    // Parse attached Steam Guard (now allowed for BOTH token and password accounts!).
+    let parsedGuard: ParsedGuardInput | null = null;
+    if (!input.clearGuard && input.guard && input.guard.trim().length > 0) {
+      parsedGuard = parseGuardInput(input.guard);
+      if (!parsedGuard) {
+        return {
+          ok: false,
+          error: m(
+            'Некорректный Steam Guard (вставьте maFile JSON, otpauth:// или shared_secret)',
+            'Invalid Steam Guard (paste maFile JSON, otpauth://, or shared_secret)',
+          ),
+        };
+      }
+      if (!rawLogin && parsedGuard.accountName) rawLogin = parsedGuard.accountName;
+    }
+
+    if (!rawLogin) {
+      return { ok: false, error: m('Укажите логин Steam', 'Enter a Steam login') };
+    }
+    const loginChanged =
+      existing !== null && existing.login.toLowerCase() !== rawLogin.toLowerCase();
+    if (loginChanged && !rawSecret && !parsedFromLogin) {
       return {
         ok: false,
         error: m(
-          'Некорректный Steam Guard (вставьте maFile JSON или shared_secret)',
-          'Invalid Steam Guard (paste maFile JSON or shared_secret)',
+          'Укажите пароль или токен нового аккаунта',
+          'Enter a password or token for the new account',
         ),
       };
     }
-    sharedSecret = parsed;
-  }
+    if (loginChanged && authKind === 'password') steamId = null;
+    if (!secret) {
+      return { ok: false, error: m('Укажите токен или пароль', 'Enter a token or password') };
+    }
+    if (authKind === 'token' && !steamId) {
+      return {
+        ok: false,
+        error: m(
+          'Токен не содержит SteamID64 — проверьте формат JWT',
+          'Token does not contain SteamID64 — check JWT format',
+        ),
+      };
+    }
 
-  const label = (input.label ?? '').trim() || rawLogin;
-  const note = (input.note ?? '').trim();
+    const identityChanged =
+      loginChanged || Boolean(existing && steamId && existing.steamId && existing.steamId !== steamId);
+    let guard: StoredGuardData | null = identityChanged ? null : (existing?.guard ?? null);
+    let nextGuards = [...(data.guards ?? [])];
+    let linkedStandaloneGuard = false;
 
-  if (existing) {
-    const updated: StoredSteamAccount = {
-      ...existing,
+    if (input.clearGuard) {
+      guard = null;
+    } else if (parsedGuard) {
+      guard = buildStoredGuardFromParsed(parsedGuard, {
+        existing: identityChanged ? null : existing?.guard,
+        login: rawLogin,
+        steamId,
+      });
+      if (!steamId && guard.steamId) {
+        steamId = guard.steamId;
+      }
+    } else if ((!existing || input.linkStandaloneGuardId) && !guard) {
+      const matched = findMatchingStandaloneGuard(
+        nextGuards,
+        { login: rawLogin, steamId },
+        input.linkStandaloneGuardId,
+      );
+      if (matched) {
+        guard = matched.guard;
+        if (!steamId && (matched.steamId ?? matched.guard.steamId)) {
+          steamId = matched.steamId ?? matched.guard.steamId;
+        }
+        nextGuards = nextGuards.filter((g) => g.id !== matched.id);
+        linkedStandaloneGuard = true;
+      }
+    }
+
+    // If the user changed the account secret on password auth, drop stale cached mobileRefreshToken
+    // only when identity changed or secret changed without a new session token in maFile.
+    if (
+      existing &&
+      guard &&
+      existing.secret !== secret &&
+      authKind === 'password' &&
+      !parsedGuard?.sessionRefreshToken
+    ) {
+      guard = { ...guard, mobileRefreshToken: null };
+    }
+
+    const sharedSecret = guard?.sharedSecret ?? null;
+    const label = (input.label ?? '').trim() || rawLogin;
+    const note = (input.note ?? '').trim();
+
+    if (existing) {
+      const updated: StoredSteamAccount = {
+        ...existing,
+        label,
+        login: rawLogin,
+        steamId,
+        authKind,
+        secret,
+        sharedSecret,
+        guard,
+        note,
+        lastLoginAt: identityChanged ? null : existing.lastLoginAt,
+        lastCheck:
+          identityChanged || existing.secret !== secret || existing.sharedSecret !== sharedSecret
+            ? null
+            : existing.lastCheck,
+      };
+      const nextAccounts = data.accounts.map((a) => (a.id === existing.id ? updated : a));
+      await saveData({ ...data, accounts: nextAccounts, guards: nextGuards });
+      return { ok: true, account: toAccountView(updated), linkedStandaloneGuard };
+    }
+
+    const created: StoredSteamAccount = {
+      id: randomUUID(),
       label,
       login: rawLogin,
       steamId,
       authKind,
       secret,
       sharedSecret,
+      guard,
       note,
-      lastLoginAt: identityChanged ? null : existing.lastLoginAt,
-      lastCheck: identityChanged || existing.secret !== secret || existing.sharedSecret !== sharedSecret ? null : existing.lastCheck,
+      createdAt: Date.now(),
+      lastLoginAt: null,
     };
-    const nextAccounts = data.accounts.map((a) => (a.id === existing.id ? updated : a));
-    await saveData({ ...data, accounts: nextAccounts });
-    return { ok: true, account: toAccountView(updated) };
-  }
+    await saveData({
+      ...data,
+      accounts: [created, ...data.accounts],
+      guards: nextGuards,
+    });
+    return { ok: true, account: toAccountView(created), linkedStandaloneGuard };
+  },
+);
 
-  const created: StoredSteamAccount = {
-    id: randomUUID(),
-    label,
-    login: rawLogin,
-    steamId,
-    authKind,
-    secret,
-    sharedSecret,
-    note,
-    createdAt: Date.now(),
-    lastLoginAt: null,
-  };
-  await saveData({ ...data, accounts: [created, ...data.accounts] });
-  return { ok: true, account: toAccountView(created) };
-});
+const stripMafileExt = (filename: string): string =>
+  basename(filename).replace(/\.(mafile|json)$/i, '').trim();
 
-export const bulkImportAccounts = withVaultWrite(async (text: string): Promise<BulkImportResult> => {
-  const lines = text.split(/\r?\n/);
+export const bulkImportAccounts = withVaultWrite(
+  async (text: string, opts?: BulkImportOptions): Promise<BulkImportResult> => {
+    const lines = text.split(/\r?\n/);
 
-  let added = 0;
-  let skipped = 0;
-  const errors: string[] = [];
-  const data = await loadData();
-  const nextAccounts = [...data.accounts];
+    let added = 0;
+    let skipped = 0;
+    let linkedMafiles = 0;
+    let addedStandalone = 0;
+    const errors: string[] = [];
+    const data = await loadData();
+    const nextAccounts = [...data.accounts];
+    const nextGuards = [...(data.guards ?? [])];
+    const newlyAdded: StoredSteamAccount[] = [];
 
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i]!.trim();
-    if (!line) continue;
-    const parsedJwt = parseSteamTokenInput(line);
-    if (parsedJwt) {
-      if (!parsedJwt.login) {
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i]!.trim();
+      if (!line) continue;
+      const parsedJwt = parseSteamTokenInput(line);
+      if (parsedJwt) {
+        if (!parsedJwt.login) {
+          skipped++;
+          errors.push(
+            m(
+              `Строка ${i + 1}: нет логина перед токеном (формат login:token)`,
+              `Line ${i + 1}: missing login before token (expected login:token)`,
+            ),
+          );
+          continue;
+        }
+        if (!parsedJwt.steamId) {
+          skipped++;
+          errors.push(
+            m(`Строка ${i + 1}: токен без SteamID64`, `Line ${i + 1}: token missing SteamID64`),
+          );
+          continue;
+        }
+        // Optional trailing `:shared_secret` after JWT token
+        const tokenIdx = line.indexOf(parsedJwt.token);
+        const suffix =
+          tokenIdx >= 0
+            ? line
+                .slice(tokenIdx + parsedJwt.token.length)
+                .replace(/^[:;|\t\s]+/, '')
+                .trim()
+            : '';
+        let guard: StoredGuardData | null = null;
+        if (suffix) {
+          const parsedSuffixGuard = parseGuardInput(suffix);
+          if (!parsedSuffixGuard) {
+            skipped++;
+            errors.push(
+              m(
+                `Строка ${i + 1}: некорректный Steam Guard после токена`,
+                `Line ${i + 1}: invalid Steam Guard after token`,
+              ),
+            );
+            continue;
+          }
+          guard = buildStoredGuardFromParsed(parsedSuffixGuard, {
+            login: parsedJwt.login,
+            steamId: parsedJwt.steamId,
+          });
+        }
+        const entry: StoredSteamAccount = {
+          id: randomUUID(),
+          label: parsedJwt.login,
+          login: parsedJwt.login,
+          steamId: parsedJwt.steamId,
+          authKind: 'token',
+          secret: parsedJwt.token,
+          sharedSecret: guard?.sharedSecret ?? null,
+          guard,
+          note: '',
+          createdAt: Date.now() + i,
+          lastLoginAt: null,
+        };
+        nextAccounts.unshift(entry);
+        newlyAdded.push(entry);
+        added++;
+        continue;
+      }
+
+      const fields = line.match(/^([^:;|\t]*)[:;|\t]([^:;|\t]*)(?:[:;|\t](.*))?$/);
+      const login = fields?.[1]?.trim() ?? '';
+      const password = fields?.[2]?.trim() ?? '';
+      const guardRaw = fields?.[3]?.trim() ?? '';
+      if (!login || !password) {
         skipped++;
         errors.push(
           m(
-            `Строка ${i + 1}: нет логина перед токеном (формат login:token)`,
-            `Line ${i + 1}: missing login before token (expected login:token)`,
+            `Строка ${i + 1}: ожидается формат login:token или login:password`,
+            `Line ${i + 1}: expected login:token or login:password`,
           ),
         );
         continue;
       }
-      if (!parsedJwt.steamId) {
-        skipped++;
-        errors.push(
-          m(`Строка ${i + 1}: токен без SteamID64`, `Line ${i + 1}: token missing SteamID64`),
-        );
-        continue;
+      let guard: StoredGuardData | null = null;
+      if (guardRaw) {
+        const parsedGuard = parseGuardInput(guardRaw);
+        if (!parsedGuard) {
+          skipped++;
+          errors.push(
+            m(
+              'Строка ' + (i + 1) + ': некорректный Steam Guard',
+              'Line ' + (i + 1) + ': invalid Steam Guard',
+            ),
+          );
+          continue;
+        }
+        guard = buildStoredGuardFromParsed(parsedGuard, { login });
       }
-      nextAccounts.unshift({
+      const entry: StoredSteamAccount = {
         id: randomUUID(),
-        label: parsedJwt.login,
-        login: parsedJwt.login,
-        steamId: parsedJwt.steamId,
-        authKind: 'token',
-        secret: parsedJwt.token,
-        sharedSecret: null,
+        label: login,
+        login,
+        steamId: guard?.steamId ?? null,
+        authKind: 'password',
+        secret: password,
+        sharedSecret: guard?.sharedSecret ?? null,
+        guard,
         note: '',
         createdAt: Date.now() + i,
         lastLoginAt: null,
-      });
+      };
+      nextAccounts.unshift(entry);
+      newlyAdded.push(entry);
       added++;
-      continue;
     }
 
-    const fields = line.match(/^([^:;|\t]*)[:;|\t]([^:;|\t]*)(?:[:;|\t](.*))?$/);
-    const login = fields?.[1]?.trim() ?? '';
-    const password = fields?.[2]?.trim() ?? '';
-    const guardRaw = fields?.[3]?.trim() ?? '';
-    if (!login || !password) {
-      skipped++;
-      errors.push(
-        m(
-          `Строка ${i + 1}: ожидается формат login:token или login:password`,
-          `Line ${i + 1}: expected login:token or login:password`,
-        ),
+    // Auto-match attached .maFile items to newly imported accounts, then existing vault accounts.
+    if (opts?.mafiles && opts.mafiles.length > 0) {
+      for (const file of opts.mafiles) {
+        const parsed = parseGuardInput(file.content);
+        if (!parsed) {
+          skipped++;
+          errors.push(
+            m(
+              `Файл ${file.name}: некорректный maFile`,
+              `File ${file.name}: invalid maFile`,
+            ),
+          );
+          continue;
+        }
+        const matchIn = (pool: StoredSteamAccount[]) => {
+          if (parsed.steamId) {
+            const bySid = pool.find((a) => a.steamId === parsed.steamId);
+            if (bySid) return bySid;
+          }
+          const lower = parsed.accountName?.toLowerCase();
+          if (lower) {
+            const byName = pool.find((a) => a.login.toLowerCase() === lower);
+            if (byName) return byName;
+          }
+          const baseLower = stripMafileExt(file.name).toLowerCase();
+          if (baseLower && /^\d{17}$/.test(baseLower)) {
+            return pool.find((a) => a.steamId === baseLower) ?? null;
+          }
+          if (baseLower) {
+            return pool.find((a) => a.login.toLowerCase() === baseLower) ?? null;
+          }
+          return null;
+        };
+
+        const target =
+          matchIn(newlyAdded) ??
+          matchIn(nextAccounts.filter((a) => !a.guard || a.guard.sharedSecret === parsed.sharedSecret));
+
+        if (target) {
+          const built = buildStoredGuardFromParsed(parsed, {
+            existing: target.guard,
+            login: target.login,
+            steamId: target.steamId,
+          });
+          target.guard = built;
+          target.sharedSecret = built.sharedSecret;
+          if (!target.steamId && built.steamId) target.steamId = built.steamId;
+          linkedMafiles++;
+        } else if (opts.importUnmatchedAsStandalone) {
+          const login = parsed.accountName || stripMafileExt(file.name) || 'steam_guard';
+          const built = buildStoredGuardFromParsed(parsed, { login, steamId: parsed.steamId });
+          nextGuards.unshift({
+            id: randomUUID(),
+            label: login,
+            login,
+            steamId: built.steamId,
+            note: '',
+            guard: built,
+            createdAt: Date.now(),
+          });
+          addedStandalone++;
+        } else {
+          skipped++;
+          errors.push(
+            m(
+              `Файл ${file.name}: не найден совпадающий аккаунт`,
+              `File ${file.name}: no matching account found`,
+            ),
+          );
+        }
+      }
+    }
+
+    // Auto-link any newly added accounts (without a guard yet) to existing standalone guards.
+    for (const acc of newlyAdded) {
+      if (acc.guard) continue;
+      const matched = findMatchingStandaloneGuard(nextGuards, {
+        login: acc.login,
+        steamId: acc.steamId,
+      });
+      if (matched) {
+        acc.guard = matched.guard;
+        acc.sharedSecret = matched.guard.sharedSecret;
+        if (!acc.steamId && (matched.steamId ?? matched.guard.steamId)) {
+          acc.steamId = matched.steamId ?? matched.guard.steamId;
+        }
+        const idx = nextGuards.findIndex((g) => g.id === matched.id);
+        if (idx >= 0) nextGuards.splice(idx, 1);
+        linkedMafiles++;
+      }
+    }
+
+    if (added > 0 || linkedMafiles > 0 || addedStandalone > 0) {
+      await saveData({ ...data, accounts: nextAccounts, guards: nextGuards });
+    }
+    return {
+      added,
+      skipped,
+      linkedMafiles,
+      addedStandalone,
+      errors: errors.slice(0, 6),
+    };
+  },
+);
+
+export const importMafiles = withVaultWrite(
+  async (items: MafileImportRequestItem[]): Promise<MafileImportResult> => {
+    const data = await loadData();
+    const nextAccounts = [...data.accounts];
+    const nextGuards = [...(data.guards ?? [])];
+    let linked = 0;
+    let addedStandalone = 0;
+    let replaced = 0;
+    let skipped = 0;
+    const errors: string[] = [];
+    const entryIds: string[] = [];
+
+    for (let i = 0; i < items.length; i++) {
+      const item = items[i]!;
+      const labelHint = item.name ? stripMafileExt(item.name) : '';
+      const parsed = parseGuardInput(item.content);
+      if (!parsed) {
+        skipped++;
+        errors.push(
+          m(
+            `${item.name ?? `Запись ${i + 1}`}: некорректный maFile / shared_secret / otpauth`,
+            `${item.name ?? `Item ${i + 1}`}: invalid maFile / shared_secret / otpauth`,
+          ),
+        );
+        continue;
+      }
+
+      if (item.targetAccountId) {
+        if (item.targetAccountId.startsWith('pc:')) {
+          const pcSid = item.targetSteamId ?? item.targetAccountId.slice(3);
+          const pcLogin = (item.targetLogin ?? '').trim();
+          const pcLabel = (item.targetLabel ?? '').trim() || pcLogin || parsed.accountName || pcSid;
+          const existingSgIdx = nextGuards.findIndex(
+            (g) =>
+              (pcSid && (g.steamId === pcSid || g.guard.steamId === pcSid)) ||
+              (pcLogin && g.login.toLowerCase() === pcLogin.toLowerCase()),
+          );
+          if (existingSgIdx >= 0) {
+            const sg = nextGuards[existingSgIdx]!;
+            const built = buildStoredGuardFromParsed(parsed, {
+              existing: sg.guard,
+              login: pcLogin || sg.login,
+              steamId: pcSid || sg.steamId,
+            });
+            nextGuards[existingSgIdx] = {
+              ...sg,
+              login: pcLogin || sg.login,
+              steamId: pcSid || built.steamId || sg.steamId,
+              guard: built,
+            };
+            replaced++;
+            entryIds.push(sg.id);
+          } else {
+            const built = buildStoredGuardFromParsed(parsed, {
+              login: pcLogin || parsed.accountName || '',
+              steamId: pcSid || parsed.steamId,
+            });
+            const created: StoredStandaloneGuard = {
+              id: randomUUID(),
+              label: pcLabel,
+              login: pcLogin || parsed.accountName || labelHint || '',
+              steamId: pcSid || built.steamId,
+              note: '',
+              guard: built,
+              createdAt: Date.now() + i,
+            };
+            nextGuards.unshift(created);
+            linked++;
+            entryIds.push(created.id);
+          }
+          continue;
+        }
+
+        const accIdx = nextAccounts.findIndex((a) => a.id === item.targetAccountId);
+        if (accIdx >= 0) {
+          const acc = nextAccounts[accIdx]!;
+          const hadGuard = Boolean(acc.guard);
+          const built = buildStoredGuardFromParsed(parsed, {
+            existing: acc.guard,
+            login: acc.login,
+            steamId: acc.steamId,
+          });
+          nextAccounts[accIdx] = {
+            ...acc,
+            steamId: acc.steamId ?? built.steamId,
+            sharedSecret: built.sharedSecret,
+            guard: built,
+          };
+          if (hadGuard) replaced++;
+          else linked++;
+          entryIds.push(acc.id);
+          continue;
+        }
+        const sgIdx = nextGuards.findIndex((g) => g.id === item.targetAccountId);
+        if (sgIdx >= 0) {
+          const sg = nextGuards[sgIdx]!;
+          const built = buildStoredGuardFromParsed(parsed, {
+            existing: sg.guard,
+            login: sg.login,
+            steamId: sg.steamId,
+          });
+          nextGuards[sgIdx] = {
+            ...sg,
+            steamId: sg.steamId ?? built.steamId,
+            login: sg.login || built.accountName || sg.label,
+            guard: built,
+          };
+          replaced++;
+          entryIds.push(sg.id);
+          continue;
+        }
+      }
+
+      const mode = item.mode ?? 'auto';
+
+      if (mode !== 'standalone') {
+        const matchedIdx = nextAccounts.findIndex((a) => {
+          if (parsed.steamId && a.steamId === parsed.steamId) return true;
+          if (parsed.accountName && a.login.toLowerCase() === parsed.accountName.toLowerCase()) {
+            return true;
+          }
+          if (labelHint && /^\d{17}$/.test(labelHint) && a.steamId === labelHint) return true;
+          return false;
+        });
+
+        if (matchedIdx >= 0) {
+          const acc = nextAccounts[matchedIdx]!;
+          const sameSecret = acc.guard?.sharedSecret === parsed.sharedSecret;
+          if (!acc.guard || mode === 'replace' || sameSecret) {
+            const built = buildStoredGuardFromParsed(parsed, {
+              existing: acc.guard,
+              login: acc.login,
+              steamId: acc.steamId,
+            });
+            nextAccounts[matchedIdx] = {
+              ...acc,
+              steamId: acc.steamId ?? built.steamId,
+              sharedSecret: built.sharedSecret,
+              guard: built,
+            };
+            if (acc.guard) replaced++;
+            else linked++;
+            entryIds.push(acc.id);
+          } else {
+            skipped++;
+            errors.push(
+              m(
+                `${acc.label}: уже привязан другой maFile (выберите замену)`,
+                `${acc.label}: another maFile is already linked (choose replace)`,
+              ),
+            );
+          }
+          continue;
+        }
+      }
+
+      // Check existing standalone entry match
+      const existingSgIdx = nextGuards.findIndex((g) => {
+        if (g.guard.sharedSecret === parsed.sharedSecret) return true;
+        if (parsed.steamId && (g.steamId === parsed.steamId || g.guard.steamId === parsed.steamId)) {
+          return true;
+        }
+        if (parsed.accountName && g.login.toLowerCase() === parsed.accountName.toLowerCase()) {
+          return true;
+        }
+        return false;
+      });
+
+      if (existingSgIdx >= 0) {
+        const sg = nextGuards[existingSgIdx]!;
+        const sameSecret = sg.guard.sharedSecret === parsed.sharedSecret;
+        if (mode === 'replace' || sameSecret) {
+          const built = buildStoredGuardFromParsed(parsed, {
+            existing: sg.guard,
+            login: sg.login,
+            steamId: sg.steamId,
+          });
+          nextGuards[existingSgIdx] = {
+            ...sg,
+            steamId: built.steamId ?? sg.steamId,
+            guard: built,
+          };
+          replaced++;
+          entryIds.push(sg.id);
+        } else {
+          skipped++;
+          errors.push(
+            m(
+              `${sg.label}: standalone maFile уже существует (выберите замену)`,
+              `${sg.label}: standalone maFile already exists (choose replace)`,
+            ),
+          );
+        }
+        continue;
+      }
+
+      const fallbackName = parsed.accountName || labelHint || parsed.steamId || `guard_${i + 1}`;
+      const built = buildStoredGuardFromParsed(parsed, {
+        login: parsed.accountName || labelHint || '',
+        steamId: parsed.steamId,
+      });
+      const created: StoredStandaloneGuard = {
+        id: randomUUID(),
+        label: fallbackName,
+        login: parsed.accountName || labelHint || '',
+        steamId: built.steamId,
+        note: '',
+        guard: built,
+        createdAt: Date.now() + i,
+      };
+      nextGuards.unshift(created);
+      addedStandalone++;
+      entryIds.push(created.id);
+    }
+
+    if (linked > 0 || addedStandalone > 0 || replaced > 0) {
+      await saveData({ ...data, accounts: nextAccounts, guards: nextGuards });
+    }
+
+    return {
+      linked,
+      addedStandalone,
+      replaced,
+      skipped,
+      errors: errors.slice(0, 8),
+      entryIds,
+    };
+  },
+);
+
+export const saveGuardForEntry = withVaultWrite(
+  async (
+    entryId: string,
+    guard: StoredGuardData | null,
+    steamId?: string | null,
+    meta?: { label?: string; login?: string },
+  ): Promise<string> => {
+    const data = await loadData();
+    const accIdx = data.accounts.findIndex((a) => a.id === entryId);
+    if (accIdx >= 0) {
+      const acc = data.accounts[accIdx]!;
+      const nextAccounts = [...data.accounts];
+      nextAccounts[accIdx] = {
+        ...acc,
+        steamId: steamId ?? guard?.steamId ?? acc.steamId,
+        sharedSecret: guard?.sharedSecret ?? null,
+        guard,
+      };
+      await saveData({ ...data, accounts: nextAccounts });
+      return entryId;
+    }
+    const guards = data.guards ?? [];
+    const sgIdx = guards.findIndex((g) => g.id === entryId);
+    if (sgIdx >= 0) {
+      if (!guard) {
+        await saveData({ ...data, guards: guards.filter((g) => g.id !== entryId) });
+        return entryId;
+      }
+      const nextGuards = [...guards];
+      const sg = guards[sgIdx]!;
+      nextGuards[sgIdx] = {
+        ...sg,
+        steamId: steamId ?? guard.steamId ?? sg.steamId,
+        guard,
+      };
+      await saveData({ ...data, guards: nextGuards });
+      return entryId;
+    }
+    // Enrolling / transferring Guard directly on a local PC account (`pc:<steamId>`).
+    if (entryId.startsWith('pc:') && guard) {
+      const pcSid = steamId ?? guard.steamId ?? entryId.slice(3);
+      const pcLogin = (meta?.login ?? guard.accountName ?? '').trim();
+      const pcLabel = (meta?.label ?? '').trim() || pcLogin || pcSid;
+      const existingIdx = guards.findIndex(
+        (g) =>
+          (pcSid && (g.steamId === pcSid || g.guard.steamId === pcSid)) ||
+          (pcLogin && g.login.toLowerCase() === pcLogin.toLowerCase()),
       );
-      continue;
+      if (existingIdx >= 0) {
+        const sg = guards[existingIdx]!;
+        const nextGuards = [...guards];
+        nextGuards[existingIdx] = {
+          ...sg,
+          steamId: pcSid || sg.steamId,
+          login: pcLogin || sg.login,
+          guard,
+        };
+        await saveData({ ...data, guards: nextGuards });
+        return sg.id;
+      }
+      const created: StoredStandaloneGuard = {
+        id: randomUUID(),
+        label: pcLabel,
+        login: pcLogin,
+        steamId: pcSid || null,
+        note: '',
+        guard,
+        createdAt: Date.now(),
+      };
+      await saveData({ ...data, guards: [created, ...guards] });
+      return created.id;
     }
-    const sharedSecret = guardRaw ? parseGuardSecret(guardRaw) : null;
-    if (guardRaw && !sharedSecret) {
-      skipped++;
-      errors.push(m('Строка ' + (i + 1) + ': некорректный Steam Guard', 'Line ' + (i + 1) + ': invalid Steam Guard'));
-      continue;
+    return entryId;
+  },
+);
+
+export const saveMobileRefreshToken = withVaultWrite(
+  async (entryId: string, token: string | null): Promise<boolean> => {
+    const data = await loadData();
+    const accIdx = data.accounts.findIndex((a) => a.id === entryId);
+    if (accIdx >= 0) {
+      const acc = data.accounts[accIdx]!;
+      if (!acc.guard) return false;
+      const nextAccounts = [...data.accounts];
+      nextAccounts[accIdx] = {
+        ...acc,
+        guard: { ...acc.guard, mobileRefreshToken: token },
+      };
+      await saveData({ ...data, accounts: nextAccounts });
+      return true;
     }
-    nextAccounts.unshift({
+    const guards = data.guards ?? [];
+    const sgIdx = guards.findIndex((g) => g.id === entryId);
+    if (sgIdx >= 0) {
+      const sg = guards[sgIdx]!;
+      const nextGuards = [...guards];
+      nextGuards[sgIdx] = {
+        ...sg,
+        guard: { ...sg.guard, mobileRefreshToken: token },
+      };
+      await saveData({ ...data, guards: nextGuards });
+      return true;
+    }
+    return false;
+  },
+);
+
+export const updateStandaloneGuardMeta = withVaultWrite(
+  async (
+    id: string,
+    patch: { label?: string; note?: string },
+  ): Promise<GuardEntryView | null> => {
+    const data = await loadData();
+    const guards = data.guards ?? [];
+    const idx = guards.findIndex((g) => g.id === id);
+    if (idx < 0) return null;
+    const current = guards[idx]!;
+    const updated: StoredStandaloneGuard = {
+      ...current,
+      label: patch.label !== undefined ? patch.label.trim() || current.login || current.label : current.label,
+      note: patch.note !== undefined ? patch.note.trim() : current.note,
+    };
+    const nextGuards = [...guards];
+    nextGuards[idx] = updated;
+    await saveData({ ...data, guards: nextGuards });
+    return toGuardEntryViewFromStandalone(updated);
+  },
+);
+
+export const promoteStandaloneGuard = withVaultWrite(
+  async (
+    standaloneId: string,
+    input: { login: string; secret: string; label?: string; note?: string },
+  ): Promise<{ ok: true; account: SteamAccountView } | { ok: false; error: string }> => {
+    const data = await loadData();
+    const guards = data.guards ?? [];
+    const sg = guards.find((g) => g.id === standaloneId);
+    if (!sg) {
+      return {
+        ok: false,
+        error: m('Запись Guard не найдена', 'Guard entry not found'),
+      };
+    }
+
+    let rawLogin = (input.login ?? '').trim() || sg.login;
+    const rawSecret = (input.secret ?? '').trim();
+    const parsedFromSecret = parseSteamTokenInput(rawSecret);
+    const parsedFromLogin = !parsedFromSecret ? parseSteamTokenInput(rawLogin) : null;
+
+    let secret = rawSecret;
+    let authKind: 'token' | 'password' = 'password';
+    let steamId: string | null = sg.steamId ?? sg.guard.steamId;
+
+    if (parsedFromSecret) {
+      secret = parsedFromSecret.token;
+      authKind = 'token';
+      steamId = parsedFromSecret.steamId ?? steamId;
+      if (!rawLogin && parsedFromSecret.login) rawLogin = parsedFromSecret.login;
+    } else if (parsedFromLogin) {
+      secret = parsedFromLogin.token;
+      authKind = 'token';
+      steamId = parsedFromLogin.steamId ?? steamId;
+      rawLogin = parsedFromLogin.login ?? sg.login;
+    } else if (rawSecret) {
+      authKind = looksLikeSteamJwt(rawSecret) ? 'token' : 'password';
+    }
+
+    if (!rawLogin) {
+      return { ok: false, error: m('Укажите логин Steam', 'Enter a Steam login') };
+    }
+    if (!secret) {
+      return { ok: false, error: m('Укажите токен или пароль', 'Enter a token or password') };
+    }
+    if (authKind === 'token' && !steamId) {
+      return {
+        ok: false,
+        error: m(
+          'Токен не содержит SteamID64 — проверьте формат JWT',
+          'Token does not contain SteamID64 — check JWT format',
+        ),
+      };
+    }
+
+    const created: StoredSteamAccount = {
       id: randomUUID(),
-      label: login,
-      login,
-      steamId: null,
-      authKind: 'password',
-      secret: password,
-      sharedSecret,
-      note: '',
-      createdAt: Date.now() + i,
+      label: (input.label ?? '').trim() || sg.label || rawLogin,
+      login: rawLogin,
+      steamId,
+      authKind,
+      secret,
+      sharedSecret: sg.guard.sharedSecret,
+      guard: {
+        ...sg.guard,
+        accountName: sg.guard.accountName ?? rawLogin,
+        steamId: sg.guard.steamId ?? steamId,
+      },
+      note: (input.note ?? sg.note).trim(),
+      createdAt: Date.now(),
       lastLoginAt: null,
+    };
+
+    await saveData({
+      ...data,
+      accounts: [created, ...data.accounts],
+      guards: guards.filter((g) => g.id !== standaloneId),
     });
-    added++;
-  }
+    return { ok: true, account: toAccountView(created) };
+  },
+);
 
-  if (added > 0) {
-    await saveData({ ...data, accounts: nextAccounts });
-  }
-  return { added, skipped, errors: errors.slice(0, 5) };
-});
-
-export const deleteAccount = withVaultWrite(async (id: string): Promise<void> => {
-  const data = await loadData();
-  await saveData({ ...data, accounts: data.accounts.filter((a) => a.id !== id) });
-});
+export const deleteAccount = withVaultWrite(
+  async (id: string, opts?: { keepGuard?: boolean }): Promise<void> => {
+    const data = await loadData();
+    const target = data.accounts.find((a) => a.id === id);
+    const nextGuards = [...(data.guards ?? [])];
+    if (opts?.keepGuard && target?.guard) {
+      nextGuards.unshift({
+        id: randomUUID(),
+        label: target.label || target.login,
+        login: target.login,
+        steamId: target.steamId ?? target.guard.steamId,
+        note: target.note,
+        guard: target.guard,
+        createdAt: Date.now(),
+      });
+    }
+    await saveData({
+      ...data,
+      accounts: data.accounts.filter((a) => a.id !== id),
+      guards: nextGuards,
+    });
+  },
+);
 
 export const markLastLogin = withVaultWrite(async (id: string, steamId?: string): Promise<void> => {
   const data = await loadData();
   const next = data.accounts.map((a) =>
-    a.id === id
-      ? { ...a, lastLoginAt: Date.now(), steamId: steamId ?? a.steamId }
-      : a,
+    a.id === id ? { ...a, lastLoginAt: Date.now(), steamId: steamId ?? a.steamId } : a,
   );
   await saveData({ ...data, accounts: next });
 });
 
-export const saveAccountCheck = withVaultWrite(async (
-  checked: StoredSteamAccount,
-  result: AccountCheckResult,
-): Promise<boolean> => {
-  const data = await loadData();
-  const current = data.accounts.find((account) => account.id === checked.id);
-  if (!current || current.login.toLowerCase() !== checked.login.toLowerCase() ||
-      current.secret !== checked.secret || current.sharedSecret !== checked.sharedSecret) {
-    return false;
-  }
-  const next = data.accounts.map((account) =>
-    account.id === current.id
-      ? { ...account, steamId: result.steamId ?? account.steamId, lastCheck: result }
-      : account,
-  );
-  await saveData({ ...data, accounts: next });
-  return true;
-});
+export const saveAccountCheck = withVaultWrite(
+  async (checked: StoredSteamAccount, result: AccountCheckResult): Promise<boolean> => {
+    const data = await loadData();
+    const current = data.accounts.find((account) => account.id === checked.id);
+    if (
+      !current ||
+      current.login.toLowerCase() !== checked.login.toLowerCase() ||
+      current.secret !== checked.secret ||
+      current.sharedSecret !== checked.sharedSecret
+    ) {
+      return false;
+    }
+    const next = data.accounts.map((account) =>
+      account.id === current.id
+        ? { ...account, steamId: result.steamId ?? account.steamId, lastCheck: result }
+        : account,
+    );
+    await saveData({ ...data, accounts: next });
+    return true;
+  },
+);
 
 export const getAllStoredAccounts = async (): Promise<StoredSteamAccount[]> => {
   const data = await loadData();
@@ -435,16 +1484,15 @@ export const getPcChecks = async (): Promise<Record<string, AccountCheckResult>>
   return { ...(data.pcChecks ?? {}) };
 };
 
-export const savePcCheck = withVaultWrite(async (
-  steamId: string,
-  result: AccountCheckResult,
-): Promise<void> => {
-  const data = await loadData();
-  await saveData({
-    ...data,
-    pcChecks: { ...(data.pcChecks ?? {}), [steamId]: result },
-  });
-});
+export const savePcCheck = withVaultWrite(
+  async (steamId: string, result: AccountCheckResult): Promise<void> => {
+    const data = await loadData();
+    await saveData({
+      ...data,
+      pcChecks: { ...(data.pcChecks ?? {}), [steamId]: result },
+    });
+  },
+);
 
 export const deletePcCheck = withVaultWrite(async (steamId: string): Promise<void> => {
   const data = await loadData();
@@ -459,31 +1507,33 @@ export const getSettings = async (): Promise<AppSettings> => {
   return data.settings;
 };
 
-export const updateSettings = withVaultWrite(async (patch: Partial<AppSettings>): Promise<AppSettings> => {
-  const data = await loadData();
-  const currentPaths = Array.isArray(data.settings.steamPaths) ? data.settings.steamPaths : [];
-  let steamPaths = patch.steamPaths !== undefined ? [...patch.steamPaths] : [...currentPaths];
-  let steamPath = patch.steamPath !== undefined ? patch.steamPath : data.settings.steamPath;
+export const updateSettings = withVaultWrite(
+  async (patch: Partial<AppSettings>): Promise<AppSettings> => {
+    const data = await loadData();
+    const currentPaths = Array.isArray(data.settings.steamPaths) ? data.settings.steamPaths : [];
+    let steamPaths = patch.steamPaths !== undefined ? [...patch.steamPaths] : [...currentPaths];
+    let steamPath = patch.steamPath !== undefined ? patch.steamPath : data.settings.steamPath;
 
-  if (steamPath) {
-    steamPath = normalizeSteamDir(steamPath);
-    if (!steamPaths.some((p) => samePath(p, steamPath!))) {
-      steamPaths = [steamPath, ...steamPaths];
+    if (steamPath) {
+      steamPath = normalizeSteamDir(steamPath);
+      if (!steamPaths.some((p) => samePath(p, steamPath!))) {
+        steamPaths = [steamPath, ...steamPaths];
+      }
     }
-  }
 
-  const nextLang = normalizeLanguage(patch.language) ?? data.settings.language;
-  const next: AppSettings = {
-    ...data.settings,
-    ...patch,
-    steamPath,
-    steamPaths,
-    language: nextLang,
-  };
-  await saveData({ ...data, settings: next });
-  setMainLanguage(nextLang);
-  return next;
-});
+    const nextLang = normalizeLanguage(patch.language) ?? data.settings.language;
+    const next: AppSettings = {
+      ...data.settings,
+      ...patch,
+      steamPath,
+      steamPaths,
+      language: nextLang,
+    };
+    await saveData({ ...data, settings: next });
+    setMainLanguage(nextLang);
+    return next;
+  },
+);
 
 export const removeSavedSteamPath = withVaultWrite(async (dir: string): Promise<AppSettings> => {
   const data = await loadData();

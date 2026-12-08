@@ -3,6 +3,7 @@ import { fileURLToPath } from 'node:url';
 import type {
   AccountCheckResult,
   AppSettings,
+  BulkImportOptions,
   CheckProgressEvent,
   GuardCodeInfo,
   GuardPromptRequest,
@@ -17,13 +18,19 @@ import { BrowserWindow, app, clipboard, dialog, ipcMain } from 'electron';
 import { m } from './i18n';
 import { checkLocalPcSteamAccount, checkSteamAccount } from './steam/checker';
 import { clearSteamSession } from './steam/clear-session';
+import { registerGuardIpc } from './steam/guard-ipc';
+import { invalidateGuardSession } from './steam/guard-session';
 import { type StoredSteamAccount, loginSteamAccount } from './steam/index';
 import {
   removePcSteamAccount,
   scanPcSteamAccounts,
   switchToPcSteamAccount,
 } from './steam/local-scanner';
-import { generateSteamGuardCode } from './steam/mafile';
+import {
+  generateSteamGuardCode,
+  getCachedTimeOffsetSec,
+  getGuardEpochInfo,
+} from './steam/mafile';
 import {
   discoverSteamPaths,
   findSteamInstall,
@@ -151,19 +158,51 @@ const registerIpc = () => {
   });
 
   ipcMain.handle('accounts:list', () => listAccounts());
-  ipcMain.handle('accounts:upsert', (_e, input: SteamAccountInput) => upsertAccount(input));
-  ipcMain.handle('accounts:bulk-import', (_e, text: string) => bulkImportAccounts(text));
-  ipcMain.handle('accounts:delete', (_e, id: string) => deleteAccount(id));
+  ipcMain.handle('accounts:upsert', async (_e, input: SteamAccountInput) => {
+    const res = await upsertAccount(input);
+    if (res.ok) invalidateGuardSession(res.account.id);
+    return res;
+  });
+  ipcMain.handle('accounts:bulk-import', (_e, text: string, opts?: BulkImportOptions) =>
+    bulkImportAccounts(text, opts),
+  );
+  ipcMain.handle('accounts:delete', async (_e, id: string, opts?: { keepGuard?: boolean }) => {
+    invalidateGuardSession(id);
+    return deleteAccount(id, opts);
+  });
 
   ipcMain.handle('accounts:guard-code', async (_e, id: string): Promise<GuardCodeInfo | null> => {
     const acc = await getStoredAccount(id);
-    if (!acc?.sharedSecret) return null;
-    const nowSec = Math.floor(Date.now() / 1000);
-    const remainingSeconds = 30 - (nowSec % 30);
+    const secret = acc?.guard?.sharedSecret ?? acc?.sharedSecret;
+    if (!secret) return null;
+    const offsetSec = getCachedTimeOffsetSec();
+    const nowMs = Date.now();
+    const { remainingSeconds } = getGuardEpochInfo(nowMs, offsetSec);
     return {
-      code: generateSteamGuardCode(acc.sharedSecret),
+      code: generateSteamGuardCode(secret, nowMs, offsetSec),
       remainingSeconds,
     };
+  });
+
+  const promptGuardCode = (req: GuardPromptRequest): Promise<string | null> =>
+    new Promise<string | null>((resolve) => {
+      if (pendingGuardResolve) {
+        const prev = pendingGuardResolve;
+        pendingGuardResolve = null;
+        prev(null);
+      }
+      pendingGuardResolve = resolve;
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('steam:guard-prompt', req);
+      } else {
+        pendingGuardResolve = null;
+        resolve(null);
+      }
+    });
+
+  registerGuardIpc({
+    getWindow: () => mainWindow,
+    askGuardCode: promptGuardCode,
   });
 
   ipcMain.handle('settings:get', () => getSettings());

@@ -42,6 +42,28 @@ export const pluralAccounts = (count: number, lang: AppLanguage): string => {
   return `${count} аккаунтов`;
 };
 
+export const pluralGuards = (count: number, lang: AppLanguage): string => {
+  if (lang === 'en') {
+    return count === 1 ? '1 authenticator' : `${count} authenticators`;
+  }
+  const mod10 = count % 10;
+  const mod100 = count % 100;
+  if (mod10 === 1 && mod100 !== 11) return `${count} аутентификатор`;
+  if (mod10 >= 2 && mod10 <= 4 && (mod100 < 12 || mod100 > 14)) return `${count} аутентификатора`;
+  return `${count} аутентификаторов`;
+};
+
+export const pluralConfirmations = (count: number, lang: AppLanguage): string => {
+  if (lang === 'en') {
+    return count === 1 ? '1 pending' : `${count} pending`;
+  }
+  const mod10 = count % 10;
+  const mod100 = count % 100;
+  if (mod10 === 1 && mod100 !== 11) return `${count} ожидает`;
+  if (mod10 >= 2 && mod10 <= 4 && (mod100 < 12 || mod100 > 14)) return `${count} ожидают`;
+  return `${count} ожидают`;
+};
+
 export const getLoginStepLabel = (
   step: LoginStep,
   lang: AppLanguage,
@@ -53,6 +75,8 @@ export const getLoginStepLabel = (
       return ru ? 'Авторизация…' : 'Signing in…';
     case 'waiting-guard':
       return ru ? 'Код Guard…' : 'Guard code…';
+    case 'approving-guard':
+      return ru ? 'Подтверждение…' : 'Approving…';
     case 'killing-steam':
       return ru ? 'Закрытие Steam…' : 'Closing Steam…';
     case 'writing-vdf':

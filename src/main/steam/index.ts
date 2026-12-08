@@ -11,6 +11,36 @@ import { steam64ToSteam32 } from './steamid';
 import { parseSteamTokenInput } from './token';
 import { mergeConfigVdf, mergeLocalVdf, mergeLoginUsersVdf, writeLocalConfigVdf } from './vdf';
 
+export interface StoredGuardData {
+  sharedSecret: string;
+  identitySecret: string | null;
+  deviceId: string | null;
+  revocationCode: string | null;
+  serialNumber: string | null;
+  tokenGid: string | null;
+  secret1: string | null;
+  uri: string | null;
+  accountName: string | null;
+  steamId: string | null;
+  serverTime: number | null;
+  status: number | null;
+  /** True between AddAuthenticator and FinalizeAddAuthenticator so secrets/R-code are never lost. */
+  pendingFinalize?: boolean;
+  /** Cached refresh token (typically MobileApp) encrypted inside steamdock-vault.dat. */
+  mobileRefreshToken: string | null;
+  addedAt: number;
+}
+
+export interface StoredStandaloneGuard {
+  id: string;
+  label: string;
+  login: string;
+  steamId: string | null;
+  note: string;
+  guard: StoredGuardData;
+  createdAt: number;
+}
+
 export interface StoredSteamAccount {
   id: string;
   label: string;
@@ -19,6 +49,7 @@ export interface StoredSteamAccount {
   authKind: 'token' | 'password';
   secret: string;
   sharedSecret: string | null;
+  guard?: StoredGuardData | null;
   note: string;
   createdAt: number;
   lastLoginAt: number | null;
@@ -73,7 +104,9 @@ export const loginSteamAccount = async (opts: LoginSteamOptions): Promise<LoginR
     const res = await acquireRefreshToken({
       login: account.login,
       password: account.secret,
-      sharedSecret: account.sharedSecret,
+      sharedSecret: account.guard?.sharedSecret ?? account.sharedSecret,
+      mobileRefreshToken: account.guard?.mobileRefreshToken ?? null,
+      onApprovingGuard: () => onProgress({ accountId: account.id, step: 'approving-guard' }),
       askGuardCode: async (kind) => {
         onProgress({ accountId: account.id, step: 'waiting-guard' });
         return askGuardCode(kind);

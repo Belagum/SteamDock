@@ -1,5 +1,5 @@
 import type { AppMode } from '@shared/types';
-import { KeyRound, Monitor } from 'lucide-react';
+import { KeyRound, Monitor, Shield } from 'lucide-react';
 import { useI18n } from '../i18n';
 import { Tooltip } from './Tooltip';
 
@@ -7,8 +7,10 @@ interface ModeRailProps {
   mode: AppMode;
   vaultCount: number;
   pcCount: number;
+  guardCount: number;
   vaultBannedCount: number;
   pcBannedCount: number;
+  guardPendingCount: number;
   onChange: (mode: AppMode) => void;
 }
 
@@ -16,15 +18,17 @@ export const ModeRail = ({
   mode,
   vaultCount,
   pcCount,
+  guardCount,
   vaultBannedCount,
   pcBannedCount,
+  guardPendingCount,
   onChange,
 }: ModeRailProps) => {
   const { l } = useI18n();
-  const activeIndex = mode === 'vault' ? 0 : 1;
+  const activeIndex = mode === 'vault' ? 0 : mode === 'pc' ? 1 : 2;
 
   return (
-    <aside className="mode-rail" aria-label={l('Режим списка аккаунтов', 'Account list mode')}>
+    <aside className="mode-rail" aria-label={l('Режим приложения', 'Application mode')}>
       <div className="mode-rail-track" role="tablist" aria-orientation="vertical">
         <div
           className="mode-rail-thumb"
@@ -85,6 +89,33 @@ export const ModeRail = ({
               </span>
             </span>
             <span className="mode-rail-label">{l('На ПК', 'On PC')}</span>
+          </button>
+        </Tooltip>
+
+        <Tooltip
+          title={l('Steam Guard', 'Steam Guard')}
+          shortcut="Ctrl 3"
+          description={l(
+            'Мобильные аутентификаторы: живые коды, подтверждения трейдов и маркета, QR и push-входы, устройства и maFile.',
+            'Mobile authenticators: live codes, trade & market confirmations, QR & push sign-ins, devices, and maFile.',
+          )}
+          placement="bottom"
+          align="left"
+        >
+          <button
+            type="button"
+            role="tab"
+            aria-selected={mode === 'guard'}
+            className={`mode-rail-btn ${mode === 'guard' ? 'active' : ''}`}
+            onClick={() => onChange('guard')}
+          >
+            <span className="mode-rail-icon-wrap">
+              <Shield size={20} strokeWidth={1.85} />
+              <span className={`mode-rail-badge ${guardPendingCount > 0 ? 'has-pending' : ''}`}>
+                {guardPendingCount > 0 ? guardPendingCount : guardCount}
+              </span>
+            </span>
+            <span className="mode-rail-label">Guard</span>
           </button>
         </Tooltip>
       </div>

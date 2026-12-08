@@ -860,7 +860,7 @@ button.ban-badge:active:not(:disabled) {
 .mode-rail-track {
   position: relative;
   display: grid;
-  grid-template-rows: repeat(2, 74px);
+  grid-template-rows: repeat(3, 74px);
   border-radius: 12px;
   padding: 3px;
   background: rgba(255, 255, 255, 0.022);
@@ -978,6 +978,11 @@ button.ban-badge:active:not(:disabled) {
 .mode-rail-badge.has-ban {
   background: var(--danger) !important;
   color: #18060a !important;
+}
+
+.mode-rail-badge.has-pending {
+  background: var(--amber) !important;
+  color: #181103 !important;
 }
 
 .mode-rail-label {

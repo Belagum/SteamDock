@@ -1,5 +1,6 @@
-import type { GuardCodeInfo, LoginStep, SteamAccountView } from '@shared/types';
+import type { LoginStep, SteamAccountView } from '@shared/types';
 import {
+  Bell,
   Check,
   Copy,
   KeyRound,
@@ -12,7 +13,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import { useEffect, useMemo, useState } from 'react';
+import { useMemo, useState } from 'react';
 import { getLoginStepLabel, useI18n } from '../i18n';
 import { BanBadge } from './BanBadge';
 import { Tooltip } from './Tooltip';
@@ -52,12 +53,16 @@ interface AccountRowProps {
   isSelected: boolean;
   isDeleting: boolean;
   isChecking: boolean;
+  guardCode: string | null;
+  guardRemainingSeconds: number;
+  pendingConfirmations: number;
   loginStep: LoginStep | null;
   anyBusy: boolean;
   onSelect: () => void;
   onLogin: (account: SteamAccountView) => void;
   onCancelLogin: () => void;
   onCheck: (account: SteamAccountView) => void;
+  onOpenGuard: (account: SteamAccountView) => void;
   onEdit: (account: SteamAccountView) => void;
   onDelete: (account: SteamAccountView) => void;
   onCopyLogin: (login: string) => void;
@@ -71,46 +76,30 @@ export const AccountRow = ({
   isSelected,
   isDeleting,
   isChecking,
+  guardCode,
+  guardRemainingSeconds,
+  pendingConfirmations,
   loginStep,
   anyBusy,
   onSelect,
   onLogin,
   onCancelLogin,
   onCheck,
+  onOpenGuard,
   onEdit,
   onDelete,
   onCopyLogin,
   onContextMenu,
 }: AccountRowProps) => {
   const { lang, l } = useI18n();
-  const [guard, setGuard] = useState<GuardCodeInfo | null>(null);
   const [copiedGuard, setCopiedGuard] = useState(false);
 
   const avatarStyle = useMemo(() => avatarStyleFor(account.login), [account.login]);
   const initials = useMemo(() => initialsFor(account.label, account.login), [account.label, account.login]);
 
-  useEffect(() => {
-    if (!account.hasGuard) {
-      setGuard(null);
-      return;
-    }
-    let alive = true;
-    const refresh = () => {
-      void window.steamDock.accounts.guardCode(account.id).then((res) => {
-        if (alive) setGuard(res);
-      });
-    };
-    refresh();
-    const timer = setInterval(refresh, 1000);
-    return () => {
-      alive = false;
-      clearInterval(timer);
-    };
-  }, [account.id, account.hasGuard]);
-
   const copyGuard = () => {
-    if (!guard) return;
-    void window.steamDock.copyText(guard.code);
+    if (!guardCode) return;
+    void window.steamDock.copyText(guardCode);
     setCopiedGuard(true);
     setTimeout(() => setCopiedGuard(false), 1400);
   };
@@ -182,7 +171,27 @@ export const AccountRow = ({
           disabled={anyBusy || isChecking}
         />
 
-        {guard && (
+        {pendingConfirmations > 0 && (
+          <Tooltip
+            title={l('Ожидающие подтверждения', 'Pending confirmations')}
+            description={l(
+              'Нажмите, чтобы открыть подтверждения этого аккаунта в разделе Guard.',
+              'Click to open this account’s confirmations in Guard.',
+            )}
+            placement="top"
+          >
+            <button
+              type="button"
+              className="guard-pending-chip"
+              onClick={() => onOpenGuard(account)}
+            >
+              <Bell size={11} />
+              <span>{pendingConfirmations}</span>
+            </button>
+          </Tooltip>
+        )}
+
+        {account.hasGuard && guardCode && (
           <Tooltip
             title={l('Код Steam Guard', 'Steam Guard code')}
             description={l(
@@ -200,13 +209,13 @@ export const AccountRow = ({
               ) : (
                 <>
                   <Shield size={11.5} style={{ color: 'var(--text-muted)' }} />
-                  <span key={guard.code} className="guard-code">{guard.code}</span>
-                  <span className="guard-timer">{guard.remainingSeconds}s</span>
+                  <span key={guardCode} className="guard-code">{guardCode}</span>
+                  <span className="guard-timer">{guardRemainingSeconds}s</span>
                 </>
               )}
               <span
-                className={`guard-bar ${guard.remainingSeconds <= 6 ? 'low' : ''}`}
-                style={{ width: `${Math.round((guard.remainingSeconds / 30) * 100)}%` }}
+                className={`guard-bar ${guardRemainingSeconds <= 6 ? 'low' : ''}`}
+                style={{ width: `${Math.round((guardRemainingSeconds / 30) * 100)}%` }}
               />
             </button>
           </Tooltip>

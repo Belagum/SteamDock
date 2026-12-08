@@ -1,16 +1,24 @@
-import { parseMafile } from './mafile';
+import type { TokenPlatform } from '@shared/types';
 
 // Matches any 3-segment JWT (base64url) regardless of JSON whitespace in header
 // (Steam's header `{ "typ": "JWT", "alg": "EdDSA" }` starts with `eyAidHlwIjog`, not `eyJ`).
 const JWT_RE = /[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}/g;
 const STEAM_JWT_PREFIX = 'eyAidHlwIjog';
 const STEAMID64_RE = /^\d{17}$/;
-const BASE64_RE = /^[A-Za-z0-9+/]+={0,2}$/;
 
 export interface ParsedSteamToken {
   token: string;
   steamId: string | null;
   login: string | null;
+}
+
+export interface InspectedSteamJwt {
+  steamId: string | null;
+  aud: string[];
+  /** Expiration unix timestamp in milliseconds, if present. */
+  expMs: number | null;
+  isRefresh: boolean;
+  platform: TokenPlatform;
 }
 
 const decodeBase64UrlJson = (segment: string): Record<string, unknown> | null => {
@@ -30,6 +38,37 @@ export const extractSteamIdFromJwt = (jwt: string): string | null => {
   const payload = decodeBase64UrlJson(parts[1]);
   const sub = typeof payload?.sub === 'string' ? payload.sub.trim() : '';
   return STEAMID64_RE.test(sub) ? sub : null;
+};
+
+export const inspectSteamJwt = (jwt: string): InspectedSteamJwt | null => {
+  const trimmed = jwt.trim();
+  const parts = trimmed.split('.');
+  if (parts.length !== 3 || !parts[0] || !parts[1]) return null;
+  const header = decodeBase64UrlJson(parts[0]);
+  if (!header || (typeof header.typ !== 'string' && typeof header.alg !== 'string')) return null;
+  const payload = decodeBase64UrlJson(parts[1]);
+  if (!payload) return null;
+
+  const sub = typeof payload.sub === 'string' ? payload.sub.trim() : '';
+  const steamId = STEAMID64_RE.test(sub) ? sub : null;
+
+  const rawAud = payload.aud;
+  const aud = Array.isArray(rawAud)
+    ? rawAud.filter((v): v is string => typeof v === 'string').map((v) => v.toLowerCase())
+    : typeof rawAud === 'string'
+      ? [rawAud.toLowerCase()]
+      : [];
+
+  const expMs =
+    typeof payload.exp === 'number' && Number.isFinite(payload.exp) ? payload.exp * 1000 : null;
+  const isRefresh = aud.includes('derive');
+
+  let platform: TokenPlatform = 'unknown';
+  if (aud.includes('mobile')) platform = 'mobile';
+  else if (aud.includes('client')) platform = 'client';
+  else if (aud.includes('web')) platform = 'web';
+
+  return { steamId, aud, expMs, isRefresh, platform };
 };
 
 const isValidJwtHeader = (jwt: string): boolean => {
@@ -77,26 +116,4 @@ export const parseSteamTokenInput = (raw: string): ParsedSteamToken | null => {
     steamId: best.steamId,
     login,
   };
-};
-
-export const parseGuardSecret = (raw: string): string | null => {
-  const trimmed = raw.trim();
-  if (!trimmed) return null;
-
-  const mafile = parseMafile(trimmed);
-  if (mafile.sharedSecret) {
-    const s = mafile.sharedSecret.trim();
-    if (BASE64_RE.test(s)) {
-      const len = Buffer.from(s, 'base64').length;
-      if (len >= 16 && len <= 64) return s;
-    }
-  }
-
-  const bare = trimmed.replace(/\s+/g, '');
-  if (BASE64_RE.test(bare)) {
-    const len = Buffer.from(bare, 'base64').length;
-    if (len >= 16 && len <= 64) return bare;
-  }
-
-  return null;
 };

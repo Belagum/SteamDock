@@ -81,7 +81,273 @@ export interface PcSteamAccountView {
   lastCheck: AccountCheckResult | null;
 }
 
-export type AppMode = 'vault' | 'pc';
+export type AppMode = 'vault' | 'pc' | 'guard';
+
+export type TokenPlatform = 'client' | 'mobile' | 'web' | 'unknown';
+
+export interface GuardCapabilities {
+  hasTotp: boolean;
+  hasConfirmations: boolean;
+  hasRevocationCode: boolean;
+  hasMobileSession: boolean;
+  hasWebSession: boolean;
+  pendingFinalize: boolean;
+}
+
+export type GuardEntrySource = 'account' | 'standalone';
+
+/** Safe authenticator view sent to the renderer (raw secrets never leave main). */
+export interface GuardEntryView {
+  id: string;
+  source: GuardEntrySource;
+  accountId: string | null;
+  label: string;
+  login: string;
+  steamId: string | null;
+  note: string;
+  authKind: SteamAuthKind | null;
+  tokenPlatform: TokenPlatform | null;
+  onPc: boolean;
+  pcLogin: string | null;
+  pcSteamId: string | null;
+  hasPcSession: boolean;
+  deviceId: string | null;
+  tokenGid: string | null;
+  serialNumber: string | null;
+  hasUri: boolean;
+  capabilities: GuardCapabilities;
+  createdAt: number;
+  addedAt: number;
+}
+
+export interface GuardCodesSnapshot {
+  codes: Record<string, string>;
+  remainingSeconds: number;
+  epochSlot: number;
+  timeOffsetSec: number;
+  timeSyncedAt: number | null;
+}
+
+export interface SteamTimeSyncInfo {
+  offsetSec: number;
+  syncedAt: number | null;
+  ok: boolean;
+  error?: string;
+}
+
+export interface GuardPreviewInfo {
+  valid: boolean;
+  format: 'mafile' | 'shared_secret' | 'otpauth' | null;
+  accountName: string | null;
+  steamId: string | null;
+  hasTotp: boolean;
+  hasConfirmations: boolean;
+  hasRevocationCode: boolean;
+  hasSessionToken: boolean;
+  sessionTokenPlatform: TokenPlatform | null;
+}
+
+export interface PickedMafileItem {
+  name: string;
+  content: string;
+  preview: GuardPreviewInfo;
+}
+
+export interface MafileImportRequestItem {
+  name?: string;
+  content: string;
+  targetAccountId?: string;
+  /** Optional metadata when linking directly to a local PC Steam account (`pc:<steamId>`). */
+  targetLogin?: string;
+  targetSteamId?: string;
+  targetLabel?: string;
+  mode?: 'auto' | 'standalone' | 'replace';
+}
+
+export interface MafileImportResult {
+  linked: number;
+  addedStandalone: number;
+  replaced: number;
+  skipped: number;
+  errors: string[];
+  entryIds: string[];
+}
+
+export type ConfirmationKind =
+  | 'trade'
+  | 'market'
+  | 'api_key'
+  | 'phone'
+  | 'recovery'
+  | 'family'
+  | 'account'
+  | 'other';
+
+export interface SteamConfirmationView {
+  id: string;
+  nonce: string;
+  creatorId: string;
+  type: number;
+  kind: ConfirmationKind;
+  typeName: string;
+  headline: string;
+  summary: string[];
+  icon: string | null;
+  creationTime: number;
+  acceptLabel: string;
+  cancelLabel: string;
+  multi: boolean;
+  entryId: string;
+  entryLabel: string;
+}
+
+export interface ConfirmationItemView {
+  name: string;
+  icon: string | null;
+  rarityColor: string | null;
+  amount?: string;
+}
+
+export interface ConfirmationDetailsView {
+  id: string;
+  kind: 'trade' | 'market' | 'generic';
+  partnerName?: string;
+  partnerAvatar?: string | null;
+  tradeMessage?: string;
+  tradeWarning?: string;
+  giveItems: ConfirmationItemView[];
+  receiveItems: ConfirmationItemView[];
+  itemName?: string;
+  itemGame?: string;
+  itemIcon?: string | null;
+  buyerPays?: string;
+  youReceive?: string;
+  lines: string[];
+}
+
+export interface PendingLoginApprovalView {
+  clientId: string;
+  version: number;
+  ip: string;
+  city: string;
+  state: string;
+  country: string;
+  platformType: TokenPlatform;
+  deviceFriendlyName: string;
+  loginHistory: 'new' | 'seen' | 'unknown';
+  locationMismatch: boolean;
+  highUsageLogin: boolean;
+  requestedPersistence: 'persistent' | 'ephemeral';
+  entryId: string;
+  entryLabel: string;
+}
+
+export type GuardFetchErrorCode =
+  | 'NO_GUARD'
+  | 'NO_IDENTITY_SECRET'
+  | 'NO_SESSION'
+  | 'NEEDS_MOBILE_SESSION'
+  | 'TOKEN_EXPIRED'
+  | 'RATE_LIMITED'
+  | 'BAD_CREDENTIALS'
+  | 'STEAM_ERROR';
+
+export interface GuardFetchError {
+  code: GuardFetchErrorCode;
+  message: string;
+}
+
+export interface GuardEntryConfirmationsResult {
+  entryId: string;
+  entryLabel: string;
+  confirmations: SteamConfirmationView[];
+  confirmationsError: GuardFetchError | null;
+  loginApprovals: PendingLoginApprovalView[];
+  loginApprovalsError: GuardFetchError | null;
+  fetchedAt: number;
+}
+
+export interface GuardRefreshProgressEvent {
+  entryId: string;
+  completed: number;
+  total: number;
+  result?: GuardEntryConfirmationsResult;
+}
+
+export interface DeviceSeenEvent {
+  time: number | null;
+  ip: string | null;
+  country: string | null;
+  state: string | null;
+  city: string | null;
+}
+
+export interface AuthorizedDeviceView {
+  tokenId: string;
+  description: string;
+  platformType: TokenPlatform;
+  osType: number;
+  osPlatform: number;
+  loggedIn: boolean;
+  isCurrent: boolean;
+  timeUpdated: number | null;
+  firstSeen: DeviceSeenEvent | null;
+  lastSeen: DeviceSeenEvent | null;
+}
+
+export interface TwoFactorStatusView {
+  state: number;
+  inactivationReason: number;
+  authenticatorType: number;
+  authenticatorAllowed: boolean;
+  steamguardScheme: number;
+  tokenGid: string | null;
+  emailValidated: boolean;
+  deviceIdentifier: string | null;
+  timeCreated: number | null;
+  revocationAttemptsRemaining: number | null;
+  classifiedAgent: string | null;
+  timeTransferred: number | null;
+  version: number | null;
+}
+
+export interface AddAuthenticatorStartResult {
+  ok: boolean;
+  error?: string;
+  errorCode?: GuardFetchErrorCode;
+  statusCode?: number;
+  revocationCode?: string | null;
+  phoneNumberHint?: string | null;
+  accountName?: string | null;
+  steamId?: string | null;
+  entryId?: string;
+}
+
+export interface RemoveAuthenticatorResult {
+  ok: boolean;
+  error?: string;
+  errorCode?: GuardFetchErrorCode;
+  revocationAttemptsRemaining?: number | null;
+}
+
+export interface TransferChallengeResult {
+  ok: boolean;
+  error?: string;
+  errorCode?: GuardFetchErrorCode;
+  revocationCode?: string | null;
+  steamId?: string | null;
+  entryId?: string;
+}
+
+export interface BulkImportMafileInput {
+  name: string;
+  content: string;
+}
+
+export interface BulkImportOptions {
+  mafiles?: BulkImportMafileInput[];
+  importUnmatchedAsStandalone?: boolean;
+}
 
 export interface CheckProgressEvent {
   scope: AppMode;
@@ -101,7 +367,9 @@ export interface SteamAccountView {
   login: string;
   steamId: string | null;
   authKind: SteamAuthKind;
+  tokenPlatform: TokenPlatform | null;
   hasGuard: boolean;
+  guardCapabilities: GuardCapabilities | null;
   note: string;
   createdAt: number;
   lastLoginAt: number | null;
@@ -114,15 +382,19 @@ export interface SteamAccountInput {
   login: string;
   /** Either a Steam refresh token (JWT) or a plain password. Blank on edit preserves existing secret. */
   secret: string;
-  /** Optional maFile JSON or bare shared_secret. */
+  /** Optional maFile JSON, otpauth:// URI, or bare shared_secret. */
   guard?: string;
   clearGuard?: boolean;
+  /** Explicitly link an existing standalone Guard entry (pass null to skip auto-linking). */
+  linkStandaloneGuardId?: string | null;
   note?: string;
 }
 
 export interface BulkImportResult {
   added: number;
   skipped: number;
+  linkedMafiles?: number;
+  addedStandalone?: number;
   errors: string[];
 }
 
@@ -137,6 +409,7 @@ export interface AppSettings {
 export type LoginStep =
   | 'acquiring-token'
   | 'waiting-guard'
+  | 'approving-guard'
   | 'killing-steam'
   | 'writing-vdf'
   | 'encrypting-token'

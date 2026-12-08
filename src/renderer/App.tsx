@@ -8,6 +8,8 @@ import type {
   AccountCheckResult,
   AppMode,
   AppSettings,
+  GuardEntryConfirmationsResult,
+  GuardEntryView,
   GuardPromptRequest,
   LoginStep,
   PcSteamAccountView,
@@ -39,13 +41,15 @@ import { AddAccountModal } from './components/AddAccountModal';
 import { hasActiveBanOrCooldown, isCompleteCs2Check, isCs2Banned, isInvalidCheck } from './components/BanBadge';
 import { ContextMenu, type ContextMenuEntry } from './components/ContextMenu';
 import { GuardCodePrompt } from './components/GuardCodePrompt';
+import { GuardView } from './components/guard/GuardView';
+import { useGuardClock } from './components/guard/useGuardClock';
 import { ModeRail } from './components/ModeRail';
 import { PcAccountRow } from './components/PcAccountRow';
 import { SettingsModal } from './components/SettingsModal';
 import { SteamPathPopover } from './components/SteamPathPopover';
 import { TitleBar } from './components/TitleBar';
 import { Tooltip } from './components/Tooltip';
-import { I18nProvider, pluralAccounts } from './i18n';
+import { I18nProvider, pluralAccounts, pluralConfirmations, pluralGuards } from './i18n';
 
 type FilterKind = 'all' | 'token' | 'password';
 
@@ -70,7 +74,20 @@ export const App = () => {
   const [mode, setMode] = useState<AppMode>('vault');
   const [accounts, setAccounts] = useState<SteamAccountView[]>([]);
   const [pcAccounts, setPcAccounts] = useState<PcSteamAccountView[]>([]);
+  const [guardEntries, setGuardEntries] = useState<GuardEntryView[]>([]);
+  const [guardResults, setGuardResults] = useState<Record<string, GuardEntryConfirmationsResult>>(
+    {},
+  );
+  const [guardRefresh, setGuardRefresh] = useState<{ completed: number; total: number } | null>(
+    null,
+  );
+  const [guardFocusId, setGuardFocusId] = useState<string | null>(null);
+  const [guardImportSeq, setGuardImportSeq] = useState(0);
+  const [guardModalOpen, setGuardModalOpen] = useState(false);
+  const [confirmDeleteVault, setConfirmDeleteVault] = useState<SteamAccountView | null>(null);
   const [scanningPc, setScanningPc] = useState(false);
+
+  const guardClock = useGuardClock(guardEntries.length);
 
   const [settings, setSettings] = useState<AppSettings>(() => ({
     steamPath: null,
@@ -124,6 +141,7 @@ export const App = () => {
   >(null);
 
   const searchRef = useRef<HTMLInputElement | null>(null);
+  const guardSearchRef = useRef<HTMLInputElement | null>(null);
   const searchPulseTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const contextMenuSeq = useRef(0);
   const toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -131,6 +149,14 @@ export const App = () => {
 
   const focusSearchWithAnimation = useCallback(() => {
     setContextMenu(null);
+    if (mode === 'guard') {
+      const gInput = guardSearchRef.current;
+      if (gInput) {
+        gInput.focus();
+        if (gInput.value) gInput.select();
+      }
+      return;
+    }
     const input = searchRef.current;
     if (!input) return;
     input.focus();
@@ -139,7 +165,7 @@ export const App = () => {
     setSearchPulsing(true);
     if (searchPulseTimer.current) clearTimeout(searchPulseTimer.current);
     searchPulseTimer.current = setTimeout(() => setSearchPulsing(false), 540);
-  }, []);
+  }, [mode]);
 
   const showToast = useCallback((kind: 'ok' | 'err', text: string) => {
     if (toastTimer.current) clearTimeout(toastTimer.current);
@@ -148,14 +174,16 @@ export const App = () => {
   }, []);
 
   const refreshAll = useCallback(async () => {
-    const [list, pcList, cfg, status] = await Promise.all([
+    const [list, pcList, gList, cfg, status] = await Promise.all([
       window.steamDock.accounts.list(),
       window.steamDock.pc.list(),
+      window.steamDock.guard.list(),
       window.steamDock.settings.get(),
       window.steamDock.steam.status(),
     ]);
     setAccounts(list);
     setPcAccounts(pcList);
+    setGuardEntries(gList);
     setSettings(cfg);
     setSteamStatus(status);
     setLoadError(null);
@@ -254,10 +282,18 @@ export const App = () => {
         }
       }
     });
+    const offGuardRefresh = window.steamDock.guard.onRefreshProgress((evt) => {
+      setGuardRefresh({ completed: evt.completed, total: evt.total });
+      if (evt.result) {
+        const result = evt.result;
+        setGuardResults((prev) => ({ ...prev, [evt.entryId]: result }));
+      }
+    });
     return () => {
       offProgress();
       offGuard();
       offCheck();
+      offGuardRefresh();
     };
   }, []);
 
@@ -277,8 +313,104 @@ export const App = () => {
     () => pcAccounts.filter((p) => isInvalidCheck(p.lastCheck)).length,
     [pcAccounts],
   );
-  const activeBannedCount = mode === 'vault' ? vaultBannedCount : pcBannedCount;
-  const activeInvalidCount = mode === 'vault' ? vaultInvalidCount : pcInvalidCount;
+  const activeBannedCount = mode === 'vault' ? vaultBannedCount : mode === 'pc' ? pcBannedCount : 0;
+  const activeInvalidCount = mode === 'vault' ? vaultInvalidCount : mode === 'pc' ? pcInvalidCount : 0;
+
+  const standaloneGuards = useMemo(
+    () => guardEntries.filter((e) => e.source === 'standalone'),
+    [guardEntries],
+  );
+
+  const guardPendingById = useMemo(() => {
+    const out: Record<string, number> = {};
+    for (const e of guardEntries) {
+      const r = guardResults[e.id];
+      if (!r) continue;
+      const n = r.confirmations.length + r.loginApprovals.length;
+      if (n > 0) out[e.id] = n;
+    }
+    return out;
+  }, [guardEntries, guardResults]);
+
+  const guardTotalPending = useMemo(
+    () => Object.values(guardPendingById).reduce((a, b) => a + b, 0),
+    [guardPendingById],
+  );
+
+  const handleUpdateGuardResult = useCallback(
+    (entryId: string, res: GuardEntryConfirmationsResult) => {
+      setGuardResults((prev) => ({ ...prev, [entryId]: res }));
+    },
+    [],
+  );
+
+  const handleRemoveGuardConfirmations = useCallback((entryId: string, ids: string[]) => {
+    const drop = new Set(ids);
+    setGuardResults((prev) => {
+      const cur = prev[entryId];
+      if (!cur) return prev;
+      return {
+        ...prev,
+        [entryId]: {
+          ...cur,
+          confirmations: cur.confirmations.filter((c) => !drop.has(c.id)),
+        },
+      };
+    });
+  }, []);
+
+  const handleRemoveGuardLogin = useCallback((entryId: string, clientId: string) => {
+    setGuardResults((prev) => {
+      const cur = prev[entryId];
+      if (!cur) return prev;
+      return {
+        ...prev,
+        [entryId]: {
+          ...cur,
+          loginApprovals: cur.loginApprovals.filter((r) => r.clientId !== clientId),
+        },
+      };
+    });
+  }, []);
+
+  const handleGuardRefreshAll = useCallback(async () => {
+    if (guardRefresh || guardEntries.length === 0) return;
+    setGuardRefresh({ completed: 0, total: guardEntries.length });
+    try {
+      const res = await window.steamDock.guard.fetchAllConfirmations();
+      let totalFound = 0;
+      const nextPatch: Record<string, GuardEntryConfirmationsResult> = {};
+      for (const item of res.results) {
+        nextPatch[item.entryId] = item;
+        totalFound += item.confirmations.length + item.loginApprovals.length;
+      }
+      setGuardResults((prev) => ({ ...prev, ...nextPatch }));
+      if (res.canceled) {
+        showToast('ok', l('Обновление подтверждений остановлено', 'Confirmation refresh stopped'));
+      } else if (totalFound > 0) {
+        showToast(
+          'ok',
+          l(`Найдено подтверждений: ${totalFound}`, `Found ${totalFound} pending confirmations`),
+        );
+      } else {
+        showToast('ok', l('Ожидающих подтверждений нет', 'No pending confirmations'));
+      }
+    } catch (err) {
+      showToast('err', err instanceof Error ? err.message : String(err));
+    } finally {
+      setGuardRefresh(null);
+    }
+  }, [guardEntries.length, guardRefresh, l, showToast]);
+
+  const handleCancelGuardRefresh = useCallback(() => {
+    void window.steamDock.guard.cancelRefresh();
+  }, []);
+
+  const openAccountInGuard = useCallback((accountId: string) => {
+    setContextMenu(null);
+    setGuardFocusId(accountId);
+    setMode('guard');
+  }, []);
 
   useEffect(() => {
     if (activeBannedCount === 0 && onlyBanned) setOnlyBanned(false);
@@ -332,7 +464,8 @@ export const App = () => {
     });
   }, [pcAccounts, search, onlyBanned, onlyInvalid]);
 
-  const currentListLen = mode === 'vault' ? filteredVault.length : filteredPc.length;
+  const currentListLen =
+    mode === 'vault' ? filteredVault.length : mode === 'pc' ? filteredPc.length : 0;
 
   useEffect(() => {
     if (selectedIndex >= currentListLen) {
@@ -395,7 +528,12 @@ export const App = () => {
 
   // Global keyboard shortcuts (layout-independent via KeyboardEvent.code)
   const modalOpen =
-    addModal.open || settingsOpen || guardPrompt !== null || confirmRemovePc !== null;
+    addModal.open ||
+    settingsOpen ||
+    guardPrompt !== null ||
+    confirmRemovePc !== null ||
+    confirmDeleteVault !== null ||
+    guardModalOpen;
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const mod = (e.ctrlKey || e.metaKey) && !e.altKey;
@@ -408,8 +546,12 @@ export const App = () => {
       if (mod && e.code === 'KeyN') {
         e.preventDefault();
         setContextMenu(null);
-        setEditing(null);
-        setAddModal({ open: true, tab: 'token' });
+        if (mode === 'guard') {
+          setGuardImportSeq((s) => s + 1);
+        } else {
+          setEditing(null);
+          setAddModal({ open: true, tab: 'token' });
+        }
         return;
       }
       if (mod && (e.code === 'Digit1' || e.code === 'Numpad1')) {
@@ -422,7 +564,12 @@ export const App = () => {
         switchMode('pc');
         return;
       }
-      if (modalOpen || contextMenu !== null || currentListLen === 0) return;
+      if (mod && (e.code === 'Digit3' || e.code === 'Numpad3')) {
+        e.preventDefault();
+        switchMode('guard');
+        return;
+      }
+      if (mode === 'guard' || modalOpen || contextMenu !== null || currentListLen === 0) return;
 
       if (e.key === 'ArrowDown') {
         e.preventDefault();
@@ -631,12 +778,14 @@ export const App = () => {
     void window.steamDock.steam.cancelCheck();
   };
 
-  const handleDeleteVault = async (account: SteamAccountView) => {
+  const executeDeleteVault = async (account: SteamAccountView, keepGuard: boolean) => {
+    setConfirmDeleteVault(null);
     setDeletingIds((prev) => new Set(prev).add(account.id));
     try {
       await new Promise((r) => setTimeout(r, 195));
-      await window.steamDock.accounts.delete(account.id);
+      await window.steamDock.accounts.delete(account.id, { keepGuard });
       await refreshAll();
+      void guardClock.refreshCodes();
     } catch (err) {
       showToast('err', err instanceof Error ? err.message : l('Не удалось удалить аккаунт', 'Could not delete the account'));
       return;
@@ -647,7 +796,20 @@ export const App = () => {
         return next;
       });
     }
-    showToast('ok', l(`Удалён: ${account.label}`, `Deleted: ${account.label}`));
+    showToast(
+      'ok',
+      keepGuard
+        ? l(`Аккаунт удалён, maFile оставлен в Guard: ${account.label}`, `Account deleted, maFile kept in Guard: ${account.label}`)
+        : l(`Удалён: ${account.label}`, `Deleted: ${account.label}`),
+    );
+  };
+
+  const handleDeleteVault = (account: SteamAccountView) => {
+    if (account.hasGuard) {
+      setConfirmDeleteVault(account);
+      return;
+    }
+    void executeDeleteVault(account, false);
   };
 
   const executeRemovePc = async () => {
@@ -764,18 +926,23 @@ export const App = () => {
     return tok && pwd;
   }, [accounts]);
 
-  const activeCount = mode === 'vault' ? accounts.length : pcAccounts.length;
+  const activeCount = mode === 'vault' ? accounts.length : mode === 'pc' ? pcAccounts.length : guardEntries.length;
 
   return (
     <I18nProvider lang={lang}>
     <div className="app-shell">
       <TitleBar
         mode={mode}
-        showCheckAll={activeCount > 0}
+        showCheckAll={mode !== 'guard' && activeCount > 0}
         bulkCheck={bulkCheck}
         checkDisabled={loggingInId !== null}
         onCheckAll={() => void handleCheckAll()}
         onCancelCheck={handleCancelCheck}
+        guardRefresh={guardRefresh}
+        showGuardRefresh={guardEntries.length > 0}
+        onGuardRefreshAll={() => void handleGuardRefreshAll()}
+        onCancelGuardRefresh={handleCancelGuardRefresh}
+        onImportGuard={() => setGuardImportSeq((s) => s + 1)}
         onAdd={() => {
           setEditing(null);
           setAddModal({ open: true, tab: 'token' });
@@ -788,12 +955,14 @@ export const App = () => {
           mode={mode}
           vaultCount={accounts.length}
           pcCount={pcAccounts.length}
+          guardCount={guardEntries.length}
           vaultBannedCount={vaultBannedCount}
           pcBannedCount={pcBannedCount}
+          guardPendingCount={guardTotalPending}
           onChange={switchMode}
         />
 
-        <main key={mode} className="main-content mode-pane-anim">
+        <main key={mode} className={`main-content mode-pane-anim ${mode === 'guard' ? 'is-guard' : ''}`}>
           {loadError ? (
             <div className="empty-state" role="alert">
               <AlertCircle size={24} aria-hidden="true" />
@@ -803,6 +972,29 @@ export const App = () => {
                 {l('Повторить', 'Retry')}
               </button>
             </div>
+          ) : mode === 'guard' ? (
+            <GuardView
+              accounts={accounts}
+              pcAccounts={pcAccounts}
+              entries={guardEntries}
+              clock={guardClock}
+              resultsMap={guardResults}
+              onUpdateResult={handleUpdateGuardResult}
+              onRemoveConfirmationLocal={handleRemoveGuardConfirmations}
+              onRemoveLoginLocal={handleRemoveGuardLogin}
+              refreshingAll={guardRefresh}
+              onRefreshAll={() => void handleGuardRefreshAll()}
+              initialFocusEntryId={guardFocusId}
+              onConsumedFocus={() => setGuardFocusId(null)}
+              importTriggerSeq={guardImportSeq}
+              searchRef={guardSearchRef}
+              onReloadVault={refreshAll}
+              onLaunchAccount={(acc) => void handleLoginVault(acc)}
+              onLaunchPcAccount={(acc) => void handleLoginPc(acc)}
+              launchBusy={loggingInId !== null}
+              onToast={showToast}
+              onModalStateChange={setGuardModalOpen}
+            />
           ) : mode === 'vault' ? (
             accounts.length === 0 ? (
               <div className="empty-state">
@@ -1059,17 +1251,21 @@ export const App = () => {
                         isSelected={idx === selectedIndex}
                         isDeleting={deletingIds.has(acc.id)}
                         isChecking={checkingIds.has(acc.id)}
+                        guardCode={guardClock.codes[acc.id] ?? null}
+                        guardRemainingSeconds={guardClock.remainingSeconds}
+                        pendingConfirmations={guardPendingById[acc.id] ?? 0}
                         loginStep={loggingInId === acc.id ? loginStep : null}
                         anyBusy={loggingInId !== null}
                         onSelect={() => setSelectedIndex(idx)}
                         onLogin={(a) => void handleLoginVault(a)}
                         onCancelLogin={handleCancelLogin}
                         onCheck={(a) => void handleCheckVaultOne(a)}
+                        onOpenGuard={(a) => openAccountInGuard(a.id)}
                         onEdit={(a) => {
                           setEditing(a);
                           setAddModal({ open: true, tab: a.authKind });
                         }}
-                        onDelete={(a) => void handleDeleteVault(a)}
+                        onDelete={(a) => handleDeleteVault(a)}
                         onCopyLogin={handleCopyLogin}
                         onContextMenu={(e, a) => {
                           setContextMenu({
@@ -1334,10 +1530,14 @@ export const App = () => {
           <span className="status-count">
             {mode === 'vault'
               ? pluralAccounts(accounts.length, lang)
-              : l(
-                  `На ПК: ${pluralAccounts(pcAccounts.length, lang)}`,
-                  `On PC: ${pluralAccounts(pcAccounts.length, lang)}`,
-                )}
+              : mode === 'pc'
+                ? l(
+                    `На ПК: ${pluralAccounts(pcAccounts.length, lang)}`,
+                    `On PC: ${pluralAccounts(pcAccounts.length, lang)}`,
+                  )
+                : guardTotalPending > 0
+                  ? `${pluralGuards(guardEntries.length, lang)} · ${pluralConfirmations(guardTotalPending, lang)}`
+                  : pluralGuards(guardEntries.length, lang)}
           </span>
         </div>
       </footer>
@@ -1347,6 +1547,7 @@ export const App = () => {
           initialTab={addModal.tab}
           initialLogin={addModal.initialLogin}
           editing={editing}
+          standaloneGuards={standaloneGuards}
           onClose={() => {
             setAddModal((s) => ({ ...s, open: false, initialLogin: undefined }));
             setEditing(null);
@@ -1354,10 +1555,81 @@ export const App = () => {
           onSaved={(msg) => {
             setAddModal((s) => ({ ...s, open: false, initialLogin: undefined }));
             setEditing(null);
-            void refreshAll();
+            void refreshAll().then(() => guardClock.refreshCodes());
             showToast('ok', msg);
           }}
         />
+      )}
+
+      {confirmDeleteVault && (
+        <div
+          className="modal-backdrop"
+          onMouseDown={(e) => {
+            if (e.target === e.currentTarget) setConfirmDeleteVault(null);
+          }}
+        >
+          <div className="modal" style={{ maxWidth: 430 }}>
+            <div className="modal-header">
+              <h2 className="modal-title" style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                <Shield size={15} style={{ color: 'var(--amber)' }} />
+                <span>{l('Сохранить .maFile в Guard?', 'Keep .maFile in Guard?')}</span>
+              </h2>
+              <button
+                type="button"
+                className="icon-btn"
+                onClick={() => setConfirmDeleteVault(null)}
+              >
+                <X size={15} />
+              </button>
+            </div>
+            <div className="modal-body">
+              <p style={{ fontSize: 13, color: 'var(--text-secondary)', lineHeight: 1.5 }}>
+                {lang === 'ru' ? (
+                  <>
+                    К аккаунту <strong style={{ color: 'var(--text-primary)' }}>{confirmDeleteVault.label}</strong>{' '}
+                    привязан Steam Guard (<code className="mono">.maFile</code>). Можно удалить только данные входа,
+                    оставив аутентификатор как standalone в разделе <strong>Guard</strong>.
+                  </>
+                ) : (
+                  <>
+                    Account <strong style={{ color: 'var(--text-primary)' }}>{confirmDeleteVault.label}</strong>{' '}
+                    has a linked Steam Guard (<code className="mono">.maFile</code>). You can remove only the
+                    sign-in credentials and keep the authenticator as standalone in <strong>Guard</strong>.
+                  </>
+                )}
+              </p>
+              <p className="field-hint">
+                {l(
+                  'Защита Steam Guard на серверах Steam в обоих случаях не отключается.',
+                  'Steam Guard on Valve servers is not disabled in either case.',
+                )}
+              </p>
+            </div>
+            <div className="modal-footer">
+              <button
+                type="button"
+                className="btn btn-ghost"
+                onClick={() => setConfirmDeleteVault(null)}
+              >
+                {l('Отмена', 'Cancel')}
+              </button>
+              <button
+                type="button"
+                className="btn btn-danger"
+                onClick={() => void executeDeleteVault(confirmDeleteVault, false)}
+              >
+                {l('Удалить всё', 'Delete all')}
+              </button>
+              <button
+                type="button"
+                className="btn btn-primary"
+                onClick={() => void executeDeleteVault(confirmDeleteVault, true)}
+              >
+                {l('Оставить maFile', 'Keep maFile')}
+              </button>
+            </div>
+          </div>
+        </div>
       )}
 
       {confirmRemovePc && (
@@ -1531,6 +1803,20 @@ export const App = () => {
                     },
                   ]
                 : []),
+              {
+                kind: 'item',
+                id: 'open-guard',
+                label: acc.hasGuard
+                  ? (guardPendingById[acc.id] ?? 0) > 0
+                    ? l(
+                        `Открыть в Guard (${guardPendingById[acc.id]})`,
+                        `Open in Guard (${guardPendingById[acc.id]})`,
+                      )
+                    : l('Открыть в Guard', 'Open in Guard')
+                  : l('Прикрепить Guard / .maFile', 'Attach Guard / .maFile'),
+                icon: <Shield size={14} />,
+                onClick: () => openAccountInGuard(acc.id),
+              },
               { kind: 'divider', id: 'div-edit' },
               {
                 kind: 'item',
@@ -1551,7 +1837,7 @@ export const App = () => {
                 icon: <Trash2 size={14} />,
                 danger: true,
                 disabled: anyBusy,
-                onClick: () => void handleDeleteVault(acc),
+                onClick: () => handleDeleteVault(acc),
               },
             ];
             return (
@@ -1623,6 +1909,27 @@ export const App = () => {
                   },
                 ]
               : []),
+            (() => {
+              const matchedGuard = guardEntries.find(
+                (e) =>
+                  (acc.vaultAccountId && e.id === acc.vaultAccountId) ||
+                  e.steamId === acc.steamId ||
+                  e.pcSteamId === acc.steamId ||
+                  e.login.toLowerCase() === acc.login.toLowerCase(),
+              );
+              const targetId = matchedGuard
+                ? matchedGuard.id
+                : acc.vaultAccountId ?? `pc:${acc.steamId}`;
+              return {
+                kind: 'item' as const,
+                id: 'pc-open-guard',
+                label: matchedGuard
+                  ? l('Открыть в Guard', 'Open in Guard')
+                  : l('Прикрепить Guard / .maFile', 'Attach Guard / .maFile'),
+                icon: <Shield size={14} />,
+                onClick: () => openAccountInGuard(targetId),
+              };
+            })(),
             { kind: 'divider', id: 'div-copy' },
             {
               kind: 'item',

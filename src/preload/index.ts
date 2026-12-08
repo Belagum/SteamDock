@@ -1,17 +1,35 @@
 import type {
   AccountCheckResult,
+  AddAuthenticatorStartResult,
   AppSettings,
+  AuthorizedDeviceView,
+  BulkImportOptions,
   BulkImportResult,
   CheckProgressEvent,
+  ConfirmationDetailsView,
   GuardCodeInfo,
+  GuardCodesSnapshot,
+  GuardEntryConfirmationsResult,
+  GuardEntryView,
+  GuardFetchError,
+  GuardPreviewInfo,
   GuardPromptRequest,
+  GuardRefreshProgressEvent,
   LoginProgressEvent,
   LoginResult,
+  MafileImportRequestItem,
+  MafileImportResult,
   PcSteamAccountView,
+  PendingLoginApprovalView,
   PickSteamDirResult,
+  PickedMafileItem,
+  RemoveAuthenticatorResult,
   SteamAccountInput,
   SteamAccountView,
   SteamStatus,
+  SteamTimeSyncInfo,
+  TransferChallengeResult,
+  TwoFactorStatusView,
 } from '@shared/types';
 import { contextBridge, ipcRenderer } from 'electron';
 
@@ -34,13 +52,174 @@ const api = {
     list: () => ipcRenderer.invoke('accounts:list') as Promise<SteamAccountView[]>,
     upsert: (input: SteamAccountInput) =>
       ipcRenderer.invoke('accounts:upsert', input) as Promise<
-        { ok: true; account: SteamAccountView } | { ok: false; error: string }
+        | { ok: true; account: SteamAccountView; linkedStandaloneGuard?: boolean }
+        | { ok: false; error: string }
       >,
-    bulkImport: (text: string) =>
-      ipcRenderer.invoke('accounts:bulk-import', text) as Promise<BulkImportResult>,
-    delete: (id: string) => ipcRenderer.invoke('accounts:delete', id) as Promise<void>,
+    bulkImport: (text: string, opts?: BulkImportOptions) =>
+      ipcRenderer.invoke('accounts:bulk-import', text, opts) as Promise<BulkImportResult>,
+    delete: (id: string, opts?: { keepGuard?: boolean }) =>
+      ipcRenderer.invoke('accounts:delete', id, opts) as Promise<void>,
     guardCode: (id: string) =>
       ipcRenderer.invoke('accounts:guard-code', id) as Promise<GuardCodeInfo | null>,
+  },
+  guard: {
+    list: () => ipcRenderer.invoke('guard:list') as Promise<GuardEntryView[]>,
+    codesSnapshot: () => ipcRenderer.invoke('guard:codes-snapshot') as Promise<GuardCodesSnapshot>,
+    syncTime: () => ipcRenderer.invoke('guard:sync-time') as Promise<SteamTimeSyncInfo>,
+    preview: (raw: string) => ipcRenderer.invoke('guard:preview', raw) as Promise<GuardPreviewInfo>,
+    pickFiles: (opts?: { multi?: boolean }) =>
+      ipcRenderer.invoke('guard:pick-files', opts) as Promise<{
+        canceled: boolean;
+        files: PickedMafileItem[];
+        errors: string[];
+      }>,
+    import: (items: MafileImportRequestItem[]) =>
+      ipcRenderer.invoke('guard:import', items) as Promise<MafileImportResult>,
+    exportOne: (entryId: string, includeSession = false) =>
+      ipcRenderer.invoke('guard:export-one', { entryId, includeSession }) as Promise<{
+        ok: boolean;
+        canceled?: boolean;
+        path?: string;
+        error?: string;
+      }>,
+    exportAll: (includeSession = false) =>
+      ipcRenderer.invoke('guard:export-all', { includeSession }) as Promise<{
+        ok: boolean;
+        canceled?: boolean;
+        count?: number;
+        dir?: string;
+        error?: string;
+      }>,
+    revealSecret: (entryId: string, field: 'revocationCode' | 'uri') =>
+      ipcRenderer.invoke('guard:reveal-secret', { entryId, field }) as Promise<string | null>,
+    updateStandalone: (id: string, patch: { label?: string; note?: string }) =>
+      ipcRenderer.invoke('guard:update-standalone', { id, ...patch }) as Promise<GuardEntryView | null>,
+    promoteStandalone: (req: {
+      id: string;
+      login: string;
+      secret: string;
+      label?: string;
+      note?: string;
+    }) =>
+      ipcRenderer.invoke('guard:promote-standalone', req) as Promise<
+        { ok: true; account: SteamAccountView } | { ok: false; error: string }
+      >,
+    unlinkLocal: (entryId: string) =>
+      ipcRenderer.invoke('guard:unlink-local', entryId) as Promise<void>,
+    connectSessionPassword: (req: { entryId: string; login?: string; password: string }) =>
+      ipcRenderer.invoke('guard:connect-session-password', req) as Promise<
+        { ok: true; steamId: string } | { ok: false; error: string }
+      >,
+    cancelConnect: () => ipcRenderer.invoke('guard:cancel-connect') as Promise<void>,
+    connectSessionToken: (entryId: string, token: string) =>
+      ipcRenderer.invoke('guard:connect-session-token', { entryId, token }) as Promise<
+        | { ok: true; steamId: string; platform: 'mobile' | 'web' | 'client' }
+        | { ok: false; error: string }
+      >,
+    disconnectSession: (entryId: string) =>
+      ipcRenderer.invoke('guard:disconnect-session', entryId) as Promise<void>,
+    fetchConfirmations: (entryId: string) =>
+      ipcRenderer.invoke(
+        'guard:fetch-confirmations',
+        entryId,
+      ) as Promise<GuardEntryConfirmationsResult | null>,
+    fetchAllConfirmations: () =>
+      ipcRenderer.invoke('guard:fetch-all-confirmations') as Promise<{
+        results: GuardEntryConfirmationsResult[];
+        canceled: boolean;
+      }>,
+    cancelRefresh: () => ipcRenderer.invoke('guard:cancel-refresh') as Promise<void>,
+    onRefreshProgress: (cb: (evt: GuardRefreshProgressEvent) => void) => {
+      const handler = (_e: Electron.IpcRendererEvent, evt: GuardRefreshProgressEvent) => cb(evt);
+      ipcRenderer.on('guard:refresh-progress', handler);
+      return () => {
+        ipcRenderer.removeListener('guard:refresh-progress', handler);
+      };
+    },
+    confirmationDetails: (entryId: string, confirmationId: string) =>
+      ipcRenderer.invoke('guard:confirmation-details', { entryId, confirmationId }) as Promise<
+        { ok: true; details: ConfirmationDetailsView } | { ok: false; error: string }
+      >,
+    respondConfirmation: (req: {
+      entryId: string;
+      id: string;
+      nonce: string;
+      op: 'allow' | 'cancel';
+    }) =>
+      ipcRenderer.invoke('guard:respond-confirmation', req) as Promise<
+        { ok: true } | { ok: false; error: string }
+      >,
+    respondConfirmationsBatch: (req: {
+      entryId: string;
+      items: Array<{ id: string; nonce: string }>;
+      op: 'allow' | 'cancel';
+    }) =>
+      ipcRenderer.invoke('guard:respond-confirmations-batch', req) as Promise<
+        { ok: true; processed: number } | { ok: false; processed: number; error: string }
+      >,
+    inspectQr: (entryId: string, qrUrl: string) =>
+      ipcRenderer.invoke('guard:inspect-qr', { entryId, qrUrl }) as Promise<
+        | { ok: true; session: PendingLoginApprovalView }
+        | { ok: false; error: string; errorCode?: GuardFetchError['code'] }
+      >,
+    respondLoginApproval: (req: {
+      entryId: string;
+      clientId: string;
+      version: number;
+      approve: boolean;
+      persist?: boolean;
+    }) =>
+      ipcRenderer.invoke('guard:respond-login-approval', req) as Promise<
+        { ok: true } | { ok: false; error: string }
+      >,
+    devices: (entryId: string) =>
+      ipcRenderer.invoke('guard:devices', entryId) as Promise<
+        { ok: true; devices: AuthorizedDeviceView[] } | { ok: false; error: GuardFetchError }
+      >,
+    revokeDevice: (entryId: string, tokenId: string, action: 'logout' | 'permanent') =>
+      ipcRenderer.invoke('guard:revoke-device', { entryId, tokenId, action }) as Promise<
+        { ok: true } | { ok: false; error: string }
+      >,
+    status: (entryId: string) =>
+      ipcRenderer.invoke('guard:status', entryId) as Promise<
+        { ok: true; status: TwoFactorStatusView } | { ok: false; error: GuardFetchError }
+      >,
+    lifecycleAddStart: (entryId: string) =>
+      ipcRenderer.invoke('guard:lifecycle-add-start', entryId) as Promise<AddAuthenticatorStartResult>,
+    lifecycleSendEmail: (entryId: string) =>
+      ipcRenderer.invoke('guard:lifecycle-send-email', entryId) as Promise<
+        { ok: true } | { ok: false; error: string }
+      >,
+    lifecycleAddFinalize: (req: {
+      entryId: string;
+      activationCode: string;
+      validateSmsCode?: boolean;
+    }) =>
+      ipcRenderer.invoke('guard:lifecycle-add-finalize', req) as Promise<
+        { ok: true } | { ok: false; error: string; statusCode?: number }
+      >,
+    lifecycleAddCancelPending: (entryId: string) =>
+      ipcRenderer.invoke('guard:lifecycle-add-cancel-pending', entryId) as Promise<void>,
+    lifecycleRemoveRcode: (req: {
+      entryId: string;
+      revocationCode: string;
+      targetScheme: 'email' | 'none';
+      removeAllCookies: boolean;
+    }) =>
+      ipcRenderer.invoke('guard:lifecycle-remove-rcode', req) as Promise<RemoveAuthenticatorResult>,
+    lifecycleChallengeStart: (entryId: string) =>
+      ipcRenderer.invoke('guard:lifecycle-challenge-start', entryId) as Promise<
+        { ok: true } | { ok: false; error: string; errorCode?: GuardFetchError['code'] }
+      >,
+    lifecycleChallengeContinue: (req: {
+      entryId: string;
+      smsCode: string;
+      generateNewToken: boolean;
+    }) =>
+      ipcRenderer.invoke(
+        'guard:lifecycle-challenge-continue',
+        req,
+      ) as Promise<TransferChallengeResult>,
   },
   settings: {
     get: () => ipcRenderer.invoke('settings:get') as Promise<AppSettings>,
