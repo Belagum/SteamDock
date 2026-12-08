@@ -43,8 +43,9 @@ export function parseRelease(raw: unknown, current: string, target: Target) {
   } else if (target.platform === 'darwin' && ['arm64', 'x64'].includes(target.arch)) {
     names = ['dmg', 'zip'].map((ext) => `${stem}-mac-${target.arch}.${ext}`);
   } else if (target.platform === 'linux' && target.arch === 'x64') {
-    const extensions = target.variant === 'appimage' ? ['AppImage'] : ['deb', 'tar.gz'];
-    names = extensions.map((ext) => `${stem}-linux-x64.${ext}`);
+    names = target.variant === 'appimage'
+      ? [`${stem}-linux-x86_64.AppImage`]
+      : [`${stem}-linux-amd64.deb`, `${stem}-linux-x64.tar.gz`];
   }
 
   const assets: ReleaseAsset[] = [];

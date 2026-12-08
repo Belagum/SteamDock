@@ -22,8 +22,8 @@ const raw = {
     asset('SteamDock-Setup-1.10.0.exe'),
     asset('SteamDock-Portable-1.10.0.exe'),
     asset('SteamDock-1.10.0-win-x64.zip'),
-    asset('SteamDock-1.10.0-linux-x64.AppImage'),
-    asset('SteamDock-1.10.0-linux-x64.deb'),
+    asset('SteamDock-1.10.0-linux-x86_64.AppImage'),
+    asset('SteamDock-1.10.0-linux-amd64.deb'),
     asset('SteamDock-1.10.0-linux-x64.tar.gz'),
     asset('SteamDock-1.10.0-mac-arm64.dmg'),
     asset('SteamDock-1.10.0-mac-x64.dmg'),
@@ -50,8 +50,9 @@ test('offers only a newer stable release with the matching build and trusted dow
   assert.deepEqual(targetPackages({ platform: 'win32', arch: 'x64', variant: 'portable' })?.map((file) => [file.name, file.installable]),
     [['SteamDock-Portable-1.10.0.exe', false]]);
   assert.equal(targetPackages({ platform: 'win32', arch: 'x64' })?.[0].name, 'SteamDock-1.10.0-win-x64.zip');
-  assert.equal(targetPackages({ platform: 'linux', arch: 'x64', variant: 'appimage' })?.[0].name, 'SteamDock-1.10.0-linux-x64.AppImage');
-  assert.equal(targetPackages({ platform: 'linux', arch: 'x64' })?.length, 2);
+  assert.equal(targetPackages({ platform: 'linux', arch: 'x64', variant: 'appimage' })?.[0].name, 'SteamDock-1.10.0-linux-x86_64.AppImage');
+  assert.deepEqual(targetPackages({ platform: 'linux', arch: 'x64' })?.map((file) => file.name),
+    ['SteamDock-1.10.0-linux-amd64.deb', 'SteamDock-1.10.0-linux-x64.tar.gz']);
   assert.equal(targetPackages({ platform: 'darwin', arch: 'arm64' })?.[0].name, 'SteamDock-1.10.0-mac-arm64.dmg');
   assert.equal(targetPackages({ platform: 'linux', arch: 'arm64' })?.length, 0);
 
@@ -130,7 +131,7 @@ test('update IPC saves verified files, preserves destinations on failure and per
   const names: Record<string, string> = {
     win32: 'SteamDock-1.10.0-win-x64.zip',
     darwin: `SteamDock-1.10.0-mac-${process.arch}.dmg`,
-    linux: 'SteamDock-1.10.0-linux-x64.deb',
+    linux: 'SteamDock-1.10.0-linux-amd64.deb',
   };
   const name = names[process.platform];
   if (!name || (process.platform !== 'darwin' && process.arch !== 'x64')) {

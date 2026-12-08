@@ -1,6 +1,6 @@
 {
   "name": "steamdock",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "private": true,
   "description": "Minimalist Steam account switcher with refresh token login, Steam Guard 2FA, and CS2 ban checker",
   "author": "Belagum <belagum@users.noreply.github.com>",
