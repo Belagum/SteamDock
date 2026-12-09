@@ -289,19 +289,15 @@ export const App = () => {
                 : a,
             ),
           );
-          if (res.steamId) {
+          const pcResult = evt.pcResult;
+          if (pcResult?.steamId) {
             setPcAccounts((prev) =>
-              prev.map((p) => (p.steamId === res.steamId ? { ...p, lastCheck: res } : p)),
+              prev.map((p) => (p.steamId === pcResult.steamId ? { ...p, lastCheck: pcResult } : p)),
             );
           }
         } else {
           setPcAccounts((prev) =>
             prev.map((p) => (p.steamId === evt.accountId ? { ...p, lastCheck: res } : p)),
-          );
-          setAccounts((prev) =>
-            prev.map((a) =>
-              a.steamId === evt.accountId ? { ...a, lastCheck: res } : a,
-            ),
           );
         }
       }

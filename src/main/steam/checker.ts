@@ -6,7 +6,7 @@ import SteamUser from 'steam-user';
 import { getMainLanguage, m } from '../i18n';
 import { readLocalRefreshToken } from './connect-cache';
 import type { StoredSteamAccount } from './index';
-import { generateSteamGuardCode, getCachedTimeOffsetSec } from './mafile';
+import { generateSteamGuardCode, getCachedTimeOffsetSec, normalizeSecretToBase64 } from './mafile';
 import { findSteamInstall } from './paths';
 import { decodeProtoFields, encodeVarintField, getAllBytes, getUint32 } from './proto-wire';
 import { steam64ToSteam32 } from './steamid';
@@ -65,7 +65,7 @@ const listSteamLibraries = async (steamDir: string): Promise<string[]> => {
 };
 
 /** Reads the latest CS2 ClientVersion from local steam.inf, GitHub GameTracking-CS2, or fallback. */
-const resolveCs2ClientVersion = async (customSteamPath: string | null): Promise<number> => {
+const resolveCs2ClientVersion = async (customSteamPath: string | null, signal: AbortSignal): Promise<number> => {
   if (cachedCs2Version && Date.now() - cachedCs2Version.fetchedAt < CS2_VERSION_CACHE_TTL_MS) {
     return cachedCs2Version.version;
   }
@@ -86,7 +86,7 @@ const resolveCs2ClientVersion = async (customSteamPath: string | null): Promise<
             'csgo',
             'steam.inf',
           );
-          const text = await fs.readFile(localInf, 'utf8');
+          const text = await fs.readFile(localInf, { encoding: 'utf8', signal });
           const m = text.match(/ClientVersion\s*=\s*(\d+)/i);
           if (m?.[1]) {
             const version = Number(m[1]);
@@ -106,9 +106,10 @@ const resolveCs2ClientVersion = async (customSteamPath: string | null): Promise<
 
   // 2. Try GameTracking-CS2 steam.inf
   try {
+    signal.throwIfAborted();
     const res = await fetch(
       'https://raw.githubusercontent.com/SteamDatabase/GameTracking-CS2/master/game/csgo/steam.inf',
-      { signal: AbortSignal.timeout(5000), headers: { 'User-Agent': UA } },
+      { signal: AbortSignal.any([signal, AbortSignal.timeout(5000)]), headers: { 'User-Agent': UA } },
     );
     if (res.ok) {
       const text = await res.text();
@@ -256,6 +257,7 @@ const queryCs2Gc = (
       prime: null,
       tradeBanExpiresAt: null,
     };
+    if (signal.aborted) return resolve(state);
 
     let done = false;
     let welcomeReceived = false;
@@ -606,25 +608,30 @@ const mapSteamError = (
       message: m('Сохранённый токен Steam невалиден', 'Saved Steam token is invalid'),
     };
   }
-  if (isToken && (code === result.Revoked || code === result.Expired || /Expired|Revoked/i.test(msg))) {
+  if (code === result.AccessDenied || /AccessDenied/i.test(msg)) {
+    return {
+      status: isToken ? 'invalid_session' : 'bad_credentials',
+      message: m('Steam отказал во входе', 'Steam denied sign-in'),
+    };
+  }
+  if (code === result.AccountNotFound || /AccountNotFound/i.test(msg)) {
+    return {
+      status: isToken ? 'invalid_session' : 'bad_credentials',
+      message: m('Аккаунт Steam не найден', 'Steam account not found'),
+    };
+  }
+  const invalidPassword = code === result.InvalidPassword || /InvalidPassword/i.test(msg);
+  if (isToken && (invalidPassword || code === result.Revoked || code === result.Expired || /Expired|Revoked/i.test(msg))) {
     return {
       status: 'token_expired',
       message: m('Токен истёк или отозван', 'Token expired or revoked'),
     };
   }
-  if (
-    code === result.InvalidPassword || code === result.AccessDenied || code === result.AccountNotFound ||
-    /InvalidPassword|AccessDenied|AccountNotFound/i.test(msg)
-  ) {
-    return isToken
-      ? {
-          status: 'token_expired',
-          message: m('Токен истёк или отозван', 'Token expired or revoked'),
-        }
-      : {
-          status: 'bad_credentials',
-          message: m('Неверный логин или пароль Steam', 'Invalid Steam login or password'),
-        };
+  if (invalidPassword) {
+    return {
+      status: 'bad_credentials',
+      message: m('Неверный логин или пароль Steam', 'Invalid Steam login or password'),
+    };
   }
   return { status: 'error', message: msg };
 };
@@ -767,7 +774,7 @@ export const checkSteamAccount = async (
     if (!token?.steamId || token.iss !== 'steam' || !token.isRefresh) {
       return baseError('invalid_session', m('Сохранённый токен Steam невалиден', 'Saved Steam token is invalid'));
     }
-    if (token.expMs !== null && token.expMs <= Date.now()) {
+    if (token.expMs !== null && token.expMs <= Date.now() + getCachedTimeOffsetSec() * 1000) {
       return baseError('token_expired', m('Токен истёк или отозван', 'Token expired or revoked'));
     }
     if (!token.aud.includes('client')) {
@@ -911,25 +918,38 @@ export const checkSteamAccount = async (
         done({ ok: false, status: mapped.status, message: mapped.message });
       });
 
-      if (parsedToken) {
-        client.logOn({
-          refreshToken: parsedToken.token,
-          machineName: 'SteamDock',
-          autoRelogin: false,
-        });
-      } else {
-        const guardSecret = account.guard?.sharedSecret ?? account.sharedSecret;
-        const twoFactorCode = guardSecret
-          ? generateSteamGuardCode(guardSecret, Date.now(), getCachedTimeOffsetSec())
-          : undefined;
-        client.logOn({
-          accountName: account.login,
-          password: account.secret,
-          ...(twoFactorCode ? { twoFactorCode } : {}),
-          machineName: 'SteamDock',
-          autoRelogin: false,
-          dontRememberMachine: true,
-        });
+      try {
+        if (parsedToken) {
+          client.logOn({
+            refreshToken: parsedToken.token,
+            machineName: 'SteamDock',
+            autoRelogin: false,
+          });
+        } else {
+          const guardSecret = account.guard?.sharedSecret ?? account.sharedSecret;
+          if (guardSecret && !normalizeSecretToBase64(guardSecret)) {
+            done({
+              ok: false,
+              status: 'needs_guard',
+              message: m('Сохранённый секрет Steam Guard невалиден', 'Saved Steam Guard secret is invalid'),
+            });
+            return;
+          }
+          const twoFactorCode = guardSecret
+            ? generateSteamGuardCode(guardSecret, Date.now(), getCachedTimeOffsetSec())
+            : undefined;
+          client.logOn({
+            accountName: account.login,
+            password: account.secret,
+            ...(twoFactorCode ? { twoFactorCode } : {}),
+            machineName: 'SteamDock',
+            autoRelogin: false,
+            dontRememberMachine: true,
+          });
+        }
+      } catch (error) {
+        const { status, message } = mapSteamError(error instanceof Error ? error : new Error(String(error)), isToken);
+        done({ ok: false, status, message });
       }
     });
 
@@ -947,7 +967,8 @@ export const checkSteamAccount = async (
       else signal.addEventListener('abort', onWebAbort, { once: true });
     }
 
-    const cs2Version = await resolveCs2ClientVersion(customSteamPath);
+    const cs2Version = await resolveCs2ClientVersion(customSteamPath, signal);
+    if (signal.aborted) return baseError('error', m('Проверка отменена', 'Check canceled'));
     const sid = resolvedSteamId ?? '';
     const aid32 = accountId32 ?? (sid ? Number(steam64ToSteam32(sid)) : 0);
 
@@ -982,6 +1003,7 @@ export const checkSteamAccount = async (
             limited: null,
           }),
     ]);
+    if (signal.aborted) return baseError('error', m('Проверка отменена', 'Check canceled'));
 
     const nowMs = Date.now();
     const sources: CooldownSource[] = [];

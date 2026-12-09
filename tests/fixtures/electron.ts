@@ -5,7 +5,7 @@ export const app = {
   getPath: () => {
     const testDir = process.env.STEAMDOCK_TEST_DIR;
     if (!testDir) throw new Error('Tests must run through tests/run.mjs');
-    return join(testDir, 'vault');
+    return join(testDir, `vault-${process.pid}`);
   },
 };
 

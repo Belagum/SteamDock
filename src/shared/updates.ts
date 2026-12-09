@@ -24,6 +24,8 @@ export interface UpdateState {
   notify: boolean;
   status: 'idle' | 'checking' | 'current' | 'no-release' | 'available' | 'downloading' | 'ready' | 'saved' | 'installing';
   release?: UpdateRelease;
+  activePackage?: string;
+  savedPackage?: string;
   progress?: number;
   error?: 'check' | 'rate-limit' | 'download' | 'integrity' | 'install' | 'busy' | 'preferences';
 }

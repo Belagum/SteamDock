@@ -152,11 +152,14 @@ export const BanBadge = ({ check, checking, phase, onRecheck, disabled }: BanBad
   if (!check) return null;
 
   if (check.status !== 'ok') {
+    const localizedError = localizeCheckError(lang, check.error);
+    const clientTokenError = l('Для проверки нужен токен клиента Steam', 'Checking requires a Steam Client refresh token');
+    const needsClientToken = localizedError === clientTokenError;
     const shortMap: Record<AccountCheckResult['status'], string> = {
       ok: '',
       token_expired: l('Невалид', 'Invalid'),
       invalid_session: l('Невалид', 'Invalid'),
-      needs_guard: l('Нужен 2FA', '2FA needed'),
+      needs_guard: needsClientToken ? l('Нужен токен клиента', 'Client token needed') : l('Нужен 2FA', '2FA needed'),
       bad_credentials: l('Невалид', 'Invalid'),
       rate_limited: l('Лимит Steam', 'Rate limit'),
       error: l('Ошибка', 'Error'),
@@ -165,7 +168,7 @@ export const BanBadge = ({ check, checking, phase, onRecheck, disabled }: BanBad
       ok: '',
       token_expired: l('Токен истёк или отозван', 'Token expired or revoked'),
       invalid_session: l('Невалидная сессия Steam', 'Invalid Steam session'),
-      needs_guard: l('Нужен код 2FA', '2FA code required'),
+      needs_guard: needsClientToken ? clientTokenError : l('Нужен код 2FA', '2FA code required'),
       bad_credentials: l('Неверный логин или пароль', 'Invalid login or password'),
       rate_limited: l('Лимит запросов Steam', 'Steam rate limit'),
       error: l('Ошибка проверки', 'Check failed'),
@@ -195,7 +198,7 @@ export const BanBadge = ({ check, checking, phase, onRecheck, disabled }: BanBad
         description={
           <div className="tooltip-rows">
             <span>
-              {localizeCheckError(lang, check.error) ??
+              {localizedError ??
                 l('Не удалось подключиться к Steam', 'Failed to connect to Steam')}
             </span>
             {profileNotes.length > 0 && (

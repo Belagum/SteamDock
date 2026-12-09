@@ -1,12 +1,13 @@
 import { createHash } from 'node:crypto';
-import { createReadStream, createWriteStream } from 'node:fs';
-import { Transform } from 'node:stream';
+import { createReadStream } from 'node:fs';
+import { Readable, Transform, type Writable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import type { UpdatePackage, UpdatePreferences, UpdateRelease } from '@shared/updates';
 
 export const releasePage = 'https://github.com/Belagum/SteamDock/releases';
 export const latestRelease = 'https://api.github.com/repos/Belagum/SteamDock/releases/latest';
 const stableTag = /^v?((?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*))$/;
+const installedTag = /^([^+-]+)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
 
 interface Target {
   platform: string;
@@ -25,13 +26,21 @@ export function parseRelease(raw: unknown, current: string, target: Target) {
     throw new Error('Invalid release response');
   }
   const version = stableTag.exec(raw.tag_name)?.[1];
-  if (!version || ('draft' in raw && raw.draft) || ('prerelease' in raw && raw.prerelease)) return null;
-  const installed = stableTag.exec(current.split(/[+-]/, 1)[0])?.[1];
-  if (!installed) return null;
+  if (!version || ('draft' in raw && raw.draft) || ('prerelease' in raw && raw.prerelease)) {
+    return { status: 'no-release' } as const;
+  }
+  const parsedInstalled = installedTag.exec(current);
+  const installed = parsedInstalled && stableTag.exec(parsedInstalled[1])?.[1];
+  const installedPrerelease = parsedInstalled?.[2];
+  if (!installed || installedPrerelease?.split('.').some((part) => /^0\d+$/.test(part))) {
+    return { status: 'no-release' } as const;
+  }
   const previous = installed.split('.');
   const difference = version.split('.').map((part, index) => BigInt(part) - BigInt(previous[index]))
     .find((part) => part !== 0n) ?? 0n;
-  if (difference < 0n || (difference === 0n && !current.split('+', 1)[0].includes('-'))) return null;
+  if (difference < 0n || (difference === 0n && !installedPrerelease)) {
+    return { status: 'current' } as const;
+  }
 
   const setup = `SteamDock-Setup-${version}.exe`;
   const stem = `SteamDock-${version}`;
@@ -69,7 +78,7 @@ export function parseRelease(raw: unknown, current: string, target: Target) {
     packages: assets.map(({ name, size, installable }) => ({ name, size, installable })),
     missingDigest,
   };
-  return { release, assets, page: `${releasePage}/tag/${raw.tag_name}` };
+  return { status: 'available', release, assets, page: `${releasePage}/tag/${raw.tag_name}` } as const;
 }
 
 export const shouldNotify = (prefs: UpdatePreferences, version: string, now = Date.now()) =>
@@ -82,7 +91,7 @@ export async function fetchAsset(url: string, signal: AbortSignal, request: type
     const response = await request(url, { signal, redirect: 'manual', credentials: 'omit' });
     if (![301, 302, 303, 307, 308].includes(response.status)) return response;
     const location = response.headers.get('location');
-    await response.body?.cancel();
+    await response.body?.cancel().catch(() => {});
     if (!location) break;
     const next = new URL(location, url);
     if (next.protocol !== 'https:' || next.port || next.username || next.password ||
@@ -95,7 +104,7 @@ export async function fetchAsset(url: string, signal: AbortSignal, request: type
 export class UpdateIntegrityError extends Error {}
 
 export async function writeVerifiedAsset(
-  body: ReadableStream<Uint8Array>, path: string, asset: ReleaseAsset,
+  body: ReadableStream<Uint8Array>, destination: Writable, asset: ReleaseAsset,
   signal: AbortSignal, onProgress: (progress: number) => void,
 ) {
   const hash = createHash('sha256');
@@ -109,7 +118,8 @@ export async function writeVerifiedAsset(
       callback(null, chunk);
     },
   });
-  await pipeline(body, verify, createWriteStream(path, { flags: 'wx' }), { signal });
+  const source = Readable.fromWeb(body as Parameters<typeof Readable.fromWeb>[0]);
+  await pipeline(source, verify, destination, { signal });
   if (bytes !== asset.size || hash.digest('hex') !== asset.digest) {
     throw new UpdateIntegrityError('Release file verification failed');
   }

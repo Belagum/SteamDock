@@ -378,6 +378,7 @@ export interface CheckProgressEvent {
   completed: number;
   total: number;
   result?: AccountCheckResult;
+  pcResult?: AccountCheckResult;
 }
 
 /** Safe account shape sent to the renderer (secrets stay in main). */

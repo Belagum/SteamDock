@@ -97,7 +97,11 @@ const KNOWN_ERROR_PAIRS: readonly [string, string][] = [
   ['Для проверки нужен токен или привязанный maFile', 'A token or linked maFile is required for checking'],
   ['Токен истёк или отозван', 'Token expired or revoked'],
   ['Сохранённый токен Steam невалиден', 'Saved Steam token is invalid'],
+  ['Сохранённая сессия принадлежит другому аккаунту', 'Saved session belongs to another account'],
+  ['Сохранённый секрет Steam Guard невалиден', 'Saved Steam Guard secret is invalid'],
   ['Для проверки нужен токен клиента Steam', 'Checking requires a Steam Client refresh token'],
+  ['Steam отказал во входе', 'Steam denied sign-in'],
+  ['Аккаунт Steam не найден', 'Steam account not found'],
   ['Неверный логин или пароль Steam', 'Invalid Steam login or password'],
   [
     'Не удалось извлечь токен из local.vdf — требуется повторный вход',

@@ -1617,8 +1617,13 @@ export const markLastLogin = withVaultWrite(async (id: string, steamId?: string)
   await saveData({ ...data, accounts: next });
 });
 
+const preserveCheckNickname = (result: AccountCheckResult, previous?: AccountCheckResult | null) =>
+  result.status !== 'ok' && result.nickname === null && previous?.nickname != null
+    ? { ...result, nickname: previous.nickname }
+    : result;
+
 export const saveAccountCheck = withVaultWrite(
-  async (checked: StoredSteamAccount, result: AccountCheckResult): Promise<boolean> => {
+  async (checked: StoredSteamAccount, result: AccountCheckResult): Promise<AccountCheckResult | null> => {
     const data = await loadData();
     const current = data.accounts.find((account) => account.id === checked.id);
     if (
@@ -1627,15 +1632,16 @@ export const saveAccountCheck = withVaultWrite(
       current.secret !== checked.secret ||
       current.sharedSecret !== checked.sharedSecret
     ) {
-      return false;
+      return null;
     }
+    const saved = preserveCheckNickname(result, current.lastCheck);
     const next = data.accounts.map((account) =>
       account.id === current.id
-        ? { ...account, steamId: result.steamId ?? account.steamId, lastCheck: result }
+        ? { ...account, steamId: saved.steamId ?? account.steamId, lastCheck: saved }
         : account,
     );
     await saveData({ ...data, accounts: next });
-    return true;
+    return saved;
   },
 );
 
@@ -1650,12 +1656,14 @@ export const getPcChecks = async (): Promise<Record<string, AccountCheckResult>>
 };
 
 export const savePcCheck = withVaultWrite(
-  async (steamId: string, result: AccountCheckResult): Promise<void> => {
+  async (steamId: string, result: AccountCheckResult): Promise<AccountCheckResult> => {
     const data = await loadData();
+    const saved = preserveCheckNickname(result, data.pcChecks?.[steamId]);
     await saveData({
       ...data,
-      pcChecks: { ...(data.pcChecks ?? {}), [steamId]: result },
+      pcChecks: { ...data.pcChecks, [steamId]: saved },
     });
+    return saved;
   },
 );
 

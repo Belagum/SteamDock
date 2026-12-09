@@ -41,9 +41,11 @@ export function UpdateDialog({ state, onClose }: { state?: UpdateState; onClose:
   const [localError, setLocalError] = useState(false);
   const [changingPreference, setChangingPreference] = useState(false);
   const release = state?.release;
-  const asset = release?.packages.find((entry) => entry.name === selected) ?? release?.packages[0];
+  const packageName = state?.activePackage || selected || state?.savedPackage;
+  const asset = release?.packages.find((entry) => entry.name === packageName) ?? release?.packages[0];
   const status = state?.status;
   const working = status === 'downloading' || status === 'installing';
+  const downloadFailed = state?.error === 'download' || state?.error === 'integrity';
   const errors = {
     check: l('Не удалось связаться с GitHub. Проверьте подключение и повторите проверку.', 'Could not reach GitHub. Check your connection and try again.'),
     'rate-limit': l('GitHub временно ограничил запросы. Повторите проверку позже.', 'GitHub temporarily limited requests. Try again later.'),
@@ -94,7 +96,7 @@ export function UpdateDialog({ state, onClose }: { state?: UpdateState; onClose:
               onChange={(event) => preference(event.target.checked ? 'enable' : 'disable')} />
             {l('Проверять автоматически', 'Check automatically')}
           </label>
-          <button type="button" className="btn btn-secondary" disabled={!state?.enabled || working || status === 'checking' || status === 'ready'}
+          <button type="button" className="btn btn-secondary" disabled={!state?.enabled || working || status === 'checking'}
             onClick={() => run(api().check)}>
             {status === 'checking' ? l('Проверяем…', 'Checking…') : l('Проверить сейчас', 'Check now')}
           </button>
@@ -105,7 +107,7 @@ export function UpdateDialog({ state, onClose }: { state?: UpdateState; onClose:
             : status === 'current' ? l('У вас последняя версия.', 'You have the latest version.')
             : status === 'no-release' ? l('Стабильный релиз пока отсутствует.', 'No stable release is available yet.')
             : status === 'ready' ? l('Файл проверен. SteamDock закроется и запустит установщик.', 'File verified. SteamDock will close and start the installer.')
-            : status === 'saved' ? l('Пакет проверен и сохранён.', 'Package verified and saved.')
+            : status === 'saved' && !downloadFailed ? l(`Пакет ${state.savedPackage} проверен и сохранён.`, `Package ${state.savedPackage} verified and saved.`)
             : status === 'installing' ? l('Запускаем установщик…', 'Starting the installer…')
             : null}
         </div>
@@ -151,7 +153,7 @@ export function UpdateDialog({ state, onClose }: { state?: UpdateState; onClose:
             </span>}
             {status === 'downloading' && (
               <div className="update-progress">
-                <progress aria-label={l('Загрузка обновления', 'Downloading update')} value={state?.progress} max={100} />
+                <progress aria-label={l(`Загрузка ${state?.activePackage}`, `Downloading ${state?.activePackage}`)} value={state?.progress} max={100} />
                 <span>{state?.progress === undefined ? l('Подготовка…', 'Preparing…') : `${state.progress}%`}</span>
               </div>
             )}
@@ -167,8 +169,13 @@ export function UpdateDialog({ state, onClose }: { state?: UpdateState; onClose:
             </>
           )}
           {status === 'downloading' && <button type="button" className="btn btn-secondary" onClick={() => run(api().cancel)}>{l('Отменить загрузку', 'Cancel download')}</button>}
-          {status === 'ready' && <button type="button" className="btn btn-primary" onClick={() => run(api().install)}>{l('Закрыть и установить', 'Close and install')}</button>}
-          {status === 'saved' && <button type="button" className="btn btn-secondary" onClick={() => run(api().showFile)}>{l('Показать в папке', 'Show in folder')}</button>}
+          {status === 'ready' && (
+            <>
+              <button type="button" className="btn btn-secondary" onClick={() => run(api().cancel)}>{l('Удалить установщик', 'Discard installer')}</button>
+              <button type="button" className="btn btn-primary" onClick={() => run(api().install)}>{l('Закрыть и установить', 'Close and install')}</button>
+            </>
+          )}
+          {state?.savedPackage && (status === 'saved' || status === 'available') && <button type="button" className="btn btn-secondary" onClick={() => run(api().showFile)}>{l('Показать в папке', 'Show in folder')}</button>}
           {asset && (status === 'available' || status === 'saved') && (
             <button type="button" className="btn btn-primary" onClick={() => run(() => api().download(asset.name))}>
               <Download size={15} />{asset.installable ? l('Обновить', 'Update') : l('Скачать пакет', 'Download package')}

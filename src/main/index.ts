@@ -21,7 +21,7 @@ import { createClipboardWriter } from './clipboard';
 import { m } from './i18n';
 import { mainWindowIpcHandler } from './ipc';
 import { registerUpdates } from './updates';
-import { checkLocalPcSteamAccount, checkSteamAccount } from './steam/checker';
+import { checkSteamAccount } from './steam/checker';
 import { clearSteamSession } from './steam/clear-session';
 import { registerGuardIpc } from './steam/guard-ipc';
 import { clearVolatileMobileToken, invalidateGuardSession } from './steam/guard-session';
@@ -42,6 +42,7 @@ import {
   isValidSteamDir,
   normalizeSteamDir,
 } from './steam/paths';
+import { checkPcSteamAccount } from './steam/pc-check';
 import { readAutoLoginUser } from './steam/registry';
 import {
   bulkImportAccounts,
@@ -147,7 +148,7 @@ const createWindow = () => {
     mainWindow = null;
   });
 
-  const devUrl = process.env.ELECTRON_RENDERER_URL;
+  const devUrl = !app.isPackaged && process.env.ELECTRON_RENDERER_URL;
   if (devUrl) {
     void mainWindow.loadURL(devUrl);
   } else {
@@ -326,8 +327,8 @@ const registerIpc = () => {
 
       try {
         const result = await checkSteamAccount(acc, settings.steamPath, controller.signal);
-        const saved = !controller.signal.aborted && await saveAccountCheck(acc, result);
-        if (saved && result.steamId) await savePcCheck(result.steamId, result);
+        const saved = controller.signal.aborted ? null : await saveAccountCheck(acc, result);
+        const pcResult = saved && result.steamId ? await savePcCheck(result.steamId, result) : undefined;
         sendCheckProgress({
           scope: 'vault',
           bulk: false,
@@ -335,9 +336,9 @@ const registerIpc = () => {
           state: result.status === 'ok' ? 'done' : 'error',
           completed: 1,
           total: 1,
-          ...(saved ? { result } : {}),
+          ...(saved ? { result: saved, pcResult } : {}),
         });
-        return saved ? result : null;
+        return saved;
       } finally {
         prevAbort?.signal.removeEventListener('abort', onPrevAbort);
       }
@@ -378,7 +379,7 @@ const registerIpc = () => {
           if (controller.signal.aborted) break;
 
           const saved = await saveAccountCheck(acc, result);
-          if (saved && result.steamId) await savePcCheck(result.steamId, result);
+          const pcResult = saved && result.steamId ? await savePcCheck(result.steamId, result) : undefined;
           completed += 1;
           sendCheckProgress({
             scope: 'vault',
@@ -387,7 +388,7 @@ const registerIpc = () => {
             state: result.status === 'ok' ? 'done' : 'error',
             completed,
             total,
-            ...(saved ? { result } : {}),
+            ...(saved ? { result: saved, pcResult } : {}),
           });
 
           // Gentle pause between accounts to avoid Steam GC rate limits
@@ -427,7 +428,7 @@ const registerIpc = () => {
       const pCheck = savedPc?.steamId === acc.steamId ? savedPc : null;
       const lastCheck =
         vCheck && pCheck
-          ? vCheck.checkedAt >= pCheck.checkedAt
+          ? vCheck.checkedAt > pCheck.checkedAt
             ? vCheck
             : pCheck
           : (vCheck ?? pCheck);
@@ -439,26 +440,25 @@ const registerIpc = () => {
     });
   };
 
-  const checkPcAccount = async (
+  const checkPcAccount = (
     target: { steamId: string; login: string; hasSavedSession: boolean },
     vaultAccounts: StoredSteamAccount[],
     steamPath: string | null,
     signal: AbortSignal,
-  ): Promise<AccountCheckResult> => {
-    const matched = matchVaultAccount(vaultAccounts, target, true);
-    if (matched) {
-      const result = await checkSteamAccount(matched, steamPath, signal);
-      const saved = !signal.aborted && await saveAccountCheck(matched, result);
-      if (saved && result.steamId === target.steamId) {
-        await savePcCheck(target.steamId, result);
-        return result;
-      }
-    }
-
-    const result = await checkLocalPcSteamAccount({ ...target, customSteamPath: steamPath, signal });
-    if (!signal.aborted && result.steamId === target.steamId) await savePcCheck(target.steamId, result);
-    return result;
-  };
+  ): Promise<AccountCheckResult> => checkPcSteamAccount(
+    { ...target, customSteamPath: steamPath, signal },
+    matchVaultAccount(vaultAccounts, target, true),
+    undefined,
+    (accountId, result) => sendCheckProgress({
+      scope: 'vault',
+      bulk: false,
+      accountId,
+      state: result.status === 'ok' ? 'done' : 'error',
+      completed: 1,
+      total: 1,
+      result,
+    }),
+  );
 
   handle('pc:list', () => buildPcAccountList());
 
