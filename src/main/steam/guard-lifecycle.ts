@@ -847,7 +847,7 @@ export const cancelPendingAuthenticator = withLifecycleLock(async (
     }
   }
   try {
-    await saveGuardForEntry(target.id, null, target.steamId, { expected: target });
+    await saveGuardForEntry(target.id, null, undefined, { expected: target });
     invalidateGuardSession(target.id);
     clearVolatileMobileToken(target.id);
     return { ok: true };
@@ -859,7 +859,7 @@ export const cancelPendingAuthenticator = withLifecycleLock(async (
 const unlinkInactiveGuard = withLifecycleLock(async (
   target: GuardTarget,
 ): Promise<{ ok: true } | { ok: false; error: string }> => {
-  await saveGuardForEntry(target.id, null, target.steamId, { expected: target });
+  await saveGuardForEntry(target.id, null, undefined, { expected: target });
   invalidateGuardSession(target.id);
   clearVolatileMobileToken(target.id);
   return { ok: true };

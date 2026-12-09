@@ -1,6 +1,7 @@
 import { join } from 'node:path';
-import type { AccountCheckResult, LoginProgressEvent, LoginResult } from '@shared/types';
+import type { AccountCheckResult, LoginProgressEvent } from '@shared/types';
 import { m } from '../i18n';
+import { accountSteamIdMismatch, steamIdMismatchMessage } from '../store';
 import { computeConnectCacheHdr, encryptConnectCacheToken } from './connect-cache';
 import { shutdownSteam } from './control';
 import { userConfigDir } from './layout';
@@ -46,6 +47,7 @@ export interface StoredSteamAccount {
   label: string;
   login: string;
   steamId: string | null;
+  steamIdFromGuard?: boolean;
   authKind: 'token' | 'password';
   secret: string;
   sharedSecret: string | null;
@@ -62,11 +64,14 @@ export interface LoginSteamOptions {
   invisible: boolean;
   onProgress: (event: LoginProgressEvent) => void;
   askGuardCode: (kind: 'totp' | 'email') => Promise<string | null>;
+  verifyAccount?: (resolvedSteamId: string) => Promise<boolean>;
   signal: AbortSignal;
 }
 
-export const loginSteamAccount = async (opts: LoginSteamOptions): Promise<LoginResult> => {
-  const { account, customSteamPath, invisible, onProgress, askGuardCode, signal } = opts;
+type SteamLoginResult = { ok: true; steamId: string } | { ok: false; error: string };
+
+export const loginSteamAccount = async (opts: LoginSteamOptions): Promise<SteamLoginResult> => {
+  const { account, customSteamPath, invisible, onProgress, askGuardCode, verifyAccount, signal } = opts;
   if (signal.aborted) return canceledLogin();
 
   const install = await findSteamInstall(customSteamPath);
@@ -125,6 +130,16 @@ export const loginSteamAccount = async (opts: LoginSteamOptions): Promise<LoginR
   }
 
   if (signal.aborted) return canceledLogin();
+  if (accountSteamIdMismatch(account, steamId)) {
+    return { ok: false, error: steamIdMismatchMessage() };
+  }
+
+  const accountChanged = () => ({
+    ok: false as const,
+    error: m('Аккаунт был изменён или удалён во время входа.', 'The account was edited or deleted during sign-in.'),
+  });
+  if (verifyAccount && !await verifyAccount(steamId)) return accountChanged();
+  if (signal.aborted) return canceledLogin();
 
   onProgress({ accountId: account.id, step: 'encrypting-token' });
   let encryptedHex: string;
@@ -143,6 +158,8 @@ export const loginSteamAccount = async (opts: LoginSteamOptions): Promise<LoginR
   const steamId32 = steam64ToSteam32(steamId);
 
   onProgress({ accountId: account.id, step: 'killing-steam' });
+  if (verifyAccount && !await verifyAccount(steamId)) return accountChanged();
+  if (signal.aborted) return canceledLogin();
   const closed = await shutdownSteam(install, console, 15_000, signal);
   if (signal.aborted) return { ok: false, error: m('Вход отменён', 'Sign-in canceled') };
   if (!closed) {
@@ -164,7 +181,11 @@ export const loginSteamAccount = async (opts: LoginSteamOptions): Promise<LoginR
     { path: config, write: () => mergeConfigVdf(config, login, steamId) },
     { path: loginUsers, write: () => mergeLoginUsersVdf(loginUsers, login, steamId, layout.flavor) },
     { path: layout.localVdfPath, write: () => mergeLocalVdf(layout.localVdfPath, computeConnectCacheHdr(login), encryptedHex) },
-  ], signal, () => onProgress({ accountId: account.id, step: 'launching-steam' }));
-  if (result.ok) onProgress({ accountId: account.id, step: 'done' });
-  return result;
+  ], signal, async () => {
+    onProgress({ accountId: account.id, step: 'launching-steam' });
+    if (verifyAccount && !await verifyAccount(steamId)) throw new Error(accountChanged().error);
+  });
+  if (!result.ok) return result;
+  onProgress({ accountId: account.id, step: 'done' });
+  return { ok: true, steamId };
 };

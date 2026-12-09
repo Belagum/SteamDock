@@ -2,11 +2,40 @@ import { join } from 'node:path';
 
 export const app = {
   getLocale: () => 'en-US',
+  getVersion: () => '1.0.0',
+  isPackaged: false,
+  requestSingleInstanceLock: () => true,
+  setAppUserModelId: (_id: string) => {},
+  whenReady: async () => {},
+  on: (_name: string, _listener: unknown) => {},
   getPath: () => {
     const testDir = process.env.STEAMDOCK_TEST_DIR;
     if (!testDir) throw new Error('Tests must run through tests/run.mjs');
     return join(testDir, `vault-${process.pid}`);
   },
+};
+
+export class BrowserWindow {
+  static current: BrowserWindow;
+
+  constructor() { BrowserWindow.current = this; }
+
+  webContents = {
+    mainFrame: {},
+    on: (_name: string, _listener: unknown) => {},
+    setWindowOpenHandler: (_handler: unknown) => {},
+    send: (_name: string, ..._args: unknown[]) => {},
+  };
+  on(_name: string, _listener: unknown) {}
+  isDestroyed() { return false; }
+  async loadFile(_path: string) {}
+  async loadURL(_url: string) {}
+}
+
+export const clipboard = {
+  readText: () => '',
+  writeText: (_value: string) => {},
+  clear: () => {},
 };
 
 export const safeStorage = {

@@ -27,20 +27,30 @@ try {
     sourcemap: 'inline',
     tsconfig: join(root, 'tsconfig.node.json'),
     plugins: [{
-      name: 'electron-test-double',
+      name: 'desktop-test-doubles',
       setup(build) {
         build.onResolve({ filter: /^electron$/ }, () => ({
           path: join(testDir, 'fixtures', 'electron.ts'),
         }));
+        build.onResolve({ filter: /^\.\/(paths|control)$/ }, ({ importer, path }) => {
+          const source = importer.replaceAll('\\', '/');
+          if (source.endsWith('/steam/index.ts') ||
+              (path === './paths' && source.endsWith('/steam/local-scanner.ts')) ||
+              (path === './control' && source.endsWith('/steam/login-transaction.ts'))) {
+            return { path: join(testDir, 'fixtures', 'steam-login.ts') };
+          }
+        });
       },
     }],
   });
+  const env = { ...process.env, STEAMDOCK_TEST_DIR: outDir };
+  delete env.ELECTRON_RENDERER_URL;
   const result = spawnSync(process.execPath, [
     '--enable-source-maps', '--test',
     ...tests.map((name) => join(outDir, name.replace(/\.ts$/, '.mjs'))),
   ], {
     cwd: root,
-    env: { ...process.env, STEAMDOCK_TEST_DIR: outDir },
+    env,
     stdio: 'inherit',
   });
   if (result.error) throw result.error;

@@ -236,6 +236,49 @@ const storedAccountSteamId = (account: StoredSteamAccount): string | null =>
   account.steamId ?? account.guard?.steamId ??
   (account.authKind === 'token' ? inspectSteamJwt(account.secret)?.steamId ?? null : null);
 
+export const accountSteamIdMismatch = (account: StoredSteamAccount, steamId: string): boolean => {
+  const token = account.guard?.mobileRefreshToken;
+  return (account.steamId != null && account.steamId !== steamId) ||
+    steamIdMismatch(account.guard?.steamId, steamId) ||
+    steamIdMismatch(token ? inspectSteamJwt(token)?.steamId : null, steamId);
+};
+
+export const isLoginSnapshotCurrent = (
+  signedIn: StoredSteamAccount,
+  current: StoredSteamAccount | null | undefined,
+  resolvedSteamId?: string,
+): current is StoredSteamAccount =>
+  Boolean(current &&
+    current.id === signedIn.id &&
+    current.login.toLowerCase() === signedIn.login.toLowerCase() &&
+    current.authKind === signedIn.authKind &&
+    current.secret === signedIn.secret &&
+    current.sharedSecret === signedIn.sharedSecret &&
+    (current.guard?.mobileRefreshToken ?? null) === (signedIn.guard?.mobileRefreshToken ?? null) &&
+    (resolvedSteamId === undefined || !accountSteamIdMismatch(current, resolvedSteamId)));
+
+const withGuardSteamId = (account: StoredSteamAccount, steamId: string | null): StoredSteamAccount =>
+  account.steamId == null && steamId !== null
+    ? { ...account, steamId, ...(account.authKind === 'password' ? { steamIdFromGuard: true } : {}) }
+    : account;
+
+const withVerifiedSteamId = (account: StoredSteamAccount, steamId: string): StoredSteamAccount => {
+  const updated = { ...account, steamId };
+  if (updated.authKind === 'password') {
+    updated.steamIdFromGuard = false;
+  } else {
+    delete updated.steamIdFromGuard;
+  }
+  return updated;
+};
+
+const withoutGuardSteamId = (account: StoredSteamAccount): StoredSteamAccount => {
+  if (account.authKind !== 'password' || account.steamIdFromGuard !== true) return account;
+  const updated = { ...account, steamId: null };
+  delete updated.steamIdFromGuard;
+  return updated;
+};
+
 export const buildStoredGuardFromParsed = (
   parsed: ParsedGuardInput,
   opts?: {
@@ -396,13 +439,12 @@ const readVault = async (): Promise<PersistedData> => {
       if (acc.authKind === 'password') {
         const parsed = parseSteamTokenInput(acc.secret);
         if (parsed?.steamId) {
-          next = {
+          next = withVerifiedSteamId({
             ...acc,
             authKind: 'token',
             secret: parsed.token,
-            steamId: parsed.steamId,
             login: acc.login || parsed.login || '',
-          };
+          }, parsed.steamId);
         }
       }
       const guard = normalizeStoredGuard(next.guard, next.sharedSecret ?? null, {
@@ -410,12 +452,18 @@ const readVault = async (): Promise<PersistedData> => {
         steamId: next.steamId,
         createdAt: next.createdAt,
       });
-      return {
+      const hasLegacyPasswordSteamId = next.authKind === 'password' &&
+        next.steamIdFromGuard === undefined && next.steamId != null;
+      const legacyGuardSteamId = hasLegacyPasswordSteamId &&
+        next.steamId === guard?.steamId && next.lastLoginAt === null &&
+        !(next.lastCheck?.status === 'ok' && next.lastCheck.steamId === next.steamId);
+      return withGuardSteamId({
         ...next,
-        steamId: next.steamId ?? guard?.steamId ?? null,
+        steamId: next.steamId ?? null,
+        ...(hasLegacyPasswordSteamId ? { steamIdFromGuard: legacyGuardSteamId } : {}),
         sharedSecret: guard?.sharedSecret ?? null,
         guard,
-      };
+      }, guard?.steamId ?? null);
     });
   } catch (err) {
     throw new Error(
@@ -603,6 +651,11 @@ export const getStoredAccount = async (id: string): Promise<StoredSteamAccount |
   return data.accounts.find((a) => a.id === id) ?? null;
 };
 
+export const verifyLoginSnapshot = withVaultWrite(
+  async (signedIn: StoredSteamAccount, resolvedSteamId: string): Promise<boolean> =>
+    isLoginSnapshotCurrent(signedIn, await getStoredAccount(signedIn.id), resolvedSteamId),
+);
+
 const findMatchingStandaloneGuard = (
   guards: StoredStandaloneGuard[],
   identity: { login: string; steamId: string | null },
@@ -671,7 +724,9 @@ export const upsertAccount = withVaultWrite(
         authKind === 'password' && existing?.authKind === 'password' ? existing.steamId : null;
     }
 
-    const existingSteamId = existing ? storedAccountSteamId(existing) : null;
+    const clearingGuardSteamId = input.clearGuard && existing?.authKind === 'password' &&
+      existing.steamIdFromGuard === true;
+    const existingSteamId = existing && !clearingGuardSteamId ? storedAccountSteamId(existing) : null;
     const incomingTokenSteamId = (parsedFromSecret ?? parsedFromLogin)?.steamId;
     if (steamIdMismatch(existingSteamId, incomingTokenSteamId)) {
       return { ok: false, error: steamIdMismatchMessage() };
@@ -711,6 +766,7 @@ export const upsertAccount = withVaultWrite(
       };
     }
     if (loginChanged && authKind === 'password') steamId = null;
+    if (clearingGuardSteamId && authKind === 'password') steamId = null;
     if (!secret) {
       return { ok: false, error: m('Укажите токен или пароль', 'Enter a token or password') };
     }
@@ -751,9 +807,6 @@ export const upsertAccount = withVaultWrite(
         login: rawLogin,
         steamId,
       });
-      if (!steamId && guard.steamId) {
-        steamId = guard.steamId;
-      }
     } else if ((!existing || input.linkStandaloneGuardId) && !guard) {
       const matched = findMatchingStandaloneGuard(
         nextGuards,
@@ -765,9 +818,7 @@ export const upsertAccount = withVaultWrite(
           return { ok: false, error: steamIdMismatchMessage() };
         }
         guard = matched.guard;
-        if (!steamId && (matched.steamId ?? matched.guard.steamId)) {
-          steamId = matched.steamId ?? matched.guard.steamId;
-        }
+        guard = { ...guard, steamId: guard.steamId ?? matched.steamId };
         nextGuards = nextGuards.filter((g) => g.id !== matched.id);
         linkedStandaloneGuard = true;
       }
@@ -806,15 +857,17 @@ export const upsertAccount = withVaultWrite(
             ? null
             : existing.lastCheck,
       };
-      const nextAccounts = data.accounts.map((a) => (a.id === existing.id ? updated : a));
+      if (authKind === 'token' || steamId === null) delete updated.steamIdFromGuard;
+      const saved = withGuardSteamId(updated, guard?.steamId ?? null);
+      const nextAccounts = data.accounts.map((a) => (a.id === existing.id ? saved : a));
       await saveData({ ...data, accounts: nextAccounts, guards: nextGuards });
       return {
-        ok: true, account: toAccountView(updated), linkedStandaloneGuard,
+        ok: true, account: toAccountView(saved), linkedStandaloneGuard,
         ...(preservedOldGuardAsStandalone ? { preservedOldGuardAsStandalone } : {}),
       };
     }
 
-    const created: StoredSteamAccount = {
+    const created = withGuardSteamId({
       id: randomUUID(),
       label,
       login: rawLogin,
@@ -826,7 +879,7 @@ export const upsertAccount = withVaultWrite(
       note,
       createdAt: Date.now(),
       lastLoginAt: null,
-    };
+    }, guard?.steamId ?? null);
     await saveData({
       ...data,
       accounts: [created, ...data.accounts],
@@ -854,9 +907,7 @@ export const bulkImportAccounts = withVaultWrite(
     const newlyAdded = new Set<string>();
     const attachGuard = (target: StoredSteamAccount, guard: StoredGuardData, steamId = guard.steamId) => {
       const index = nextAccounts.findIndex((a) => a.id === target.id);
-      nextAccounts[index] = {
-        ...target, guard, sharedSecret: guard.sharedSecret, steamId: target.steamId ?? steamId,
-      };
+      nextAccounts[index] = withGuardSteamId({ ...target, guard, sharedSecret: guard.sharedSecret }, steamId);
     };
 
     for (let i = 0; i < lines.length; i++) {
@@ -967,11 +1018,11 @@ export const bulkImportAccounts = withVaultWrite(
         }
         guard = buildStoredGuardFromParsed(parsedGuard, { login });
       }
-      const entry: StoredSteamAccount = {
+      const entry = withGuardSteamId({
         id: randomUUID(),
         label: login,
         login,
-        steamId: guard?.steamId ?? null,
+        steamId: null,
         authKind: 'password',
         secret: password,
         sharedSecret: guard?.sharedSecret ?? null,
@@ -979,7 +1030,7 @@ export const bulkImportAccounts = withVaultWrite(
         note: '',
         createdAt: Date.now() + i,
         lastLoginAt: null,
-      };
+      }, guard?.steamId ?? null);
       nextAccounts.unshift(entry);
       newlyAdded.add(entry.id);
       added++;
@@ -1198,12 +1249,11 @@ export const importMafiles = withVaultWrite(
             login: acc.login,
             steamId: acc.steamId,
           });
-          nextAccounts[accIdx] = {
+          nextAccounts[accIdx] = withGuardSteamId({
             ...acc,
-            steamId: acc.steamId ?? built.steamId,
             sharedSecret: built.sharedSecret,
             guard: built,
-          };
+          }, built.steamId);
           if (hadGuard) replaced++;
           else linked++;
           entryIds.push(acc.id);
@@ -1258,12 +1308,11 @@ export const importMafiles = withVaultWrite(
               login: acc.login,
               steamId: acc.steamId,
             });
-            nextAccounts[matchedIdx] = {
+            nextAccounts[matchedIdx] = withGuardSteamId({
               ...acc,
-              steamId: acc.steamId ?? built.steamId,
               sharedSecret: built.sharedSecret,
               guard: built,
-            };
+            }, built.steamId);
             if (acc.guard) replaced++;
             else linked++;
             entryIds.push(acc.id);
@@ -1374,7 +1423,7 @@ export const saveGuardForEntry = withVaultWrite(
     const accIdx = data.accounts.findIndex((a) => a.id === entryId);
     if (accIdx >= 0) {
       const acc = data.accounts[accIdx]!;
-      if (steamIdMismatch(storedAccountSteamId(acc), steamId ?? guard?.steamId) ||
+      if (steamIdMismatch(storedAccountSteamId(acc), issuedSteamId ?? meta?.expected?.steamId) ||
           (meta?.expected?.source === 'account' &&
             acc.login.toLowerCase() !== meta.expected.login.toLowerCase()) ||
           (meta?.expected && (acc.guard?.sharedSecret ?? null) !==
@@ -1382,12 +1431,16 @@ export const saveGuardForEntry = withVaultWrite(
         throw new Error(steamIdMismatchMessage());
       }
       const nextAccounts = [...data.accounts];
-      nextAccounts[accIdx] = {
+      const updated = {
         ...acc,
-        steamId: steamId ?? guard?.steamId ?? acc.steamId,
         sharedSecret: guard?.sharedSecret ?? null,
         guard,
       };
+      if (steamId != null) {
+        nextAccounts[accIdx] = withVerifiedSteamId(updated, steamId);
+      } else {
+        nextAccounts[accIdx] = guard ? withGuardSteamId(updated, guard.steamId) : withoutGuardSteamId(updated);
+      }
       await saveData({ ...data, accounts: nextAccounts });
       return entryId;
     }
@@ -1526,19 +1579,16 @@ export const promoteStandaloneGuard = withVaultWrite(
     if (parsedFromSecret) {
       secret = parsedFromSecret.token;
       authKind = 'token';
-      steamId = parsedFromSecret.steamId ?? steamId;
+      steamId = parsedFromSecret.steamId;
       if (!rawLogin && parsedFromSecret.login) rawLogin = parsedFromSecret.login;
     } else if (parsedFromLogin) {
       secret = parsedFromLogin.token;
       authKind = 'token';
-      steamId = parsedFromLogin.steamId ?? steamId;
+      steamId = parsedFromLogin.steamId;
       rawLogin = parsedFromLogin.login ?? sg.login;
-    } else if (rawSecret) {
-      authKind = looksLikeSteamJwt(rawSecret) ? 'token' : 'password';
     }
 
-    const incomingSteamId = (parsedFromSecret ?? parsedFromLogin)?.steamId;
-    if (storedGuardIdentityError(incomingSteamId, sg) || storedGuardIdentityError(steamId, sg)) {
+    if (storedGuardIdentityError(steamId, sg)) {
       return { ok: false, error: steamIdMismatchMessage() };
     }
 
@@ -1566,6 +1616,7 @@ export const promoteStandaloneGuard = withVaultWrite(
       authKind,
       secret,
       sharedSecret: sg.guard.sharedSecret,
+      ...(authKind === 'password' && steamId ? { steamIdFromGuard: true } : {}),
       guard: {
         ...sg.guard,
         accountName: sg.guard.accountName ?? rawLogin,
@@ -1609,10 +1660,12 @@ export const deleteAccount = withVaultWrite(
   },
 );
 
-export const markLastLogin = withVaultWrite(async (id: string, steamId?: string): Promise<void> => {
+export const markLastLogin = withVaultWrite(async (signedIn: StoredSteamAccount, steamId: string): Promise<void> => {
   const data = await loadData();
-  const next = data.accounts.map((a) =>
-    a.id === id ? { ...a, lastLoginAt: Date.now(), steamId: steamId ?? a.steamId } : a,
+  const current = data.accounts.find((account) => account.id === signedIn.id);
+  if (!isLoginSnapshotCurrent(signedIn, current, steamId)) return;
+  const next = data.accounts.map((account) =>
+    account.id === current.id ? withVerifiedSteamId({ ...account, lastLoginAt: Date.now() }, steamId) : account,
   );
   await saveData({ ...data, accounts: next });
 });
@@ -1635,11 +1688,12 @@ export const saveAccountCheck = withVaultWrite(
       return null;
     }
     const saved = preserveCheckNickname(result, current.lastCheck);
-    const next = data.accounts.map((account) =>
-      account.id === current.id
-        ? { ...account, steamId: saved.steamId ?? account.steamId, lastCheck: saved }
-        : account,
-    );
+    if (saved.steamId && accountSteamIdMismatch(current, saved.steamId)) return null;
+    const updated = { ...current, lastCheck: saved };
+    const verified = saved.status === 'ok' && saved.steamId != null
+      ? withVerifiedSteamId(updated, saved.steamId)
+      : updated;
+    const next = data.accounts.map((account) => account.id === current.id ? verified : account);
     await saveData({ ...data, accounts: next });
     return saved;
   },

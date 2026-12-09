@@ -1,3 +1,4 @@
+import { encodeCs2FriendCode } from '@shared/cs2-friend-code';
 import type { GuardEntryView } from '@shared/types';
 import {
   AlertTriangle,
@@ -9,8 +10,9 @@ import {
   QrCode,
   RefreshCw,
 } from 'lucide-react';
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import { useI18n } from '../../i18n';
+import { Cs2FriendCodeButton } from '../Cs2FriendCodeButton';
 import { Tooltip } from '../Tooltip';
 import { guardAvatarStyleFor, guardInitialsFor } from './guardAvatar';
 
@@ -23,6 +25,7 @@ interface GuardHeroCardProps {
   syncingTime: boolean;
   onSyncTime: () => void;
   onCopyCode: (code: string) => boolean;
+  onCopyCs2Code: (code: string) => Promise<boolean>;
   onOpenQr: () => void;
   onOpenConnectSession: () => void;
   onOpenPromote: () => void;
@@ -40,6 +43,7 @@ export const GuardHeroCard = ({
   syncingTime,
   onSyncTime,
   onCopyCode,
+  onCopyCs2Code,
   onOpenQr,
   onOpenConnectSession,
   onOpenPromote,
@@ -49,6 +53,8 @@ export const GuardHeroCard = ({
 }: GuardHeroCardProps) => {
   const { l } = useI18n();
   const [copied, setCopied] = useState(false);
+  const steamId = entry.steamId ?? entry.pcSteamId;
+  const cs2FriendCode = useMemo(() => encodeCs2FriendCode(steamId), [steamId]);
 
   const avatarStyle = guardAvatarStyleFor(entry.login || entry.label);
   const initials = guardInitialsFor(entry.label, entry.login);
@@ -123,14 +129,13 @@ export const GuardHeroCard = ({
             </div>
             <div className="guard-hero-sub">
               {entry.login && <span>{entry.login}</span>}
-              {entry.steamId && (
-                <span className="mono">{entry.steamId}</span>
-              )}
+              {steamId && <span className="mono">{steamId}</span>}
               {entry.source === 'standalone' && (
                 <span className="guard-hero-sub-tag">
                   {entry.onPc ? l('На ПК', 'On PC') : l('standalone', 'standalone')}
                 </span>
               )}
+              {cs2FriendCode && <Cs2FriendCodeButton code={cs2FriendCode} onCopy={onCopyCs2Code} />}
             </div>
           </div>
         </div>

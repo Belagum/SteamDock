@@ -1,13 +1,13 @@
 import { m } from '../i18n';
-import type { LoginResult } from '@shared/types';
 import { launchSteam } from './control';
 import type { SteamInstall } from './paths';
 import { prepareAutoLoginUser } from './registry';
 import { applySteamEdits, prepareVdfEdit, SteamRollbackError } from './steam-edits';
 
 type FileEdit = { path: string; write: () => Promise<void> };
+type LoginFailure = { ok: false; error: string };
 
-export const canceledLogin = (): LoginResult =>
+export const canceledLogin = (): LoginFailure =>
   ({ ok: false, error: m('Вход отменён', 'Sign-in canceled') });
 
 export const commitSteamLogin = async (
@@ -15,8 +15,8 @@ export const commitSteamLogin = async (
   login: string,
   files: FileEdit[],
   signal: AbortSignal,
-  onLaunching: () => void,
-): Promise<LoginResult> => {
+  onLaunching: () => void | Promise<void>,
+): Promise<{ ok: true } | LoginFailure> => {
   try {
     signal.throwIfAborted();
     const [fileEdits, autoLogin] = await Promise.all([
@@ -24,7 +24,7 @@ export const commitSteamLogin = async (
       prepareAutoLoginUser(install.layout, login),
     ]);
     await applySteamEdits([...fileEdits, ...autoLogin], async () => {
-      onLaunching();
+      await onLaunching();
       signal.throwIfAborted();
       await launchSteam(install, 'steam://open/games');
     }, signal);

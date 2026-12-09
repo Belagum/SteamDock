@@ -21,7 +21,9 @@
     "src/main/**/*",
     "src/preload/**/*",
     "src/renderer/components/guard/qrDecode.ts",
+    "src/renderer/components/guard/unlinkedAccounts.ts",
     "src/renderer/components/mafileInput.ts",
+    "src/renderer/latest-request.ts",
     "tests/**/*"
   ]
 }

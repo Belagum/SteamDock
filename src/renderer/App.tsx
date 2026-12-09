@@ -1,3 +1,4 @@
+import { encodeCs2FriendCode, matchesCs2FriendCode } from '@shared/cs2-friend-code';
 import {
   describeCooldownReason,
   detectLanguageFromLocale,
@@ -33,6 +34,7 @@ import {
   Shield,
   ShieldCheck,
   Trash2,
+  UserRoundPlus,
   X,
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
@@ -51,6 +53,7 @@ import { SteamPathPopover } from './components/SteamPathPopover';
 import { TitleBar } from './components/TitleBar';
 import { Tooltip } from './components/Tooltip';
 import { I18nProvider, pluralAccounts, pluralConfirmations, pluralGuards } from './i18n';
+import { beginLatestRequest } from './latest-request';
 
 type FilterKind = 'all' | 'token' | 'password';
 
@@ -157,6 +160,10 @@ export const App = () => {
   const guardSearchRef = useRef<HTMLInputElement | null>(null);
   const searchPulseTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const contextMenuSeq = useRef(0);
+  const refreshSeq = useRef(0);
+  const checksDuringRefresh = useRef<Set<AccountCheckResult> | null>(null);
+  const pcRefreshSeq = useRef(0);
+  const scanSeq = useRef(0);
   const toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const toastSeq = useRef(0);
 
@@ -195,29 +202,69 @@ export const App = () => {
     setGuardResults((prev) => ({ ...prev, [id]: result }));
   }, []);
 
-  const refreshAll = useCallback(async () => {
-    const [list, pcList, gList, cfg, status] = await Promise.all([
-      window.steamDock.accounts.list(),
+  const refreshAll = useCallback(async (reportLoadError = false) => {
+    const isCurrent = beginLatestRequest(refreshSeq);
+    const isCurrentPc = beginLatestRequest(pcRefreshSeq);
+    const progressChecks = new Set<AccountCheckResult>();
+    checksDuringRefresh.current = progressChecks;
+    const pcRequest = Promise.allSettled([
       window.steamDock.pc.list(),
-      window.steamDock.guard.list(),
-      window.steamDock.settings.get(),
       window.steamDock.steam.status(),
     ]);
-    setAccounts(list);
-    setPcAccounts(pcList);
-    setGuardEntries(gList);
-    setSettings(cfg);
-    setSteamStatus(status);
-    setLoadError(null);
+    try {
+      const [list, gList, cfg] = await Promise.all([
+        window.steamDock.accounts.list(),
+        window.steamDock.guard.list(),
+        window.steamDock.settings.get(),
+      ]);
+      if (!isCurrent()) return;
+      checksDuringRefresh.current = null;
+      setAccounts((prev) => {
+        const byId = new Map(prev.map((item) => [item.id, item]));
+        return list.map((item) => {
+          const previous = byId.get(item.id);
+          const check = previous?.lastCheck;
+          if (!previous || !check || !progressChecks.has(check) ||
+              previous.login.toLowerCase() !== item.login.toLowerCase() ||
+              previous.authKind !== item.authKind ||
+              (item.lastCheck && check.checkedAt <= item.lastCheck.checkedAt) ||
+              (item.steamId != null && item.steamId !== previous.steamId)) return item;
+          return {
+            ...item,
+            lastCheck: check,
+            steamId: check.status === 'ok' ? check.steamId ?? item.steamId : item.steamId,
+          };
+        });
+      });
+      setGuardEntries(gList);
+      setSettings(cfg);
+      setLoadError(null);
+
+      const [pcList, status] = await pcRequest;
+      if (!isCurrent() || !isCurrentPc()) return;
+      if (pcList.status === 'rejected') throw pcList.reason;
+      if (status.status === 'rejected') throw status.reason;
+      setPcAccounts(pcList.value);
+      setSteamStatus(status.value);
+    } catch (err) {
+      if (!isCurrent()) return;
+      if (!reportLoadError) throw err;
+      setLoadError(err instanceof Error ? err.message : String(err));
+    } finally {
+      if (isCurrent()) checksDuringRefresh.current = null;
+    }
   }, []);
 
   const rescanPc = useCallback(async (announce = false) => {
+    const isCurrentPc = beginLatestRequest(pcRefreshSeq);
+    const isCurrentScan = beginLatestRequest(scanSeq);
     setScanningPc(true);
     try {
       const [pcList, status] = await Promise.all([
         window.steamDock.pc.list(),
         window.steamDock.steam.status(),
       ]);
+      if (!isCurrentPc()) return;
       setPcAccounts(pcList);
       setSteamStatus(status);
       if (announce) {
@@ -230,17 +277,13 @@ export const App = () => {
         );
       }
     } finally {
-      setTimeout(() => setScanningPc(false), 260);
+      setTimeout(() => {
+        if (isCurrentScan()) setScanningPc(false);
+      }, 260);
     }
   }, [lang, l, showToast]);
 
-  const loadAccounts = useCallback(async () => {
-    try {
-      await refreshAll();
-    } catch (err) {
-      setLoadError(err instanceof Error ? err.message : String(err));
-    }
-  }, [refreshAll]);
+  const loadAccounts = useCallback(() => refreshAll(true), [refreshAll]);
 
   useEffect(() => {
     void loadAccounts();
@@ -282,10 +325,11 @@ export const App = () => {
       if (evt.result) {
         const res = evt.result;
         if (evt.scope === 'vault') {
+          checksDuringRefresh.current?.add(res);
           setAccounts((prev) =>
             prev.map((a) =>
               a.id === evt.accountId
-                ? { ...a, steamId: res.steamId ?? a.steamId, lastCheck: res }
+                ? { ...a, steamId: res.status === 'ok' ? res.steamId ?? a.steamId : a.steamId, lastCheck: res }
                 : a,
             ),
           );
@@ -506,7 +550,8 @@ export const App = () => {
         a.login.toLowerCase().includes(q) ||
         a.note.toLowerCase().includes(q) ||
         (a.lastCheck?.nickname?.toLowerCase().includes(q) ?? false) ||
-        (a.steamId?.includes(q) ?? false)
+        (a.steamId?.includes(q) ?? false) ||
+        matchesCs2FriendCode(a.steamId, search)
       );
     });
   }, [accounts, search, filterKind, onlyBanned, onlyInvalid]);
@@ -521,7 +566,8 @@ export const App = () => {
         p.personaName.toLowerCase().includes(q) ||
         p.login.toLowerCase().includes(q) ||
         p.steamId.includes(q) ||
-        (p.lastCheck?.nickname?.toLowerCase().includes(q) ?? false)
+        (p.lastCheck?.nickname?.toLowerCase().includes(q) ?? false) ||
+        matchesCs2FriendCode(p.steamId, search)
       );
     });
   }, [pcAccounts, search, onlyBanned, onlyInvalid]);
@@ -915,6 +961,17 @@ export const App = () => {
     showToast('ok', l(`SteamID64 скопирован: ${steamId}`, `Copied SteamID64: ${steamId}`));
   };
 
+  const handleCopyCs2Code = async (code: string): Promise<boolean> => {
+    try {
+      await window.steamDock.copyText(code);
+      showToast('ok', l(`Код CS2 скопирован: ${code}`, `Copied CS2 friend code: ${code}`));
+      return true;
+    } catch {
+      showToast('err', l('Не удалось скопировать код CS2', 'Could not copy CS2 friend code'));
+      return false;
+    }
+  };
+
   const handleCopyGuardCode = async (account: SteamAccountView) => {
     const info = await window.steamDock.accounts.guardCode(account.id);
     if (!info) {
@@ -1068,6 +1125,7 @@ export const App = () => {
               onLaunchPcAccount={(acc) => void handleLoginPc(acc)}
               launchBusy={loggingInId !== null}
               onToast={showToast}
+              onCopyCs2Code={handleCopyCs2Code}
               appModalOpen={appModalOpen}
               onModalStateChange={setGuardModalOpen}
             />
@@ -1841,6 +1899,18 @@ export const App = () => {
 
       {contextMenu &&
         (() => {
+          const menuSeq = contextMenu.seq;
+          const closeMenu = () => setContextMenu((cur) => (cur?.seq === menuSeq ? null : cur));
+          const cs2FriendCode = encodeCs2FriendCode(contextMenu.account.steamId);
+          const copyCs2Code: ContextMenuEntry | null = cs2FriendCode ? {
+            kind: 'item',
+            id: 'copy-cs2-code',
+            label: l('Скопировать код CS2', 'Copy CS2 friend code'),
+            icon: <UserRoundPlus size={14} />,
+            hint: cs2FriendCode,
+            onClick: () => void handleCopyCs2Code(cs2FriendCode),
+          } : null;
+
           if (contextMenu.kind === 'vault') {
             const acc = contextMenu.account;
             const isLogging = loggingInId === acc.id;
@@ -1894,6 +1964,7 @@ export const App = () => {
                     },
                   ]
                 : []),
+              ...(copyCs2Code ? [copyCs2Code] : []),
               ...(acc.hasGuard
                 ? [
                     {
@@ -1944,13 +2015,13 @@ export const App = () => {
             ];
             return (
               <ContextMenu
-                key={contextMenu.seq}
+                key={`context-menu-${menuSeq}`}
                 x={contextMenu.x}
                 y={contextMenu.y}
                 headerTitle={acc.label}
                 headerSubtitle={acc.label !== acc.login ? acc.login : acc.steamId ?? undefined}
                 items={items}
-                onClose={() => setContextMenu(null)}
+                onClose={closeMenu}
               />
             );
           }
@@ -2047,6 +2118,7 @@ export const App = () => {
               icon: <Fingerprint size={14} />,
               onClick: () => handleCopySteamId(acc.steamId),
             },
+            ...(copyCs2Code ? [copyCs2Code] : []),
             { kind: 'divider', id: 'div-del' },
             {
               kind: 'item',
@@ -2061,13 +2133,13 @@ export const App = () => {
           const title = acc.personaName || acc.login;
           return (
             <ContextMenu
-              key={contextMenu.seq}
+              key={`context-menu-${menuSeq}`}
               x={contextMenu.x}
               y={contextMenu.y}
               headerTitle={title}
               headerSubtitle={title.toLowerCase() !== acc.login.toLowerCase() ? acc.login : acc.steamId}
               items={items}
-              onClose={() => setContextMenu(null)}
+              onClose={closeMenu}
             />
           );
         })()}

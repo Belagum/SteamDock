@@ -1,3 +1,4 @@
+import { encodeCs2FriendCode } from '@shared/cs2-friend-code';
 import type {
   AuthorizedDeviceView,
   GuardEntryConfirmationsResult,
@@ -25,6 +26,7 @@ import {
 import { type RefObject, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { useI18n } from '../../i18n';
+import { Cs2FriendCodeButton } from '../Cs2FriendCodeButton';
 import { GuardConfirmationDetailsModal } from './GuardConfirmationDetailsModal';
 import { GuardConfirmationsPane } from './GuardConfirmationsPane';
 import { GuardConnectSessionModal } from './GuardConnectSessionModal';
@@ -35,12 +37,9 @@ import { GuardKeysPane } from './GuardKeysPane';
 import { GuardLifecycleModal, type LifecycleModalMode } from './GuardLifecycleModal';
 import { GuardPromoteModal } from './GuardPromoteModal';
 import { GuardQrModal } from './GuardQrModal';
-import {
-  type GuardSelection,
-  GuardSidebar,
-  type UnlinkedGuardAccount,
-} from './GuardSidebar';
+import { type GuardSelection, GuardSidebar } from './GuardSidebar';
 import { guardAvatarStyleFor, guardInitialsFor } from './guardAvatar';
+import { getUnlinkedAccounts, type UnlinkedGuardAccount } from './unlinkedAccounts';
 import type { GuardClockState } from './useGuardClock';
 
 const withoutId = (ids: ReadonlySet<string>, id: string) => {
@@ -72,6 +71,7 @@ interface GuardViewProps {
   onLaunchPcAccount: (account: PcSteamAccountView) => void;
   launchBusy: boolean;
   onToast: (kind: 'ok' | 'err', text: string) => void;
+  onCopyCs2Code: (code: string) => Promise<boolean>;
   appModalOpen: boolean;
   onModalStateChange: (open: boolean) => void;
 }
@@ -97,64 +97,15 @@ export const GuardView = ({
   onLaunchPcAccount,
   launchBusy,
   onToast,
+  onCopyCs2Code,
   appModalOpen,
   onModalStateChange,
 }: GuardViewProps) => {
   const { l } = useI18n();
-  const unlinkedAccounts = useMemo<UnlinkedGuardAccount[]>(() => {
-    const out: UnlinkedGuardAccount[] = [];
-    const coveredSids = new Set<string>();
-    const coveredLogins = new Set<string>();
-
-    for (const a of accounts) {
-      if (a.steamId) coveredSids.add(a.steamId);
-      if (a.login) coveredLogins.add(a.login.trim().toLowerCase());
-      if (!a.hasGuard) {
-        out.push({
-          id: a.id,
-          source: 'vault',
-          label: a.label,
-          login: a.login,
-          steamId: a.steamId,
-          note: a.note,
-          hasSavedSession: true,
-          authKind: a.authKind,
-          vaultAccount: a,
-        });
-      }
-    }
-
-    for (const e of entries) {
-      if (e.steamId) coveredSids.add(e.steamId);
-      if (e.pcSteamId) coveredSids.add(e.pcSteamId);
-      if (e.login) coveredLogins.add(e.login.trim().toLowerCase());
-      if (e.pcLogin) coveredLogins.add(e.pcLogin.trim().toLowerCase());
-    }
-
-    for (const pc of pcAccounts) {
-      const loginLower = pc.login.trim().toLowerCase();
-      if (
-        (pc.vaultAccountId && accounts.some((a) => a.id === pc.vaultAccountId)) ||
-        coveredSids.has(pc.steamId) ||
-        (loginLower && coveredLogins.has(loginLower))
-      ) {
-        continue;
-      }
-      out.push({
-        id: `pc:${pc.steamId}`,
-        source: 'pc',
-        label: pc.personaName || pc.login,
-        login: pc.login,
-        steamId: pc.steamId,
-        note: '',
-        hasSavedSession: pc.hasSavedSession,
-        authKind: null,
-        pcAccount: pc,
-      });
-    }
-
-    return out;
-  }, [accounts, entries, pcAccounts]);
+  const unlinkedAccounts = useMemo(
+    () => getUnlinkedAccounts(accounts, entries, pcAccounts),
+    [accounts, entries, pcAccounts],
+  );
 
   const [selection, setSelection] = useState<GuardSelection>(() =>
     entries.length > 0
@@ -302,6 +253,8 @@ export const GuardView = ({
         : null,
     [selection, unlinkedAccounts],
   );
+  const unlinkedSteamId = selectedUnlinked?.steamId;
+  const unlinkedCs2Code = useMemo(() => encodeCs2FriendCode(unlinkedSteamId), [unlinkedSteamId]);
 
   const pendingCounts = useMemo(() => {
     const out: Record<string, number> = {};
@@ -863,6 +816,7 @@ export const GuardView = ({
                       timeSyncedAt={clock.timeSyncedAt}
                       syncingTime={clock.syncingTime}
                       onSyncTime={() => void handleSyncTime()}
+                      onCopyCs2Code={onCopyCs2Code}
                       onCopyCode={(code) => {
                         if (clock.getCurrentCode(selectedEntry.id) !== code) return false;
                         void window.steamDock.copyText(code);
@@ -1106,6 +1060,9 @@ export const GuardView = ({
                         <span>{selectedUnlinked.login}</span>
                         {selectedUnlinked.steamId && (
                           <span className="mono">{selectedUnlinked.steamId}</span>
+                        )}
+                        {unlinkedCs2Code && (
+                          <Cs2FriendCodeButton code={unlinkedCs2Code} onCopy={onCopyCs2Code} />
                         )}
                       </div>
                     </div>

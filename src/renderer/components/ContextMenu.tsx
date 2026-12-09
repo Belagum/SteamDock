@@ -35,6 +35,7 @@ export const ContextMenu = ({
   onClose,
 }: ContextMenuProps) => {
   const menuRef = useRef<HTMLDivElement | null>(null);
+  const closeTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [closing, setClosing] = useState(false);
   const [pos, setPos] = useState<{ left: number; top: number; origin: string }>({
     left: x,
@@ -44,28 +45,33 @@ export const ContextMenu = ({
   const [focusIdx, setFocusIdx] = useState<number>(-1);
 
   const requestClose = useCallback(() => {
-    if (closing) return;
+    if (closeTimer.current !== null) return;
     setClosing(true);
-    setTimeout(onClose, 110);
-  }, [closing, onClose]);
+    closeTimer.current = setTimeout(onClose, 110);
+  }, [onClose]);
+
+  useLayoutEffect(() => () => {
+    if (closeTimer.current !== null) clearTimeout(closeTimer.current);
+  }, []);
 
   useLayoutEffect(() => {
     const el = menuRef.current;
     if (!el) return;
-    const rect = el.getBoundingClientRect();
+    const width = el.offsetWidth || el.getBoundingClientRect().width;
+    const height = el.offsetHeight || el.getBoundingClientRect().height;
     const vw = window.innerWidth;
     const vh = window.innerHeight;
 
-    const flipX = x + rect.width + EDGE_MARGIN > vw;
-    const flipY = y + rect.height + EDGE_MARGIN > vh;
+    const flipX = x + width + EDGE_MARGIN > vw;
+    const flipY = y + height + EDGE_MARGIN > vh;
 
     const left = Math.max(
       EDGE_MARGIN,
-      Math.min(flipX ? x - rect.width : x, vw - rect.width - EDGE_MARGIN),
+      Math.min(flipX ? x - width : x, vw - width - EDGE_MARGIN),
     );
     const top = Math.max(
       EDGE_MARGIN,
-      Math.min(flipY ? y - rect.height : y, vh - rect.height - EDGE_MARGIN),
+      Math.min(flipY ? y - height : y, vh - height - EDGE_MARGIN),
     );
 
     const origin = `${flipY ? 'bottom' : 'top'} ${flipX ? 'right' : 'left'}`;

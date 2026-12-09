@@ -1719,7 +1719,7 @@ button.ban-badge:active:not(:disabled) {
 .context-menu {
   position: fixed;
   min-width: 214px;
-  max-width: 268px;
+  max-width: 292px;
   padding: 5px;
   border-radius: 11px;
   background: rgba(20, 21, 27, 0.96);

@@ -1,4 +1,5 @@
-import type { GuardEntryView, PcSteamAccountView, SteamAccountView } from '@shared/types';
+import { matchesCs2FriendCode } from '@shared/cs2-friend-code';
+import type { GuardEntryView } from '@shared/types';
 import {
   AlertTriangle,
   Check,
@@ -13,19 +14,7 @@ import {
 import { type RefObject, useMemo, useState } from 'react';
 import { useI18n } from '../../i18n';
 import { guardAvatarStyleFor, guardInitialsFor } from './guardAvatar';
-
-export interface UnlinkedGuardAccount {
-  id: string;
-  source: 'vault' | 'pc';
-  label: string;
-  login: string;
-  steamId: string | null;
-  note: string;
-  hasSavedSession: boolean;
-  authKind: 'token' | 'password' | null;
-  vaultAccount?: SteamAccountView;
-  pcAccount?: PcSteamAccountView;
-}
+import type { UnlinkedGuardAccount } from './unlinkedAccounts';
 
 export type GuardSelection =
   | { kind: 'inbox' }
@@ -96,14 +85,17 @@ export const GuardSidebar = ({
 
   const filteredEntries = useMemo(() => {
     if (!q) return entries;
-    return entries.filter(
-      (e) =>
+    return entries.filter((e) => {
+      const steamId = e.steamId ?? e.pcSteamId;
+      return (
         e.label.toLowerCase().includes(q) ||
         e.login.toLowerCase().includes(q) ||
         e.note.toLowerCase().includes(q) ||
-        (e.steamId?.includes(q) ?? false),
-    );
-  }, [entries, q]);
+        (steamId?.includes(q) ?? false) ||
+        matchesCs2FriendCode(steamId, search)
+      );
+    });
+  }, [entries, q, search]);
 
   const filteredUnlinked = useMemo(() => {
     if (!q) return unlinkedAccounts;
@@ -112,9 +104,10 @@ export const GuardSidebar = ({
         a.label.toLowerCase().includes(q) ||
         a.login.toLowerCase().includes(q) ||
         a.note.toLowerCase().includes(q) ||
-        (a.steamId?.includes(q) ?? false),
+        (a.steamId?.includes(q) ?? false) ||
+        matchesCs2FriendCode(a.steamId, search),
     );
-  }, [unlinkedAccounts, q]);
+  }, [unlinkedAccounts, q, search]);
 
   const triggerCopy = (e: React.MouseEvent, entry: GuardEntryView, code: string) => {
     e.stopPropagation();

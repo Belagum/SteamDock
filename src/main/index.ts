@@ -59,6 +59,7 @@ import {
   savePcCheck,
   updateSettings,
   upsertAccount,
+  verifyLoginSnapshot,
 } from './store';
 
 const __dirname = fileURLToPath(new URL('.', import.meta.url));
@@ -169,9 +170,14 @@ const matchVaultAccount = (
   allowUnverified = false,
 ): StoredSteamAccount | undefined => {
   const login = target.login.toLowerCase();
-  const candidates = accounts.filter((account) => account.login.toLowerCase() === login);
-  return candidates.find((account) => account.steamId === target.steamId) ??
-    (allowUnverified ? candidates.find((account) => account.steamId === null) : undefined);
+  const sameLogin = (account: StoredSteamAccount) => account.login.toLowerCase() === login;
+  const verified = (account: StoredSteamAccount) => account.steamId === target.steamId && !account.steamIdFromGuard;
+  return accounts.find((account) => verified(account) && sameLogin(account)) ??
+    accounts.find(verified) ??
+    accounts.find((account) => account.steamId === target.steamId && sameLogin(account)) ??
+    (allowUnverified
+      ? accounts.find((account) => account.steamId === null && sameLogin(account))
+      : undefined);
 };
 
 let steamChangeInProgress = false;
@@ -657,13 +663,14 @@ const registerIpc = () => {
           askGuardCode: (kind) => promptGuardCode('login', controller.signal, {
             accountId: acc.id, login: acc.login, kind,
           }),
+          verifyAccount: (steamId) => verifyLoginSnapshot(acc, steamId),
           signal: controller.signal,
         });
 
-        if (result.ok) {
-          await markLastLogin(acc.id).catch((err) => console.warn('[steam] could not save last login', err));
-        }
-        return result;
+        if (!result.ok) return result;
+        await markLastLogin(acc, result.steamId)
+          .catch((err) => console.warn('[steam] could not save last login', err));
+        return { ok: true };
       } finally {
         if (activeLoginAbort === controller) activeLoginAbort = null;
         dismissGuardPrompts('login', controller.signal);
