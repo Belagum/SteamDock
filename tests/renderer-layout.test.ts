@@ -21,7 +21,7 @@ const browser = [
   ),
 ].find((path) => path && existsSync(path));
 
-test('Chromium renders the 780px layout and handles refresh and context menu races', {
+test('Chromium renders the 780×460 layout and handles pinning, refresh, and context menu races', {
   skip: !browser && 'Set STEAMDOCK_TEST_BROWSER to a Chromium browser executable',
 }, async () => {
   assert.ok(browser);
@@ -60,7 +60,7 @@ test('Chromium renders the 780px layout and handles refresh and context menu rac
     `<script>${script.replace(/<\/script/gi, '<\\/script')}</script>`;
   // An iframe fixes the CSS viewport independently of the browser's native window decorations.
   await writeFile(html, `<!doctype html><meta charset="utf-8"><output id="result">PENDING</output>
-    <iframe width="780" height="610" style="border:0"></iframe>
+    <iframe width="780" height="460" style="border:0"></iframe>
     <script>
       const frame = document.querySelector('iframe');
       addEventListener('message', event => {
@@ -70,7 +70,7 @@ test('Chromium renders the 780px layout and handles refresh and context menu rac
     </script>`);
   const result = spawnSync(browser, [
     '--headless', '--disable-gpu', '--no-sandbox', '--no-first-run', '--disable-background-networking',
-    '--window-size=1000,800', '--virtual-time-budget=5000',
+    '--window-size=1000,800', '--virtual-time-budget=8000',
     `--user-data-dir=${join(directory, 'profile')}`, '--dump-dom', pathToFileURL(realpathSync.native(html)).href,
   ], { encoding: 'utf8', maxBuffer: 8 * 1024 * 1024, timeout: 20_000, windowsHide: true });
 

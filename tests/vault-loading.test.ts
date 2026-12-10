@@ -3,7 +3,7 @@ import { promises as fs } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
 import type { StoredSteamAccount } from '../src/main/steam/index';
-import { getStoredAccount, upsertAccount } from '../src/main/store';
+import { getStoredAccount, listAccounts, upsertAccount } from '../src/main/store';
 import { app, BrowserWindow, handlers } from './fixtures/electron';
 import { steamProcessCalls } from './fixtures/steam-login';
 
@@ -31,6 +31,8 @@ await fs.writeFile(vaultPath, 'SDJ1' + JSON.stringify({
       guard: { sharedSecret, steamId: guardSteamId } as NonNullable<StoredSteamAccount['guard']>,
     }),
     account('legacy-token', { secret: token, steamId: guardSteamId, steamIdFromGuard: true }),
+    account('unmarked-legacy-token', { secret: token, steamId: guardSteamId }),
+    account('verified-conflicting-token', { secret: token, steamId: guardSteamId, steamIdFromGuard: false }),
     account('verified-failed-recheck', {
       steamId: guardSteamId,
       steamIdFromGuard: false,
@@ -70,9 +72,28 @@ test('legacy hydration records Guard provenance and drops it when converting a s
   assert.equal(migrated?.authKind, 'token');
   assert.equal(migrated?.steamId, steamId);
   assert.equal(migrated?.steamIdFromGuard, undefined);
+  const unmarked = await getStoredAccount('unmarked-legacy-token');
+  assert.equal(unmarked?.authKind, 'token');
+  assert.equal(unmarked?.steamId, steamId);
+  const verified = await getStoredAccount('verified-conflicting-token');
+  assert.equal(verified?.authKind, 'token');
+  assert.equal(verified?.steamId, guardSteamId);
+  const sender = BrowserWindow.current.webContents;
+  assert.deepEqual(await handlers.get('steam:login')!({ sender, senderFrame: sender.mainFrame }, verified?.id), {
+    ok: false, error: 'SteamID mismatch. The token or maFile belongs to a different account.',
+  });
   const saved = JSON.parse((await fs.readFile(vaultPath)).subarray(4).toString('utf8')) as {
     accounts: StoredSteamAccount[];
+    pins: unknown;
   };
+  assert.equal((await fs.readFile(vaultPath)).subarray(0, 4).toString(), 'SDV1');
+  assert.deepEqual(saved.pins, { bySteamId: {}, byVaultId: {}, byGuardId: {} });
+  const views = await listAccounts();
+  assert.equal(views.find((a) => a.id === 'inconsistent-token')?.pinKey, 'vault:inconsistent-token');
+  assert.equal(views.find((a) => a.id === unmarked?.id)?.pinKey, 'steam:' + steamId);
+  assert.equal(views.find((a) => a.id === verified?.id)?.pinKey, 'vault:verified-conflicting-token');
+  assert.equal(views.find((a) => a.id === 'legacy-guard')?.pinKey, 'steam:' + guardSteamId);
+  assert.ok(views.every((a) => a.pinnedAt === null));
   assert.equal(saved.accounts.find((a) => a.id === hydrated?.id)?.steamIdFromGuard, true);
 
   const cleared = await upsertAccount({ id: 'legacy-guard', login: 'legacy-guard', secret: '', clearGuard: true });

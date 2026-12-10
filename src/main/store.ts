@@ -4,6 +4,8 @@ import { basename, dirname, join } from 'node:path';
 import { detectLanguageFromLocale, normalizeLanguage } from '@shared/i18n';
 import type {
   AccountCheckResult,
+  AccountPinRequest,
+  AccountPinResult,
   AppLanguage,
   AppSettings,
   BulkImportOptions,
@@ -17,6 +19,23 @@ import type {
   TokenPlatform,
 } from '@shared/types';
 import { app, safeStorage } from 'electron';
+import {
+  type PersistedPins,
+  type PinTransfer,
+  copyPins,
+  emptyPins,
+  getPin,
+  nextPinnedAt,
+  normalizePinLogin,
+  pcPinKey,
+  pinView,
+  putPin,
+  readPins,
+  reconcilePins,
+  resolvePinKey,
+  retireSteamPin,
+  steamIdFromPinKey,
+} from './account-pins';
 import { m, setMainLanguage } from './i18n';
 import type {
   StoredGuardData,
@@ -37,6 +56,7 @@ interface PersistedData {
   accounts: StoredSteamAccount[];
   guards?: StoredStandaloneGuard[];
   pcChecks?: Record<string, AccountCheckResult>;
+  pins?: PersistedPins;
 }
 
 export type GuardTarget =
@@ -89,6 +109,7 @@ const makeDefaultSettings = (): AppSettings => ({
 let cache: PersistedData | null = null;
 let loading: Promise<PersistedData> | null = null;
 let pendingWrite = Promise.resolve();
+let lastPinnedAt = 0;
 
 const dataFilePath = () => join(app.getPath('userData'), 'steamdock-vault.dat');
 
@@ -173,6 +194,18 @@ const saveData = async (
   }
   cache = data;
   return true;
+};
+
+const saveRecordChanges = async (
+  data: PersistedData,
+  changes: Pick<Partial<PersistedData>, 'accounts' | 'guards'>,
+  transfers?: readonly PinTransfer[],
+  confirmedPcSteamId?: string,
+): Promise<PersistedData> => {
+  const next = { ...data, ...changes };
+  next.pins = reconcilePins(data, next, transfers, confirmedPcSteamId);
+  await saveData(next);
+  return next;
 };
 
 const normalizeStoredGuard = (
@@ -416,7 +449,7 @@ const readVault = async (): Promise<PersistedData> => {
     raw = await fs.readFile(dataFilePath());
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
-      cache = { version: 1, settings: defaults, accounts: [], guards: [] };
+      cache = { version: 1, settings: defaults, accounts: [], guards: [], pins: emptyPins() };
       return cache;
     }
     throw new Error(
@@ -444,7 +477,7 @@ const readVault = async (): Promise<PersistedData> => {
             authKind: 'token',
             secret: parsed.token,
             login: acc.login || parsed.login || '',
-          }, parsed.steamId);
+          }, acc.steamIdFromGuard === false ? acc.steamId ?? parsed.steamId : parsed.steamId);
         }
       }
       const guard = normalizeStoredGuard(next.guard, next.sharedSecret ?? null, {
@@ -465,6 +498,7 @@ const readVault = async (): Promise<PersistedData> => {
         guard,
       }, guard?.steamId ?? null);
     });
+    data.pins = readPins(data.pins, data);
   } catch (err) {
     throw new Error(
       m(
@@ -501,10 +535,11 @@ const loadData = async (): Promise<PersistedData> => {
   return loading;
 };
 
-export const toAccountView = (a: StoredSteamAccount): SteamAccountView => {
+export const toAccountView = (a: StoredSteamAccount, pins?: PersistedPins): SteamAccountView => {
   const guard = a.guard ?? null;
   const hasGuard = Boolean(guard?.sharedSecret ?? a.sharedSecret);
   return {
+    ...pinView(pins, resolvePinKey(a)),
     id: a.id,
     label: a.label,
     login: a.login,
@@ -520,10 +555,11 @@ export const toAccountView = (a: StoredSteamAccount): SteamAccountView => {
   };
 };
 
-export const toGuardEntryViewFromAccount = (a: StoredSteamAccount): GuardEntryView | null => {
+export const toGuardEntryViewFromAccount = (a: StoredSteamAccount, pins?: PersistedPins): GuardEntryView | null => {
   const guard = a.guard ?? null;
   if (!guard) return null;
   return {
+    ...pinView(pins, resolvePinKey(a)),
     id: a.id,
     source: 'account',
     accountId: a.id,
@@ -547,7 +583,8 @@ export const toGuardEntryViewFromAccount = (a: StoredSteamAccount): GuardEntryVi
   };
 };
 
-export const toGuardEntryViewFromStandalone = (g: StoredStandaloneGuard): GuardEntryView => ({
+export const toGuardEntryViewFromStandalone = (g: StoredStandaloneGuard, pins?: PersistedPins): GuardEntryView => ({
+  ...pinView(pins, resolvePinKey(g)),
   id: g.id,
   source: 'standalone',
   accountId: null,
@@ -574,17 +611,67 @@ export const toGuardEntryViewFromStandalone = (g: StoredStandaloneGuard): GuardE
 
 export const listAccounts = async (): Promise<SteamAccountView[]> => {
   const data = await loadData();
-  return data.accounts.map(toAccountView);
+  return data.accounts.map((account) => toAccountView(account, data.pins));
 };
 
 export const listGuardEntries = async (): Promise<GuardEntryView[]> => {
   const data = await loadData();
   const fromAccounts = data.accounts
-    .map(toGuardEntryViewFromAccount)
+    .map((account) => toGuardEntryViewFromAccount(account, data.pins))
     .filter((v): v is GuardEntryView => v !== null);
-  const fromStandalone = (data.guards ?? []).map(toGuardEntryViewFromStandalone);
+  const fromStandalone = (data.guards ?? []).map((guard) => toGuardEntryViewFromStandalone(guard, data.pins));
   return [...fromAccounts, ...fromStandalone];
 };
+
+export const getPcPinViews = async () => {
+  const { pins } = await loadData();
+  return (steamId: string) => pinView(pins, pcPinKey(steamId));
+};
+
+export const setAccountPin = withVaultWrite(async (
+  request: AccountPinRequest,
+  isOnPc?: (steamId: string, steamPath: string | null) => Promise<boolean>,
+): Promise<AccountPinResult> => {
+  const data = await loadData();
+  const stale: AccountPinResult = {
+    ok: false,
+    error: m('Аккаунт изменился или больше недоступен. Обновите список.', 'The account changed or is no longer available. Refresh the list.'),
+  };
+  let pinKey = request.expectedKey;
+  if (request.source !== 'pc') {
+    const account = data.accounts.find((a) => a.id === request.id);
+    const target = request.source === 'vault' ? account :
+      (account?.guard ? account : data.guards?.find((g) => g.id === request.id));
+    if (!target || normalizePinLogin(target.login) !== normalizePinLogin(request.expectedLogin)) return stale;
+    pinKey = resolvePinKey(target);
+    if (pinKey !== request.expectedKey) return stale;
+  } else {
+    pinKey = pcPinKey(request.id);
+    if (pinKey !== request.expectedKey) return stale;
+  }
+  const steamId = steamIdFromPinKey(pinKey);
+  const onPc = steamId !== null && (request.source === 'pc' || request.pinned)
+    ? await isOnPc?.(steamId, data.settings.steamPath)
+    : false;
+  if (request.source === 'pc' && !onPc) return stale;
+
+  const existing = getPin(data.pins, pinKey);
+  if (!request.pinned && !existing) return { ok: true, pinKey, pinnedAt: null };
+  if (request.pinned && existing && (!onPc || existing.retainForPc)) {
+    return { ok: true, pinKey, pinnedAt: existing.pinnedAt };
+  }
+  const pins = copyPins(data.pins);
+  const pinnedAt = request.pinned ? existing?.pinnedAt ?? Math.max(nextPinnedAt(pins), lastPinnedAt + 1) : null;
+  if (pinnedAt !== null && !Number.isSafeInteger(pinnedAt)) {
+    return { ok: false, error: m('Не удалось назначить время закрепления', 'Could not assign a pin timestamp') };
+  }
+  putPin(pins, pinKey, pinnedAt === null ? undefined : {
+    pinnedAt, retainForPc: Boolean(onPc || existing?.retainForPc),
+  });
+  await saveData({ ...data, pins });
+  lastPinnedAt = Math.max(lastPinnedAt, pinnedAt ?? 0, existing?.pinnedAt ?? 0);
+  return { ok: true, pinKey, pinnedAt };
+});
 
 export const getGuardTarget = async (id: string): Promise<GuardTarget | null> => {
   const data = await loadData();
@@ -726,11 +813,8 @@ export const upsertAccount = withVaultWrite(
 
     const clearingGuardSteamId = input.clearGuard && existing?.authKind === 'password' &&
       existing.steamIdFromGuard === true;
-    const existingSteamId = existing && !clearingGuardSteamId ? storedAccountSteamId(existing) : null;
+    const previousSteamId = existing ? storedAccountSteamId(existing) : null;
     const incomingTokenSteamId = (parsedFromSecret ?? parsedFromLogin)?.steamId;
-    if (steamIdMismatch(existingSteamId, incomingTokenSteamId)) {
-      return { ok: false, error: steamIdMismatchMessage() };
-    }
 
     // Parse attached Steam Guard (now allowed for BOTH token and password accounts!).
     let parsedGuard: ParsedGuardInput | null = null;
@@ -744,9 +828,6 @@ export const upsertAccount = withVaultWrite(
             'Invalid Steam Guard (paste maFile JSON, otpauth://, or shared_secret)',
           ),
         };
-      }
-      if (guardIdentityError(steamId ?? existingSteamId, parsedGuard)) {
-        return { ok: false, error: steamIdMismatchMessage() };
       }
       if (!rawLogin && parsedGuard.accountName) rawLogin = parsedGuard.accountName;
     }
@@ -767,6 +848,11 @@ export const upsertAccount = withVaultWrite(
     }
     if (loginChanged && authKind === 'password') steamId = null;
     if (clearingGuardSteamId && authKind === 'password') steamId = null;
+    const existingSteamId = loginChanged || clearingGuardSteamId ? null : previousSteamId;
+    if (steamIdMismatch(existingSteamId, incomingTokenSteamId) ||
+        (parsedGuard && guardIdentityError(steamId ?? existingSteamId, parsedGuard))) {
+      return { ok: false, error: steamIdMismatchMessage() };
+    }
     if (!secret) {
       return { ok: false, error: m('Укажите токен или пароль', 'Enter a token or password') };
     }
@@ -784,19 +870,19 @@ export const upsertAccount = withVaultWrite(
       loginChanged || Boolean(existing && steamId && existing.steamId && existing.steamId !== steamId);
     let guard: StoredGuardData | null = identityChanged ? null : (existing?.guard ?? null);
     let nextGuards = [...(data.guards ?? [])];
-    let linkedStandaloneGuard = false;
-    let preservedOldGuardAsStandalone = false;
-    if (identityChanged && existing?.guard && !input.clearGuard && !parsedGuard) {
-      nextGuards.unshift({
+    let linkedGuard: StoredStandaloneGuard | null = null;
+    let preservedGuard: StoredStandaloneGuard | null = null;
+    if (identityChanged && existing?.guard && !input.clearGuard) {
+      preservedGuard = {
         id: randomUUID(),
         label: existing.label || existing.login,
         login: existing.login,
-        steamId: existingSteamId,
+        steamId: previousSteamId,
         note: existing.note,
         guard: existing.guard,
         createdAt: Date.now(),
-      });
-      preservedOldGuardAsStandalone = true;
+      };
+      nextGuards.unshift(preservedGuard);
     }
 
     if (input.clearGuard) {
@@ -809,7 +895,7 @@ export const upsertAccount = withVaultWrite(
       });
     } else if ((!existing || input.linkStandaloneGuardId) && !guard) {
       const matched = findMatchingStandaloneGuard(
-        nextGuards,
+        nextGuards.filter((g) => g !== preservedGuard),
         { login: rawLogin, steamId },
         input.linkStandaloneGuardId,
       );
@@ -820,7 +906,7 @@ export const upsertAccount = withVaultWrite(
         guard = matched.guard;
         guard = { ...guard, steamId: guard.steamId ?? matched.steamId };
         nextGuards = nextGuards.filter((g) => g.id !== matched.id);
-        linkedStandaloneGuard = true;
+        linkedGuard = matched;
       }
     }
 
@@ -831,6 +917,7 @@ export const upsertAccount = withVaultWrite(
       guard &&
       existing.secret !== secret &&
       authKind === 'password' &&
+      !linkedGuard &&
       !parsedGuard?.sessionRefreshToken
     ) {
       guard = { ...guard, mobileRefreshToken: null };
@@ -860,10 +947,17 @@ export const upsertAccount = withVaultWrite(
       if (authKind === 'token' || steamId === null) delete updated.steamIdFromGuard;
       const saved = withGuardSteamId(updated, guard?.steamId ?? null);
       const nextAccounts = data.accounts.map((a) => (a.id === existing.id ? saved : a));
-      await saveData({ ...data, accounts: nextAccounts, guards: nextGuards });
+      const oldSteamId = steamIdFromPinKey(resolvePinKey(existing));
+      const newSteamId = steamIdFromPinKey(resolvePinKey(saved));
+      const replacesIdentity = !(oldSteamId && oldSteamId === newSteamId) && (
+        loginChanged || steamIdMismatch(oldSteamId, newSteamId)
+      );
+      const transfers: PinTransfer[] = replacesIdentity ? [[existing, preservedGuard]] : [];
+      if (linkedGuard) transfers.push([linkedGuard, saved]);
+      const next = await saveRecordChanges(data, { accounts: nextAccounts, guards: nextGuards }, transfers);
       return {
-        ok: true, account: toAccountView(saved), linkedStandaloneGuard,
-        ...(preservedOldGuardAsStandalone ? { preservedOldGuardAsStandalone } : {}),
+        ok: true, account: toAccountView(saved, next.pins), linkedStandaloneGuard: Boolean(linkedGuard),
+        ...(preservedGuard ? { preservedOldGuardAsStandalone: true } : {}),
       };
     }
 
@@ -880,12 +974,11 @@ export const upsertAccount = withVaultWrite(
       createdAt: Date.now(),
       lastLoginAt: null,
     }, guard?.steamId ?? null);
-    await saveData({
-      ...data,
+    const next = await saveRecordChanges(data, {
       accounts: [created, ...data.accounts],
       guards: nextGuards,
-    });
-    return { ok: true, account: toAccountView(created), linkedStandaloneGuard };
+    }, linkedGuard ? [[linkedGuard, created]] : []);
+    return { ok: true, account: toAccountView(created, next.pins), linkedStandaloneGuard: Boolean(linkedGuard) };
   },
 );
 
@@ -905,9 +998,12 @@ export const bulkImportAccounts = withVaultWrite(
     const nextAccounts = [...data.accounts];
     const nextGuards = [...(data.guards ?? [])];
     const newlyAdded = new Set<string>();
+    const transfers: PinTransfer[] = [];
     const attachGuard = (target: StoredSteamAccount, guard: StoredGuardData, steamId = guard.steamId) => {
       const index = nextAccounts.findIndex((a) => a.id === target.id);
-      nextAccounts[index] = withGuardSteamId({ ...target, guard, sharedSecret: guard.sharedSecret }, steamId);
+      const updated = withGuardSteamId({ ...target, guard, sharedSecret: guard.sharedSecret }, steamId);
+      nextAccounts[index] = updated;
+      return updated;
     };
 
     for (let i = 0; i < lines.length; i++) {
@@ -1125,15 +1221,16 @@ export const bulkImportAccounts = withVaultWrite(
           errors.push(acc.login + '. ' + steamIdMismatchMessage());
           continue;
         }
-        attachGuard(acc, matched.guard, matched.steamId ?? matched.guard.steamId);
-        const idx = nextGuards.findIndex((g) => g.id === matched.id);
-        if (idx >= 0) nextGuards.splice(idx, 1);
+        const steamId = matched.steamId ?? matched.guard.steamId;
+        const linked = attachGuard(acc, { ...matched.guard, steamId: matched.guard.steamId ?? steamId }, steamId);
+        nextGuards.splice(nextGuards.indexOf(matched), 1);
+        transfers.push([matched, linked]);
         linkedMafiles++;
       }
     }
 
     if (added > 0 || linkedMafiles > 0 || addedStandalone > 0) {
-      await saveData({ ...data, accounts: nextAccounts, guards: nextGuards });
+      await saveRecordChanges(data, { accounts: nextAccounts, guards: nextGuards }, transfers);
     }
     return {
       added,
@@ -1393,7 +1490,7 @@ export const importMafiles = withVaultWrite(
     }
 
     if (linked > 0 || addedStandalone > 0 || replaced > 0) {
-      await saveData({ ...data, accounts: nextAccounts, guards: nextGuards });
+      await saveRecordChanges(data, { accounts: nextAccounts, guards: nextGuards });
     }
 
     return {
@@ -1412,7 +1509,7 @@ export const saveGuardForEntry = withVaultWrite(
     entryId: string,
     guard: StoredGuardData | null,
     steamId?: string | null,
-    meta?: { label?: string; login?: string; expected?: GuardTarget },
+    meta?: { label?: string; login?: string; expected?: GuardTarget; confirmedPcSteamId?: string },
   ): Promise<string> => {
     const pcSteamId = entryId.startsWith('pc:') ? entryId.slice(3) : null;
     const issuedSteamId = steamId ?? guard?.steamId ?? null;
@@ -1441,7 +1538,7 @@ export const saveGuardForEntry = withVaultWrite(
       } else {
         nextAccounts[accIdx] = guard ? withGuardSteamId(updated, guard.steamId) : withoutGuardSteamId(updated);
       }
-      await saveData({ ...data, accounts: nextAccounts });
+      await saveRecordChanges(data, { accounts: nextAccounts });
       return entryId;
     }
     const guards = data.guards ?? [];
@@ -1453,7 +1550,9 @@ export const saveGuardForEntry = withVaultWrite(
         throw new Error(steamIdMismatchMessage());
       }
       if (!guard) {
-        await saveData({ ...data, guards: guards.filter((g) => g.id !== entryId) });
+        const confirmedPcSteamId = steamIdFromPinKey(resolvePinKey(sg)) === meta?.confirmedPcSteamId
+          ? meta?.confirmedPcSteamId : undefined;
+        await saveRecordChanges(data, { guards: guards.filter((g) => g.id !== entryId) }, undefined, confirmedPcSteamId);
         return entryId;
       }
       const nextGuards = [...guards];
@@ -1462,7 +1561,7 @@ export const saveGuardForEntry = withVaultWrite(
         steamId: steamId ?? guard.steamId ?? sg.steamId,
         guard,
       };
-      await saveData({ ...data, guards: nextGuards });
+      await saveRecordChanges(data, { guards: nextGuards });
       return entryId;
     }
     // Preserve remote credentials even if the original entry was deleted.
@@ -1482,7 +1581,7 @@ export const saveGuardForEntry = withVaultWrite(
           login: standaloneLogin || sg.login,
           guard,
         };
-        await saveData({ ...data, guards: nextGuards });
+        await saveRecordChanges(data, { guards: nextGuards });
         return sg.id;
       }
       const created: StoredStandaloneGuard = {
@@ -1526,6 +1625,7 @@ export const saveMobileRefreshToken = withVaultWrite(
     const next = account
       ? { ...data, accounts: data.accounts.map((a) => a === account ? { ...a, guard: updated } : a) }
       : { ...data, guards: guards.map((g) => g === standalone ? { ...g, guard: updated } : g) };
+    next.pins = reconcilePins(data, next);
     return saveData(next, opts?.canWrite ? { canWrite: opts.canWrite, previous: data } : undefined);
   },
 );
@@ -1548,7 +1648,7 @@ export const updateStandaloneGuardMeta = withVaultWrite(
     const nextGuards = [...guards];
     nextGuards[idx] = updated;
     await saveData({ ...data, guards: nextGuards });
-    return toGuardEntryViewFromStandalone(updated);
+    return toGuardEntryViewFromStandalone(updated, data.pins);
   },
 );
 
@@ -1627,22 +1727,23 @@ export const promoteStandaloneGuard = withVaultWrite(
       lastLoginAt: null,
     };
 
-    await saveData({
-      ...data,
+    const next = await saveRecordChanges(data, {
       accounts: [created, ...data.accounts],
       guards: guards.filter((g) => g.id !== standaloneId),
-    });
-    return { ok: true, account: toAccountView(created) };
+    }, [[sg, created]]);
+    return { ok: true, account: toAccountView(created, next.pins) };
   },
 );
 
 export const deleteAccount = withVaultWrite(
-  async (id: string, opts?: { keepGuard?: boolean }): Promise<void> => {
+  async (id: string, opts?: { keepGuard?: boolean; onPc?: boolean; expectedPcSteamId?: string }): Promise<void> => {
     const data = await loadData();
     const target = data.accounts.find((a) => a.id === id);
+    if (!target) return;
     const nextGuards = [...(data.guards ?? [])];
-    if (opts?.keepGuard && target?.guard) {
-      nextGuards.unshift({
+    let preserved: StoredStandaloneGuard | null = null;
+    if (opts?.keepGuard && target.guard) {
+      preserved = {
         id: randomUUID(),
         label: target.label || target.login,
         login: target.login,
@@ -1650,13 +1751,16 @@ export const deleteAccount = withVaultWrite(
         note: target.note,
         guard: target.guard,
         createdAt: Date.now(),
-      });
+      };
+      nextGuards.unshift(preserved);
     }
-    await saveData({
-      ...data,
+    const steamId = steamIdFromPinKey(resolvePinKey(target));
+    const confirmedPcSteamId = opts?.onPc && steamId &&
+      (opts.expectedPcSteamId === undefined || opts.expectedPcSteamId === steamId) ? steamId : undefined;
+    await saveRecordChanges(data, {
       accounts: data.accounts.filter((a) => a.id !== id),
       guards: nextGuards,
-    });
+    }, [[target, preserved]], confirmedPcSteamId);
   },
 );
 
@@ -1667,7 +1771,7 @@ export const markLastLogin = withVaultWrite(async (signedIn: StoredSteamAccount,
   const next = data.accounts.map((account) =>
     account.id === current.id ? withVerifiedSteamId({ ...account, lastLoginAt: Date.now() }, steamId) : account,
   );
-  await saveData({ ...data, accounts: next });
+  await saveRecordChanges(data, { accounts: next });
 });
 
 const preserveCheckNickname = (result: AccountCheckResult, previous?: AccountCheckResult | null) =>
@@ -1676,7 +1780,7 @@ const preserveCheckNickname = (result: AccountCheckResult, previous?: AccountChe
     : result;
 
 export const saveAccountCheck = withVaultWrite(
-  async (checked: StoredSteamAccount, result: AccountCheckResult): Promise<AccountCheckResult | null> => {
+  async (checked: StoredSteamAccount, result: AccountCheckResult) => {
     const data = await loadData();
     const current = data.accounts.find((account) => account.id === checked.id);
     if (
@@ -1694,8 +1798,16 @@ export const saveAccountCheck = withVaultWrite(
       ? withVerifiedSteamId(updated, saved.steamId)
       : updated;
     const next = data.accounts.map((account) => account.id === current.id ? verified : account);
-    await saveData({ ...data, accounts: next });
-    return saved;
+    const committed = await saveRecordChanges(data, { accounts: next });
+    const pinKey = resolvePinKey(verified);
+    return {
+      result: saved,
+      vaultAccount: {
+        ...pinView(committed.pins, pinKey),
+        steamId: verified.steamId,
+        pinKeyChanged: pinKey !== resolvePinKey(current),
+      },
+    };
   },
 );
 
@@ -1721,12 +1833,17 @@ export const savePcCheck = withVaultWrite(
   },
 );
 
-export const deletePcCheck = withVaultWrite(async (steamId: string): Promise<void> => {
+export const clearPcAccountMetadata = withVaultWrite(async (steamId: string): Promise<void> => {
   const data = await loadData();
-  if (!data.pcChecks || !(steamId in data.pcChecks)) return;
-  const next = { ...data.pcChecks };
-  delete next[steamId];
-  await saveData({ ...data, pcChecks: next });
+  const key = pcPinKey(steamId);
+  const pin = getPin(data.pins, key);
+  if (!pin?.retainForPc && !Object.hasOwn(data.pcChecks ?? {}, steamId)) return;
+  const pcChecks = { ...data.pcChecks };
+  delete pcChecks[steamId];
+  const pins = copyPins(data.pins);
+  if (pin) putPin(pins, key, { ...pin, retainForPc: false });
+  retireSteamPin(pins, data, steamId);
+  await saveData({ ...data, pcChecks, pins });
 });
 
 export const getSettings = async (): Promise<AppSettings> => {

@@ -9,6 +9,7 @@ import type {
   PickedMafileItem,
 } from '@shared/types';
 import { type BrowserWindow, dialog } from 'electron';
+import { resolvePinKey, steamIdFromPinKey } from '../account-pins';
 import { getMainLanguage, m } from '../i18n';
 import { mainWindowIpcHandler } from '../ipc';
 import {
@@ -76,6 +77,10 @@ export interface GuardIpcContext {
     kind: 'totp' | 'email';
   }, operation: AbortSignal) => Promise<string | null>;
   dismissGuardPrompts: (operation: AbortSignal) => void;
+  withPcPresence: <Result>(
+    steamId: string,
+    run: (confirmedPcSteamId?: string) => Promise<Result>,
+  ) => Promise<Result>;
 }
 
 const sanitizeFilename = (raw: string): string => {
@@ -441,7 +446,10 @@ export const registerGuardIpc = (ctx: GuardIpcContext): void => {
   handle('guard:unlink-local', async (_e, entryId: string): Promise<void> => {
     const target = await resolveGuardTarget(entryId);
     if (!target) return;
-    const result = await unlinkGuardLocally(target);
+    const steamId = target.source === 'standalone' && steamIdFromPinKey(resolvePinKey(target.standalone));
+    const result = steamId
+      ? await ctx.withPcPresence(steamId, (confirmedPcSteamId) => unlinkGuardLocally(target, confirmedPcSteamId))
+      : await unlinkGuardLocally(target);
     if (!result.ok) throw new Error(result.error);
   });
 

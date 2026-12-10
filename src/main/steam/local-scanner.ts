@@ -1,5 +1,5 @@
 import { join } from 'node:path';
-import type { LoginProgressEvent, LoginResult } from '@shared/types';
+import type { LoginProgressEvent, LoginResult, PcRemoveResult } from '@shared/types';
 import { connectCacheKeys } from './connect-cache';
 import { m } from '../i18n';
 import { shutdownSteam } from './control';
@@ -188,7 +188,7 @@ export const removePcSteamAccount = async (
   steamId: string,
   login: string,
   customSteamPath: string | null,
-): Promise<{ ok: boolean; error?: string }> => {
+): Promise<PcRemoveResult> => {
   const install = await findSteamInstall(customSteamPath);
   if (!install) {
     return {
@@ -268,6 +268,7 @@ export const removePcSteamAccount = async (
     const detail = err instanceof Error ? err.message : String(err);
     return {
       ok: false,
+      rescan: true,
       error: m(`Не удалось удалить аккаунт: ${detail}`, `Failed to remove account: ${detail}`),
     };
   }

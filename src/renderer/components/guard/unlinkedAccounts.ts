@@ -1,8 +1,10 @@
-import type { GuardEntryView, PcSteamAccountView, SteamAccountView } from '@shared/types';
+import type { AccountPinKey, GuardEntryView, PcSteamAccountView, SteamAccountView } from '@shared/types';
 
 export interface UnlinkedGuardAccount {
   id: string;
   source: 'vault' | 'pc';
+  pinKey: AccountPinKey;
+  pinnedAt: number | null;
   label: string;
   login: string;
   steamId: string | null;
@@ -47,6 +49,8 @@ export const getUnlinkedAccounts = (
     out.push({
       id: a.id,
       source: 'vault',
+      pinKey: a.pinKey,
+      pinnedAt: a.pinnedAt,
       label: a.label,
       login: a.login,
       steamId: a.steamId ?? inheritedSteamId,
@@ -68,6 +72,8 @@ export const getUnlinkedAccounts = (
     out.push({
       id: `pc:${pc.steamId}`,
       source: 'pc',
+      pinKey: pc.pinKey,
+      pinnedAt: pc.pinnedAt,
       label: pc.personaName || pc.login,
       login: pc.login,
       steamId: pc.steamId,

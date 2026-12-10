@@ -4,6 +4,31 @@ import type { GuardPreviewInfo } from '../src/shared/types';
 import { createClipboardWriter } from '../src/main/clipboard';
 import { identifyMafiles, mergeMafiles, previewForText } from '../src/renderer/components/mafileInput';
 import { extractSteamQrUrl } from '../src/renderer/components/guard/qrDecode';
+import { getUnlinkedAccounts } from '../src/renderer/components/guard/unlinkedAccounts';
+import { sortByPinnedOrder } from '../src/shared/account-order';
+import type { GuardEntryView, PcSteamAccountView, SteamAccountView } from '../src/shared/types';
+
+test('Guard sorts authenticators and backing account pins inside their own sections', () => {
+  const entries = [
+    { id: 'authenticator', pinnedAt: null },
+    { id: 'pinned-authenticator', pinnedAt: 3 },
+  ] as GuardEntryView[];
+  const vault: SteamAccountView[] = ['vault', 'pinned-vault'].map((id, index) => ({
+    id, login: id, label: id, pinKey: `vault:${id}`, pinnedAt: index ? 5 : null, steamId: null,
+    authKind: 'password', tokenPlatform: null, hasGuard: false, guardCapabilities: null,
+    note: '', createdAt: 0, lastLoginAt: null, lastCheck: null,
+  }));
+  const pcs: PcSteamAccountView[] = ['76561199222784677', '76561199222784678'].map((steamId, index) => ({
+    steamId, login: index ? 'pc' : 'vault', pinKey: `steam:${steamId}`, pinnedAt: index ? 7 : 15,
+    personaName: '', mostRecent: false, rememberPassword: false, hasSavedSession: false,
+    lastUsedAt: null, vaultAccountId: null, lastCheck: null,
+  }));
+  const unlinked = getUnlinkedAccounts(vault, [], pcs);
+  assert.deepEqual(sortByPinnedOrder(entries).map((row) => row.id), ['pinned-authenticator', 'authenticator']);
+  assert.deepEqual(sortByPinnedOrder(unlinked).map((row) => [row.pinKey, row.pinnedAt]),
+    [['steam:76561199222784678', 7], ['vault:pinned-vault', 5], ['vault:vault', null]]);
+  assert.equal(unlinked[0]?.steamId, pcs[0]?.steamId);
+});
 
 test('extracts standalone Steam QR URLs with either supported protocol', () => {
   assert.equal(extractSteamQrUrl('https://s.team/q/1/123'), 'https://s.team/q/1/123');

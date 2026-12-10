@@ -1,5 +1,7 @@
 import type {
   AccountCheckResult,
+  AccountPinRequest,
+  AccountPinResult,
   AddAuthenticatorStartResult,
   AppSettings,
   AuthorizedDeviceView,
@@ -7,6 +9,7 @@ import type {
   BulkImportResult,
   CancelPendingAuthenticatorResult,
   CheckProgressEvent,
+  PcRemoveResult,
   ConfirmationDetailsView,
   GuardCodeInfo,
   GuardCodesSnapshot,
@@ -38,6 +41,9 @@ import { contextBridge, ipcRenderer } from 'electron';
 import type { UpdateState } from '@shared/updates';
 
 const api = {
+  pins: {
+    set: (request: AccountPinRequest) => ipcRenderer.invoke('pins:set', request) as Promise<AccountPinResult>,
+  },
   updates: {
     get: () => ipcRenderer.invoke('updates:get') as Promise<UpdateState>,
     check: () => ipcRenderer.invoke('updates:check') as Promise<void>,
@@ -271,10 +277,7 @@ const api = {
     login: (steamId: string, login: string) =>
       ipcRenderer.invoke('pc:login', { steamId, login }) as Promise<LoginResult>,
     remove: (steamId: string, login: string) =>
-      ipcRenderer.invoke('pc:remove', { steamId, login }) as Promise<{
-        ok: boolean;
-        error?: string;
-      }>,
+      ipcRenderer.invoke('pc:remove', { steamId, login }) as Promise<PcRemoveResult>,
     check: (steamId: string, login: string) =>
       ipcRenderer.invoke('pc:check', { steamId, login }) as Promise<AccountCheckResult>,
     checkAll: () =>

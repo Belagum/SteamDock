@@ -1,3 +1,4 @@
+import { sortByPinnedOrder } from '@shared/account-order';
 import { matchesCs2FriendCode } from '@shared/cs2-friend-code';
 import type { GuardEntryView } from '@shared/types';
 import {
@@ -13,6 +14,8 @@ import {
 } from 'lucide-react';
 import { type RefObject, useMemo, useState } from 'react';
 import { useI18n } from '../../i18n';
+import { AccountPinBadge } from '../AccountPinBadge';
+import { isContextMenuShortcut } from '../ContextMenu';
 import { guardAvatarStyleFor, guardInitialsFor } from './guardAvatar';
 import type { UnlinkedGuardAccount } from './unlinkedAccounts';
 
@@ -20,6 +23,8 @@ export type GuardSelection =
   | { kind: 'inbox' }
   | { kind: 'entry'; id: string }
   | { kind: 'unlinked'; accountId: string };
+
+export type GuardPinTarget = GuardEntryView | UnlinkedGuardAccount;
 
 interface GuardSidebarProps {
   entries: GuardEntryView[];
@@ -35,6 +40,7 @@ interface GuardSidebarProps {
   onSearchChange: (val: string) => void;
   searchRef: RefObject<HTMLInputElement | null>;
   onCopyCode: (entry: GuardEntryView, code: string) => boolean;
+  onPinMenu: (target: GuardPinTarget, x: number, y: number) => void;
 }
 
 const MiniRing = ({ remaining }: { remaining: number }) => {
@@ -76,6 +82,7 @@ export const GuardSidebar = ({
   onSearchChange,
   searchRef,
   onCopyCode,
+  onPinMenu,
 }: GuardSidebarProps) => {
   const { l } = useI18n();
   const [unlinkedOpen, setUnlinkedOpen] = useState(entries.length === 0);
@@ -84,8 +91,8 @@ export const GuardSidebar = ({
   const q = search.trim().toLowerCase();
 
   const filteredEntries = useMemo(() => {
-    if (!q) return entries;
-    return entries.filter((e) => {
+    return sortByPinnedOrder(entries.filter((e) => {
+      if (!q) return true;
       const steamId = e.steamId ?? e.pcSteamId;
       return (
         e.label.toLowerCase().includes(q) ||
@@ -94,19 +101,18 @@ export const GuardSidebar = ({
         (steamId?.includes(q) ?? false) ||
         matchesCs2FriendCode(steamId, search)
       );
-    });
+    }));
   }, [entries, q, search]);
 
   const filteredUnlinked = useMemo(() => {
-    if (!q) return unlinkedAccounts;
-    return unlinkedAccounts.filter(
-      (a) =>
+    return sortByPinnedOrder(unlinkedAccounts.filter(
+      (a) => !q ||
         a.label.toLowerCase().includes(q) ||
         a.login.toLowerCase().includes(q) ||
         a.note.toLowerCase().includes(q) ||
         (a.steamId?.includes(q) ?? false) ||
         matchesCs2FriendCode(a.steamId, search),
-    );
+    ));
   }, [unlinkedAccounts, q, search]);
 
   const triggerCopy = (e: React.MouseEvent, entry: GuardEntryView, code: string) => {
@@ -116,6 +122,20 @@ export const GuardSidebar = ({
     setTimeout(() => {
       setCopiedId((cur) => (cur === entry.id ? null : cur));
     }, 1200);
+  };
+
+  const openPointerMenu = (e: React.MouseEvent, target: GuardPinTarget) => {
+    e.preventDefault();
+    onPinMenu(target, e.clientX, e.clientY);
+  };
+
+  const openKeyboardMenu = (e: React.KeyboardEvent, target: GuardPinTarget): boolean => {
+    if (!isContextMenuShortcut(e)) return false;
+    e.preventDefault();
+    e.stopPropagation();
+    const rect = e.currentTarget.getBoundingClientRect();
+    onPinMenu(target, rect.left + 12, rect.bottom);
+    return true;
   };
 
   return (
@@ -151,7 +171,7 @@ export const GuardSidebar = ({
       </div>
 
       {entries.length > 0 && (
-        <div className="guard-sidebar-pinned">
+        <div className="guard-sidebar-inbox">
           <button
             type="button"
             className={`guard-inbox-btn ${selection.kind === 'inbox' ? 'active' : ''}`}
@@ -201,9 +221,11 @@ export const GuardSidebar = ({
                   key={entry.id}
                   role="button"
                   tabIndex={0}
-                  className={`guard-list-item ${active ? 'active' : ''}`}
+                  className={`guard-list-item ${active ? 'active' : ''} ${entry.pinnedAt !== null ? 'is-pinned' : ''}`}
                   onClick={() => onSelect({ kind: 'entry', id: entry.id })}
+                  onContextMenu={(e) => openPointerMenu(e, entry)}
                   onKeyDown={(e) => {
+                    if (openKeyboardMenu(e, entry)) return;
                     if (e.target !== e.currentTarget) return;
                     if (e.key === 'Enter' || e.key === ' ') {
                       e.preventDefault();
@@ -223,6 +245,7 @@ export const GuardSidebar = ({
                   <div className="guard-item-info">
                     <div className="guard-item-top">
                       <span className="guard-item-name">{entry.label}</span>
+                      {entry.pinnedAt !== null && <AccountPinBadge className="guard-pin-badge" />}
                       {pending > 0 && (
                         <span className="guard-count-pill pending compact">{pending}</span>
                       )}
@@ -290,8 +313,10 @@ export const GuardSidebar = ({
                     <button
                       key={acc.id}
                       type="button"
-                      className={`guard-list-item muted ${active ? 'active' : ''}`}
+                      className={`guard-list-item muted ${active ? 'active' : ''} ${acc.pinnedAt !== null ? 'is-pinned' : ''}`}
                       onClick={() => onSelect({ kind: 'unlinked', accountId: acc.id })}
+                      onContextMenu={(e) => openPointerMenu(e, acc)}
+                      onKeyDown={(e) => openKeyboardMenu(e, acc)}
                     >
                       <div className="guard-item-avatar" style={avatarStyle} aria-hidden="true">
                         <span>{initials}</span>
@@ -299,6 +324,7 @@ export const GuardSidebar = ({
                       <div className="guard-item-info">
                         <div className="guard-item-top">
                           <span className="guard-item-name">{acc.label}</span>
+                          {acc.pinnedAt !== null && <AccountPinBadge className="guard-pin-badge" />}
                         </div>
                         <div className="guard-item-sub">
                           {acc.source === 'pc' ? (

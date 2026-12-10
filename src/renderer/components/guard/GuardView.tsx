@@ -37,9 +37,9 @@ import { GuardKeysPane } from './GuardKeysPane';
 import { GuardLifecycleModal, type LifecycleModalMode } from './GuardLifecycleModal';
 import { GuardPromoteModal } from './GuardPromoteModal';
 import { GuardQrModal } from './GuardQrModal';
-import { type GuardSelection, GuardSidebar } from './GuardSidebar';
+import { type GuardPinTarget, type GuardSelection, GuardSidebar } from './GuardSidebar';
 import { guardAvatarStyleFor, guardInitialsFor } from './guardAvatar';
-import { getUnlinkedAccounts, type UnlinkedGuardAccount } from './unlinkedAccounts';
+import type { UnlinkedGuardAccount } from './unlinkedAccounts';
 import type { GuardClockState } from './useGuardClock';
 
 const withoutId = (ids: ReadonlySet<string>, id: string) => {
@@ -53,6 +53,7 @@ type DetailTab = 'confirmations' | 'devices' | 'keys';
 interface GuardViewProps {
   accounts: SteamAccountView[];
   pcAccounts: PcSteamAccountView[];
+  unlinkedAccounts: UnlinkedGuardAccount[];
   entries: GuardEntryView[];
   clock: GuardClockState;
   resultsMap: Record<string, GuardEntryConfirmationsResult>;
@@ -72,6 +73,8 @@ interface GuardViewProps {
   launchBusy: boolean;
   onToast: (kind: 'ok' | 'err', text: string) => void;
   onCopyCs2Code: (code: string) => Promise<boolean>;
+  onPinMenu: (target: GuardPinTarget, x: number, y: number) => void;
+  onSearchChange: () => void;
   appModalOpen: boolean;
   onModalStateChange: (open: boolean) => void;
 }
@@ -79,6 +82,7 @@ interface GuardViewProps {
 export const GuardView = ({
   accounts,
   pcAccounts,
+  unlinkedAccounts,
   entries,
   clock,
   resultsMap,
@@ -98,15 +102,12 @@ export const GuardView = ({
   launchBusy,
   onToast,
   onCopyCs2Code,
+  onPinMenu,
+  onSearchChange,
   appModalOpen,
   onModalStateChange,
 }: GuardViewProps) => {
   const { l } = useI18n();
-  const unlinkedAccounts = useMemo(
-    () => getUnlinkedAccounts(accounts, entries, pcAccounts),
-    [accounts, entries, pcAccounts],
-  );
-
   const [selection, setSelection] = useState<GuardSelection>(() =>
     entries.length > 0
       ? { kind: 'entry', id: entries[0]!.id }
@@ -712,8 +713,12 @@ export const GuardView = ({
             totalPendingCount={totalPendingCount}
             refreshingIds={refreshingIds}
             search={search}
-            onSearchChange={setSearch}
+            onSearchChange={(value) => {
+              onSearchChange();
+              setSearch(value);
+            }}
             searchRef={searchRef}
+            onPinMenu={onPinMenu}
             onCopyCode={(entry, code) => {
               if (clock.getCurrentCode(entry.id) !== code) return false;
               void window.steamDock.copyText(code);

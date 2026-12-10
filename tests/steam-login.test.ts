@@ -7,21 +7,29 @@ import { LoginSession } from 'steam-session';
 import '../src/main/index';
 import { loginSteamAccount, type StoredSteamAccount } from '../src/main/steam/index';
 import { parseGuardInput } from '../src/main/steam/mafile';
+import { connectCacheKeys } from '../src/main/steam/connect-cache';
 import { cancelPendingAuthenticator, unlinkGuardLocally } from '../src/main/steam/guard-lifecycle';
-import { mergeLoginUsersVdf } from '../src/main/steam/vdf';
-import type { AccountCheckResult, PcSteamAccountView } from '../src/shared/types';
+import { mergeLoginUsersVdf, writeVdfFile } from '../src/main/steam/vdf';
+import { writeVdfString } from '../src/main/steam/vdf-parse';
+import type { AccountCheckResult, AccountPinRequest, AccountPinResult, CheckProgressEvent, GuardEntryView, PcSteamAccountView } from '../src/shared/types';
 import {
   buildStoredGuardFromParsed,
   bulkImportAccounts,
+  clearPcAccountMetadata,
   deleteAccount,
   getAllStoredAccounts,
   getGuardTarget,
+  getPcChecks,
+  getPcPinViews,
   getStoredAccount,
   importMafiles,
+  listAccounts,
   markLastLogin,
   promoteStandaloneGuard,
   saveAccountCheck,
   saveMobileRefreshToken,
+  savePcCheck,
+  setAccountPin,
   updateSettings,
   upsertAccount,
 } from '../src/main/store';
@@ -89,6 +97,17 @@ const createAccount = async (login: string, guardInput?: string): Promise<Stored
   assert.ok(stored);
   return stored;
 };
+
+const pcPinRequest = (id: string, pinned = true): AccountPinRequest =>
+  ({ source: 'pc', id, expectedKey: `steam:${id}`, pinned });
+const pinViaIpc = async (request: AccountPinRequest) => {
+  const result = await ipc('pins:set', request) as AccountPinResult;
+  assert.ok(result.ok && result.pinnedAt);
+  return result.pinnedAt;
+};
+const pcRows = async () => await ipc('pc:list') as PcSteamAccountView[];
+const writePcRow = (steamPath: string, login: string, id: string) =>
+  mergeLoginUsersVdf(join(steamPath, 'config', 'loginusers.vdf'), login, id);
 
 test('IPC tests start without an inherited renderer URL and the fixture supports dev startup', async () => {
   assert.equal(process.env.ELECTRON_RENDERER_URL, undefined);
@@ -292,7 +311,7 @@ test('account checks reject conflicting identities and preserve Guard provenance
   for (const status of ['bad_credentials', 'needs_guard', 'rate_limited', 'error'] as const) {
     const failed = { ...check, status, steamId };
     for (const account of [attached, unresolved]) {
-      assert.deepEqual(await saveAccountCheck(account, failed), failed);
+      assert.deepEqual((await saveAccountCheck(account, failed))?.result, failed);
       const saved = await getStoredAccount(account.id);
       assert.equal(saved?.steamId, account.steamId);
       assert.equal(saved?.steamIdFromGuard, account.steamIdFromGuard);
@@ -519,4 +538,273 @@ test('markLastLogin skips deleted, edited, and conflicting accounts and preserve
   await deleteAccount(snapshot.id);
   await markLastLogin(snapshot, steamId);
   assert.equal(await getStoredAccount(snapshot.id), null);
+});
+
+test('IPC pins require the main frame and current identities, and duplicate logins remain independent', async () => {
+  const steamPath = await setUpSteam();
+  const known = '76561198000001611';
+  const login = 'duplicated-pin-login';
+  await writePcRow(steamPath, login, known);
+  const guarded = await createAccount('known-pin-login', maFile(known));
+  const duplicate = await createAccount(login, guard.sharedSecret);
+  const duplicate2 = await createAccount(login, guard.sharedSecret);
+  const request = pcPinRequest(known);
+  const handle = handlers.get('pins:set')!;
+  const sender = BrowserWindow.current.webContents;
+  assert.throws(() => handle({ sender, senderFrame: {} }, request), /Unauthorized IPC sender/);
+  for (const invalid of [null, [], { ...request, pinned: 1 }, { ...request, expectedKey: 'steam:1' },
+    pcPinRequest(known + '\n'),
+    { ...request, expectedLogin: login }]) {
+    assert.deepEqual(await ipc('pins:set', invalid), { ok: false, error: 'Invalid account pin request' });
+  }
+  const at = await pinViaIpc(request);
+  assert.equal((await pcRows()).find((row) => row.steamId === known)?.pinnedAt, at);
+  const views = await ipc('guard:list') as GuardEntryView[];
+  assert.equal(views.find((row) => row.id === guarded.id)?.pinnedAt, at);
+  const inferred = views.find((row) => row.id === duplicate.id);
+  assert.equal(inferred?.pcSteamId, known);
+  assert.equal(inferred?.pinKey, `vault:${duplicate.id}`);
+  assert.equal(inferred?.pinnedAt, null);
+  const request2 = {
+    source: 'guard', id: duplicate.id, expectedKey: `vault:${duplicate.id}`,
+    expectedLogin: `  ${login.toUpperCase()}  `, pinned: true,
+  } as const;
+  for (const stale of [{ ...request2, expectedLogin: 'changed-login' },
+    { ...request2, expectedKey: request.expectedKey }, pcPinRequest('76561198000001619')]) {
+    assert.match((await ipc('pins:set', stale) as { error: string }).error, /changed or is no longer available/);
+  }
+  const secondAt = await pinViaIpc(request2);
+  const vault = await listAccounts();
+  assert.equal(vault.find((row) => row.id === duplicate.id)?.pinnedAt, secondAt);
+  assert.equal(vault.find((row) => row.id === duplicate2.id)?.pinnedAt, null);
+  assert.equal(vault.find((row) => row.id === guarded.id)?.pinnedAt, at);
+});
+
+test('PC pins survive session loss, retire on row removal, and stay shared with saved accounts', async () => {
+  const steamPath = await setUpSteam();
+  const onlyPc = '76561198000001612';
+  const shared = '76561198000001613';
+  const standaloneSid = '76561198000001617';
+  const login = 'pc-only-pin';
+  await writePcRow(steamPath, login, onlyPc);
+  await writePcRow(steamPath, 'shared-pc-pin', shared);
+  await writePcRow(steamPath, 'standalone-pc-pin', standaloneSid);
+  await writeVdfFile(join(steamPath, 'local.vdf'), writeVdfString({
+    MachineUserConfigStore: { Software: { Valve: { Steam: { ConnectCache: { [connectCacheKeys(login)[0]!]: 'cached' } } } } },
+  }));
+  const at = await pinViaIpc(pcPinRequest(onlyPc));
+  assert.equal((await pcRows()).find((row) => row.steamId === onlyPc)?.hasSavedSession, true);
+  await fs.unlink(join(steamPath, 'local.vdf'));
+  assert.equal((await pcRows()).find((row) => row.steamId === onlyPc)?.hasSavedSession, false);
+  assert.equal((await pcRows()).find((row) => row.steamId === onlyPc)?.pinnedAt, at);
+  await savePcCheck(onlyPc, { ...check, steamId: onlyPc });
+  assert.deepEqual(await ipc('pc:remove', { steamId: onlyPc, login }), { ok: true });
+  assert.equal((await getPcChecks())[onlyPc], undefined);
+  assert.equal((await getPcPinViews())(onlyPc).pinnedAt, null);
+  assert.ok(!(await pcRows()).some((row) => row.steamId === onlyPc));
+  assert.equal((await ipc('pins:set', pcPinRequest(onlyPc, false)) as AccountPinResult).ok, false);
+
+  const sharedAccount = await createAccount('shared-pc-pin', maFile(shared));
+  const sharedAt = await pinViaIpc(pcPinRequest(shared));
+  assert.deepEqual(await ipc('pc:remove', { steamId: shared, login: 'shared-pc-pin' }), { ok: true });
+  assert.equal((await listAccounts()).find((row) => row.id === sharedAccount.id)?.pinnedAt, sharedAt);
+  assert.equal((await ipc('guard:list') as GuardEntryView[]).find((row) => row.id === sharedAccount.id)?.pinnedAt, sharedAt);
+  await deleteAccount(sharedAccount.id);
+  assert.equal((await getPcPinViews())(shared).pinnedAt, null);
+
+  const standalone = await importMafiles([{
+    content: maFile(standaloneSid, { account_name: 'standalone-pc-pin' }), mode: 'standalone',
+  }]);
+  const standaloneAt = await pinViaIpc(pcPinRequest(standaloneSid));
+  assert.deepEqual(await ipc('pc:remove', { steamId: standaloneSid, login: 'standalone-pc-pin' }), { ok: true });
+  assert.equal((await ipc('guard:list') as GuardEntryView[]).find((row) => row.id === standalone.entryIds[0])?.pinnedAt, standaloneAt);
+  await unlinkGuardLocally((await getGuardTarget(standalone.entryIds[0]!))!);
+  assert.equal((await getPcPinViews())(standaloneSid).pinnedAt, null);
+});
+
+test('a pin request queued behind an identity edit checks the newly committed target', async (t) => {
+  const original = await createAccount('before-pin-identity-edit');
+  const renaming = signal();
+  const resume = signal();
+  const rename = fs.rename;
+  t.mock.method(fs, 'rename', async (from: string, to: string) => {
+    renaming.resolve();
+    await resume.promise;
+    await rename(from, to);
+  });
+  const edit = upsertAccount({ id: original.id, login: 'after-pin-identity-edit', secret: 'different-password' });
+  await renaming.promise;
+  const pin = ipc('pins:set', {
+    source: 'vault', id: original.id, expectedKey: `vault:${original.id}`, expectedLogin: original.login, pinned: true,
+  });
+  resume.resolve();
+  assert.ok((await edit).ok);
+  const result = await pin as AccountPinResult;
+  assert.ok(!result.ok);
+  assert.match(result.error, /changed or is no longer available/);
+  assert.equal((await listAccounts()).find((row) => row.id === original.id)?.pinnedAt, null);
+});
+
+test('PC metadata failure reports successful row removal and keeps metadata atomic for retry', async (t) => {
+  const steamPath = await setUpSteam();
+  const sid = '76561198000001614';
+  const login = 'partial-pc-remove';
+  await writePcRow(steamPath, login, sid);
+  const at = await pinViaIpc(pcPinRequest(sid));
+  await savePcCheck(sid, { ...check, steamId: sid });
+  const rename = fs.rename;
+  const failure = t.mock.method(fs, 'rename', async (from: string, to: string) => {
+    if (to.endsWith('steamdock-vault.dat')) throw new Error('test vault rename failure');
+    await rename(from, to);
+  });
+  assert.deepEqual(await ipc('pc:remove', { steamId: sid, login }), {
+    ok: false, removed: true, error: 'The account was removed from Steam, but SteamDock could not clear its saved metadata.',
+  });
+  assert.ok(!(await pcRows()).some((row) => row.steamId === sid));
+  assert.equal((await getPcPinViews())(sid).pinnedAt, at);
+  assert.ok((await getPcChecks())[sid]);
+  failure.mock.restore();
+  assert.deepEqual(await ipc('pc:remove', { steamId: sid, login }), { ok: true });
+  assert.equal((await getPcPinViews())(sid).pinnedAt, null);
+  assert.equal((await getPcChecks())[sid], undefined);
+});
+
+test('a late VDF failure requests a rescan after removing the loginusers row', async (t) => {
+  const steamPath = await setUpSteam();
+  const steamId = '76561198000001620';
+  const login = 'vdf-partial-remove';
+  await writePcRow(steamPath, login, steamId);
+  const readFile = fs.readFile;
+  t.mock.method(fs, 'readFile', async (...args: Parameters<typeof fs.readFile>) => {
+    if (args[0] === join(steamPath, 'local.vdf')) throw new Error('test local VDF failure');
+    return readFile(...args);
+  });
+  assert.deepEqual(await ipc('pc:remove', { steamId, login }), {
+    ok: false, rescan: true, error: 'Failed to remove account: failed to read local.vdf: test local VDF failure',
+  });
+  assert.ok(!(await pcRows()).some((row) => row.steamId === steamId));
+});
+
+test('clearing absent PC metadata never rewrites a Vault-only pin', async (t) => {
+  const sid = '76561198000001621';
+  const account = await createAccount('pc-cleanup-no-op', maFile(sid));
+  const pin = await setAccountPin({
+    source: 'vault', id: account.id, expectedKey: `steam:${sid}`, expectedLogin: account.login, pinned: true,
+  });
+  assert.ok(pin.ok && pin.pinnedAt);
+  const rename = t.mock.method(fs, 'rename', async () => { throw new Error('unexpected vault rewrite'); });
+  await clearPcAccountMetadata(sid);
+  await clearPcAccountMetadata('76561198000001622');
+  assert.equal(rename.mock.callCount(), 0);
+  assert.equal((await getPcPinViews())(sid).pinnedAt, pin.pinnedAt);
+});
+
+test('unlinking a standalone Guard on PC retains a previously Vault-only pin', async () => {
+  const steamPath = await setUpSteam();
+  const sid = '76561198000001623';
+  const login = 'unlink-guard-on-pc';
+  const { entryIds: [id] } = await importMafiles([{ content: maFile(sid, { account_name: login }), mode: 'standalone' }]);
+  assert.ok(id);
+  const at = await pinViaIpc({ source: 'guard', id, expectedKey: `steam:${sid}`, expectedLogin: login, pinned: true });
+  await writePcRow(steamPath, login, sid);
+  await ipc('guard:unlink-local', id);
+  assert.equal(await getGuardTarget(id), null);
+  assert.equal((await pcRows()).find((row) => row.steamId === sid)?.pinnedAt, at);
+  assert.deepEqual(await ipc('pc:remove', { steamId: sid, login }), { ok: true });
+  assert.equal((await getPcPinViews())(sid).pinnedAt, null);
+});
+
+test('Vault deletion holds PC presence stable until its pin change commits', async (t) => {
+  const steamPath = await setUpSteam();
+  const sid = '76561198000001624';
+  const account = await createAccount('delete-during-pc-removal', maFile(sid));
+  await pinViaIpc({
+    source: 'vault', id: account.id, expectedKey: `steam:${sid}`, expectedLogin: account.login, pinned: true,
+  });
+  await writePcRow(steamPath, account.login, sid);
+  const started = signal();
+  const resume = signal();
+  const readFile = fs.readFile;
+  let scanned = false;
+  t.mock.method(fs, 'readFile', async (...args: Parameters<typeof fs.readFile>) => {
+    const raw = await readFile(...args);
+    if (!scanned && args[0] === join(steamPath, 'config', 'loginusers.vdf')) {
+      scanned = true;
+      started.resolve();
+      await resume.promise;
+    }
+    return raw;
+  });
+  const deletion = ipc('accounts:delete', account.id);
+  await started.promise;
+  const removal = ipc('pc:remove', { steamId: sid, login: account.login });
+  try {
+    await setImmediate();
+    assert.deepEqual(steamProcessCalls, []);
+  } finally {
+    resume.resolve();
+    await deletion;
+    assert.deepEqual(await removal, { ok: true });
+  }
+  assert.equal(await getStoredAccount(account.id), null);
+  assert.equal((await getPcPinViews())(sid).pinnedAt, null);
+});
+
+test('single and bulk Vault checks emit committed progress when the PC check write fails', async (t) => {
+  await setUpSteam();
+  const sid = '76561198000001625';
+  const login = 'check-with-pc-write-failure';
+  const created = await upsertAccount({ login, secret: token(sid, 'mobile') });
+  assert.ok(created.ok);
+  const { id, pinKey } = created.account;
+  const pinnedAt = await pinViaIpc({ source: 'vault', id, expectedKey: pinKey, expectedLogin: login, pinned: true });
+  const sent: CheckProgressEvent[] = [];
+  t.mock.method(BrowserWindow.current.webContents, 'send', (channel: string, event: CheckProgressEvent) => {
+    if (channel === 'steam:check-progress') sent.push(event);
+  });
+  const rename = fs.rename;
+  let writes = 0;
+  t.mock.method(fs, 'rename', async (from: string, to: string) => {
+    if (to.endsWith('steamdock-vault.dat') && ++writes % 2 === 0) throw new Error('test PC check write failure');
+    await rename(from, to);
+  });
+  const single = await ipc('steam:check-account', id) as AccountCheckResult;
+  assert.equal(single.status, 'needs_guard');
+  assert.deepEqual(await ipc('steam:check-all', [id]), { checked: 1, total: 1, canceled: false });
+  assert.equal(writes, 4);
+  assert.deepEqual(sent.map((event) => [event.bulk, event.state]), [
+    [false, 'checking'], [false, 'error'], [true, 'checking'], [true, 'error'],
+  ]);
+  for (const event of [sent[1], sent[3]]) {
+    assert.equal(event?.accountId, id);
+    assert.equal(event?.result?.status, 'needs_guard');
+    assert.equal(event?.pcResult, undefined);
+    assert.deepEqual(event?.vaultAccount, { steamId: sid, pinKey, pinnedAt, pinKeyChanged: false });
+  }
+  assert.equal((await getPcChecks())[sid], undefined);
+});
+
+test('verified login and check migrate Vault record pins and retain newer PC pins', async () => {
+  const steamPath = await setUpSteam();
+  for (const [action, sid] of [['login', '76561198000001615'], ['check', '76561198000001616']] as const) {
+    const account = await createAccount('learn-pin-' + action);
+    const pin = await pinViaIpc({
+      source: 'vault', id: account.id, expectedKey: `vault:${account.id}`, expectedLogin: account.login, pinned: true,
+    });
+    await writePcRow(steamPath, account.login, sid);
+    const pcAt = action === 'check' ? await pinViaIpc(pcPinRequest(sid)) : pin;
+    if (action === 'login') await markLastLogin(account, sid);
+    else {
+      const saved = await saveAccountCheck(account, { ...check, steamId: sid });
+      assert.deepEqual(saved?.vaultAccount, { steamId: sid, pinKey: `steam:${sid}`, pinnedAt: pcAt, pinKeyChanged: true });
+    }
+    const row = (await listAccounts()).find((row) => row.id === account.id);
+    assert.equal(row?.pinKey, 'steam:' + sid);
+    assert.equal(row?.pinnedAt, pcAt);
+    assert.equal((await pcRows()).find((pc) => pc.steamId === sid)?.pinnedAt, pcAt);
+    await ipc('accounts:delete', account.id);
+    assert.equal((await getPcPinViews())(sid).pinnedAt, pcAt);
+    assert.deepEqual(await ipc('pc:remove', { steamId: sid, login: account.login }), { ok: true });
+    assert.equal((await getPcPinViews())(sid).pinnedAt, null);
+  }
 });

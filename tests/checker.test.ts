@@ -207,7 +207,7 @@ test('PC checks retry unusable vault credentials with the saved local session', 
   const baseline = await checkSteamAccount({ ...account, secret: 'malformed' }, null, signal);
   const localResult = { ...baseline, status: 'ok' as const, error: undefined, nickname: 'Local nickname' };
   const localCheck = t.mock.fn(async () => localResult);
-  const onVaultCheckSaved = t.mock.fn((_accountId: string, _result: AccountCheckResult) => {});
+  const onVaultCheckSaved = t.mock.fn<NonNullable<Parameters<typeof checkPcSteamAccount>[3]>>();
   const logOn = t.mock.method(SteamUser.prototype, 'logOn', () => {});
   for (const [secret, status] of [
     [refreshToken(Math.floor(Date.now() / 1000) + 3600, 'mobile'), 'needs_guard'],
@@ -223,7 +223,9 @@ test('PC checks retry unusable vault credentials with the saved local session', 
     assert.equal(savedVault?.status, status);
     assert.equal(savedVault?.nickname, 'Vault nickname');
     assert.equal(onVaultCheckSaved.mock.callCount(), callbacksBeforeCheck + 1);
-    assert.deepEqual(onVaultCheckSaved.mock.calls.at(-1)?.arguments, [matched.id, savedVault]);
+    assert.deepEqual(onVaultCheckSaved.mock.calls.at(-1)?.arguments, [matched.id, {
+      result: savedVault, vaultAccount: { steamId, pinKey: `steam:${steamId}`, pinnedAt: null, pinKeyChanged: false },
+    }]);
     assert.equal((await getPcChecks())[steamId]?.nickname, 'Local nickname');
     assert.equal((await checkPcSteamAccount({ ...pcTarget, hasSavedSession: false }, matched, localCheck)).status, status);
   }
@@ -262,7 +264,7 @@ test('failed sign-in keeps cached nicknames in the vault and PC checks while cle
   };
   await saveAccountCheck(stored, previous);
   await savePcCheck(steamId, { ...previous, nickname: 'Cached PC nickname' });
-  const savedVault = await saveAccountCheck(stored, failed);
+  const savedVault = (await saveAccountCheck(stored, failed))?.result;
   const savedPc = await savePcCheck(steamId, failed);
   assert.deepEqual(savedVault, { ...failed, nickname: 'Cached vault nickname' });
   assert.deepEqual(savedPc, { ...failed, nickname: 'Cached PC nickname' });

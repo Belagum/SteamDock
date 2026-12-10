@@ -6,6 +6,8 @@ Minimalist desktop Steam account switcher with refresh token (JWT) login, live S
 
 ## Features
 
+- **Account pinning** — keep favorite accounts at the top of Tokens, On PC, and Guard. Pins are shared when the same SteamID64 is known.
+
 - **Token login (JWT)** — sign into Steam using a refresh token (`eyAidHlwIjog...` or `login:token`) without entering a password or Steam Guard code. Automatically parses `SteamID64` from the JWT payload.
 - **Password & Steam Guard** — supports `login:password` and automatically fills Steam Guard codes from an optional `.maFile` (JSON), `otpauth://` URI, or raw `shared_secret`. Automatic push login approval also requires a `MobileApp` session token embedded in the `.maFile` or connected in Guard.
 - **Steam Guard Authenticator (`Guard`)** — full mobile authenticator workspace:
@@ -43,7 +45,7 @@ Minimalist desktop Steam account switcher with refresh token (JWT) login, live S
 | `Ctrl+F` / `Ctrl+K` | Focus search |
 | `Ctrl+1` / `Ctrl+2` / `Ctrl+3` | Switch between **Tokens**, **On PC**, and **Guard** |
 | `↑` / `↓`, `Enter` | Select and sign into account (Tokens & On PC) |
-| `Right-click` | Account context menu (sign in, check, copy, edit, remove) |
+| `Right-click` / `Shift+F10` | Account context menu, including Pin account and Unpin account |
 
 ## How it works
 

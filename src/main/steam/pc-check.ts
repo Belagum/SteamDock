@@ -12,7 +12,7 @@ export async function checkPcSteamAccount(
   target: Parameters<typeof checkLocalPcSteamAccount>[0],
   matched?: StoredSteamAccount,
   checkLocal = checkLocalPcSteamAccount,
-  onVaultCheckSaved?: (accountId: string, result: AccountCheckResult) => void,
+  onVaultCheckSaved?: (accountId: string, saved: NonNullable<Awaited<ReturnType<typeof saveAccountCheck>>>) => void,
 ): Promise<AccountCheckResult> {
   const { steamId, customSteamPath, signal } = target;
   if (matched) {
@@ -20,13 +20,13 @@ export async function checkPcSteamAccount(
     if (signal.aborted || isCheckCanceledError(result.error)) return result;
     const saved = await saveAccountCheck(matched, result);
     if (saved) onVaultCheckSaved?.(matched.id, saved);
-    if (signal.aborted) return saved ?? result;
+    if (signal.aborted) return saved?.result ?? result;
 
     const wrongAccount = result.steamId !== steamId && (result.steamId !== null || result.status === 'ok');
     const retryLocal = target.hasSavedSession && credentialFailures.has(result.status);
     if (result.status === 'rate_limited' || (saved && !wrongAccount && !retryLocal)) {
       if (saved && result.steamId === steamId) return savePcCheck(steamId, result);
-      return saved ?? result;
+      return saved?.result ?? result;
     }
   }
 

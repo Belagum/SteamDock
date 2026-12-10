@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type {
   AccountCheckResult,
+  AccountPinResult,
   AppSettings,
   BulkImportOptions,
   CheckProgressEvent,
@@ -11,12 +12,14 @@ import type {
   GuardPromptRequest,
   LoginProgressEvent,
   LoginResult,
+  PcRemoveResult,
   PcSteamAccountView,
   PickSteamDirResult,
   SteamAccountInput,
   SteamStatus,
 } from '@shared/types';
 import { BrowserWindow, app, clipboard, dialog } from 'electron';
+import { isPinRequest, resolvePinKey, steamIdFromPinKey } from './account-pins';
 import { createClipboardWriter } from './clipboard';
 import { m } from './i18n';
 import { mainWindowIpcHandler } from './ipc';
@@ -47,9 +50,10 @@ import { readAutoLoginUser } from './steam/registry';
 import {
   bulkImportAccounts,
   deleteAccount,
-  deletePcCheck,
+  clearPcAccountMetadata,
   getAllStoredAccounts,
   getPcChecks,
+  getPcPinViews,
   getSettings,
   getStoredAccount,
   listAccounts,
@@ -57,6 +61,7 @@ import {
   removeSavedSteamPath,
   saveAccountCheck,
   savePcCheck,
+  setAccountPin,
   updateSettings,
   upsertAccount,
   verifyLoginSnapshot,
@@ -183,6 +188,19 @@ const matchVaultAccount = (
 let steamChangeInProgress = false;
 const busySteamMessage = () => m('Операция Steam уже выполняется', 'Another Steam operation is in progress');
 
+const isAccountOnPc = async (steamId: string, steamPath: string | null): Promise<boolean> =>
+  (await scanPcSteamAccounts(steamPath).catch(() => [])).some((account) => account.steamId === steamId);
+
+let pendingPcAccountChange = Promise.resolve();
+const withPcAccountChange = <Result>(run: () => Promise<Result>): Promise<Result> => {
+  const change = pendingPcAccountChange.then(run);
+  pendingPcAccountChange = change.then(() => {}, () => {});
+  return change;
+};
+
+const confirmPcPresence = async (steamId: string | null): Promise<string | undefined> =>
+  steamId && await isAccountOnPc(steamId, (await getSettings()).steamPath) ? steamId : undefined;
+
 const withSteamChange = async <Result>(busy: Result, run: () => Promise<Result>): Promise<Result> => {
   if (steamChangeInProgress) return busy;
   steamChangeInProgress = true;
@@ -222,11 +240,27 @@ const registerIpc = () => {
   handle('accounts:bulk-import', (_e, text: string, opts?: BulkImportOptions) =>
     bulkImportAccounts(text, opts),
   );
-  handle('accounts:delete', async (_e, id: string, opts?: { keepGuard?: boolean }) => {
+  handle('accounts:delete', (_e, id: string, opts?: { keepGuard?: boolean }) => withPcAccountChange(async () => {
     clearVolatileMobileToken(id);
     invalidateGuardSession(id);
-    await deleteAccount(id, opts);
+    const target = await getStoredAccount(id);
+    const steamId = target && steamIdFromPinKey(resolvePinKey(target));
+    const confirmedPcSteamId = await confirmPcPresence(steamId);
+    await deleteAccount(id, {
+      keepGuard: opts?.keepGuard, onPc: Boolean(confirmedPcSteamId), expectedPcSteamId: confirmedPcSteamId,
+    });
     invalidateGuardSession(id);
+  }));
+
+  handle('pins:set', async (_e, request: unknown): Promise<AccountPinResult> => {
+    if (!isPinRequest(request)) {
+      return { ok: false, error: m('Некорректный запрос закрепления', 'Invalid account pin request') };
+    }
+    try {
+      return await setAccountPin(request, isAccountOnPc);
+    } catch {
+      return { ok: false, error: m('Не удалось сохранить закрепление аккаунта', 'Could not save the account pin') };
+    }
   });
 
   handle('accounts:guard-code', async (_e, id: string): Promise<GuardCodeInfo | null> => {
@@ -246,6 +280,7 @@ const registerIpc = () => {
     getWindow: () => mainWindow,
     askGuardCode: (req, operation) => promptGuardCode('guard-connect', operation, req),
     dismissGuardPrompts: (operation) => dismissGuardPrompts('guard-connect', operation),
+    withPcPresence: (steamId, run) => withPcAccountChange(async () => run(await confirmPcPresence(steamId))),
   });
 
   handle('settings:get', () => getSettings());
@@ -334,7 +369,8 @@ const registerIpc = () => {
       try {
         const result = await checkSteamAccount(acc, settings.steamPath, controller.signal);
         const saved = controller.signal.aborted ? null : await saveAccountCheck(acc, result);
-        const pcResult = saved && result.steamId ? await savePcCheck(result.steamId, result) : undefined;
+        const pcResult = saved && result.steamId
+          ? await savePcCheck(result.steamId, result).catch(() => undefined) : undefined;
         sendCheckProgress({
           scope: 'vault',
           bulk: false,
@@ -342,9 +378,9 @@ const registerIpc = () => {
           state: result.status === 'ok' ? 'done' : 'error',
           completed: 1,
           total: 1,
-          ...(saved ? { result: saved, pcResult } : {}),
+          ...(saved ? { ...saved, pcResult } : {}),
         });
-        return saved;
+        return saved?.result ?? null;
       } finally {
         prevAbort?.signal.removeEventListener('abort', onPrevAbort);
       }
@@ -385,7 +421,8 @@ const registerIpc = () => {
           if (controller.signal.aborted) break;
 
           const saved = await saveAccountCheck(acc, result);
-          const pcResult = saved && result.steamId ? await savePcCheck(result.steamId, result) : undefined;
+          const pcResult = saved && result.steamId
+            ? await savePcCheck(result.steamId, result).catch(() => undefined) : undefined;
           completed += 1;
           sendCheckProgress({
             scope: 'vault',
@@ -394,7 +431,7 @@ const registerIpc = () => {
             state: result.status === 'ok' ? 'done' : 'error',
             completed,
             total,
-            ...(saved ? { result: saved, pcResult } : {}),
+            ...(saved ? { ...saved, pcResult } : {}),
           });
 
           // Gentle pause between accounts to avoid Steam GC rate limits
@@ -421,10 +458,11 @@ const registerIpc = () => {
 
   // Local PC Steam accounts (scanned from loginusers.vdf / config.vdf)
   const buildPcAccountList = async (): Promise<PcSteamAccountView[]> => {
-    const [settings, vaultAccounts, pcChecks] = await Promise.all([
+    const [settings, vaultAccounts, pcChecks, pcPinView] = await Promise.all([
       getSettings(),
       getAllStoredAccounts(),
       getPcChecks(),
+      getPcPinViews(),
     ]);
     const scanned = await scanPcSteamAccounts(settings.steamPath);
     return scanned.map((acc) => {
@@ -440,6 +478,7 @@ const registerIpc = () => {
           : (vCheck ?? pCheck);
       return {
         ...acc,
+        ...pcPinView(acc.steamId),
         vaultAccountId: matched?.id ?? null,
         lastCheck,
       };
@@ -455,14 +494,14 @@ const registerIpc = () => {
     { ...target, customSteamPath: steamPath, signal },
     matchVaultAccount(vaultAccounts, target, true),
     undefined,
-    (accountId, result) => sendCheckProgress({
+    (accountId, saved) => sendCheckProgress({
       scope: 'vault',
       bulk: false,
       accountId,
-      state: result.status === 'ok' ? 'done' : 'error',
+      state: saved.result.status === 'ok' ? 'done' : 'error',
       completed: 1,
       total: 1,
-      result,
+      ...saved,
     }),
   );
 
@@ -497,13 +536,26 @@ const registerIpc = () => {
     ),
   );
 
-  handle('pc:remove', (_e, req: { steamId: string; login: string }) => withSteamChange(
-    { ok: false, error: busySteamMessage() }, async () => {
+  handle('pc:remove', (_e, req: { steamId: string; login: string }) => withSteamChange<PcRemoveResult>(
+    { ok: false, error: busySteamMessage() }, () => withPcAccountChange(async () => {
       const settings = await getSettings();
       const res = await removePcSteamAccount(req.steamId, req.login, settings.steamPath);
-      if (res.ok) await deletePcCheck(req.steamId);
+      if (res.ok) {
+        try {
+          await clearPcAccountMetadata(req.steamId);
+        } catch {
+          return {
+            ok: false,
+            removed: true,
+            error: m(
+              'Аккаунт удалён из Steam, но не удалось очистить данные SteamDock.',
+              'The account was removed from Steam, but SteamDock could not clear its saved metadata.',
+            ),
+          };
+        }
+      }
       return res;
-    },
+    }),
   ));
 
   handle(

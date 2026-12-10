@@ -15,6 +15,7 @@ import {
 } from 'lucide-react';
 import { useMemo, useState } from 'react';
 import { getLoginStepLabel, useI18n } from '../i18n';
+import { AccountPinBadge } from './AccountPinBadge';
 import { BanBadge } from './BanBadge';
 import { Tooltip } from './Tooltip';
 
@@ -132,9 +133,10 @@ export const AccountRow = ({
     <div
       className={`account-row ${isActiveSteamUser ? 'is-active' : ''} ${
         isSelected ? 'is-selected' : ''
-      } ${isLoggingIn ? 'is-logging-in' : ''} ${isDeleting ? 'is-deleting' : ''}`}
+      } ${isLoggingIn ? 'is-logging-in' : ''} ${isDeleting ? 'is-deleting' : ''} ${account.pinnedAt !== null ? 'is-pinned' : ''}`}
       style={{ '--row-i': Math.min(index, 10) } as React.CSSProperties}
       onMouseEnter={onSelect}
+      onFocus={onSelect}
       onContextMenu={(e) => {
         e.preventDefault();
         onSelect();
@@ -150,6 +152,7 @@ export const AccountRow = ({
         <div className="acc-text">
           <div className="acc-title-line">
             <span className="acc-label">{account.label}</span>
+            {account.pinnedAt !== null && <AccountPinBadge className="acc-pin-badge" />}
             {isActiveSteamUser && <span className="acc-active-pill">{l('Активен', 'Active')}</span>}
           </div>
           {subParts.length > 0 && (

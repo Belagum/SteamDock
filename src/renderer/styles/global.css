@@ -1151,6 +1151,7 @@ button.ban-badge:active:not(:disabled) {
 }
 
 .acc-label {
+  min-width: 0;
   font-size: 13.5px;
   font-weight: 540;
   letter-spacing: -0.01em;
@@ -1158,6 +1159,23 @@ button.ban-badge:active:not(:disabled) {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.acc-pin-badge,
+.guard-pin-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 17px;
+  height: 17px;
+  color: var(--text-secondary);
+  background: rgba(255, 255, 255, 0.06);
+  border-radius: 4px;
+}
+
+.account-row.is-pinned .acc-pin-badge {
+  color: var(--text-primary);
 }
 
 .acc-active-pill {
@@ -1720,6 +1738,9 @@ button.ban-badge:active:not(:disabled) {
   position: fixed;
   min-width: 214px;
   max-width: 292px;
+  max-height: calc(100vh - 16px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
   padding: 5px;
   border-radius: 11px;
   background: rgba(20, 21, 27, 0.96);
@@ -1783,7 +1804,7 @@ button.ban-badge:active:not(:disabled) {
 }
 
 .context-menu-item:hover:not(:disabled),
-.context-menu-item.focused:not(:disabled) {
+.context-menu-item:focus:not(:disabled) {
   background: var(--bg-hover);
   color: var(--text-primary);
 }
@@ -1810,7 +1831,7 @@ button.ban-badge:active:not(:disabled) {
 }
 
 .context-menu-item.danger:hover:not(:disabled),
-.context-menu-item.danger.focused:not(:disabled) {
+.context-menu-item.danger:focus:not(:disabled) {
   background: rgba(239, 68, 68, 0.14);
   color: #fecaca;
 }
@@ -1831,7 +1852,7 @@ button.ban-badge:active:not(:disabled) {
 }
 
 .context-menu-item:hover:not(:disabled) .context-menu-icon,
-.context-menu-item.focused:not(:disabled) .context-menu-icon {
+.context-menu-item:focus:not(:disabled) .context-menu-icon {
   color: currentColor;
 }
 

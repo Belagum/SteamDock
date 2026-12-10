@@ -827,6 +827,7 @@ export const finishRemoveOrTransferChallenge = withLifecycleLock(async (
 export const cancelPendingAuthenticator = withLifecycleLock(async (
   target: GuardTarget,
   force: boolean,
+  confirmedPcSteamId?: string,
 ): Promise<CancelPendingAuthenticatorResult> => {
   if (!target.guard?.pendingFinalize) return { ok: true };
   if (!force) {
@@ -847,7 +848,7 @@ export const cancelPendingAuthenticator = withLifecycleLock(async (
     }
   }
   try {
-    await saveGuardForEntry(target.id, null, undefined, { expected: target });
+    await saveGuardForEntry(target.id, null, undefined, { expected: target, confirmedPcSteamId });
     invalidateGuardSession(target.id);
     clearVolatileMobileToken(target.id);
     return { ok: true };
@@ -858,12 +859,15 @@ export const cancelPendingAuthenticator = withLifecycleLock(async (
 
 const unlinkInactiveGuard = withLifecycleLock(async (
   target: GuardTarget,
+  confirmedPcSteamId?: string,
 ): Promise<{ ok: true } | { ok: false; error: string }> => {
-  await saveGuardForEntry(target.id, null, undefined, { expected: target });
+  await saveGuardForEntry(target.id, null, undefined, { expected: target, confirmedPcSteamId });
   invalidateGuardSession(target.id);
   clearVolatileMobileToken(target.id);
   return { ok: true };
 }, busyResult);
 
-export const unlinkGuardLocally = (target: GuardTarget) =>
-  target.guard?.pendingFinalize ? cancelPendingAuthenticator(target, false) : unlinkInactiveGuard(target);
+export const unlinkGuardLocally = (target: GuardTarget, confirmedPcSteamId?: string) =>
+  target.guard?.pendingFinalize
+    ? cancelPendingAuthenticator(target, false, confirmedPcSteamId)
+    : unlinkInactiveGuard(target, confirmedPcSteamId);

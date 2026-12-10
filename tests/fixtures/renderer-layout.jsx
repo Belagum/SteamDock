@@ -16,10 +16,12 @@ const noop = () => {};
 const steamId = '76561199222784677';
 const account = {
   id: 'vault', login: 'example', label: 'Competitive Steam account', steamId,
+  pinKey: `steam:${steamId}`, pinnedAt: null,
   authKind: 'password', hasGuard: true, note: 'Example note', lastCheck: null,
 };
 const pcAccount = {
   steamId, login: 'example', personaName: 'Competitive Steam account',
+  pinKey: account.pinKey, pinnedAt: null,
   mostRecent: true, rememberPassword: true, hasSavedSession: true,
   lastUsedAt: Date.now() - 60_000, vaultAccountId: null, lastCheck: null,
 };
@@ -49,14 +51,29 @@ const deferred = () => {
   const promise = new Promise((yes, no) => { resolve = yes; reject = no; });
   return { promise, resolve, reject };
 };
+const press = (key, target = document.activeElement, shiftKey = false) => flushSync(() =>
+  target.dispatchEvent(new KeyboardEvent('keydown', { key, shiftKey, bubbles: true, cancelable: true })));
+const click = (node) => flushSync(() => node.click());
+const rightClick = (row) => row.dispatchEvent(new MouseEvent('contextmenu', {
+  bubbles: true, cancelable: true, button: 2, clientX: 24, clientY: 28,
+}));
+const action = (label) => [...document.querySelectorAll('.context-menu-item')]
+  .find((item) => item.querySelector('.context-menu-label').textContent === label);
+const switchTab = (index) => click(document.querySelectorAll('.mode-rail-btn')[index]);
+const changeInput = (input, value) => flushSync(() => {
+  input.focus();
+  Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, value);
+  input.dispatchEvent(new Event('input', { bubbles: true }));
+});
 
 const testAppRaces = async () => {
   const firstVault = deferred();
   const oldPc = deferred();
   const staleVault = deferred();
   const renamedVault = deferred();
-  const first = { ...account, login: 'refreshed-vault', steamId: null, note: '', hasGuard: false };
-  const second = { ...first, id: 'second', login: 'other', label: 'Second Vault row' };
+  const removedVault = deferred();
+  const first = { ...account, login: 'refreshed-vault', steamId: null, pinKey: 'vault:vault', note: '', hasGuard: false };
+  const second = { ...first, id: 'second', login: 'other', pinKey: 'vault:second', label: 'Second Vault row' };
   const guard = { id: 'guard', source: 'standalone', label: 'Loaded Guard entry' };
   const subscribe = () => noop;
   let onCheckProgress;
@@ -66,7 +83,7 @@ const testAppRaces = async () => {
     accounts: {
       list: () => {
         vaultRequests++;
-        return vaultRequests === 1 ? firstVault.promise : vaultRequests === 2 ? staleVault.promise : renamedVault.promise;
+        return [firstVault, staleVault, renamedVault, removedVault][vaultRequests - 1].promise;
       },
     },
     pc: { list: () => (++pcRequests === 1 ? oldPc.promise : Promise.resolve([pcAccount])) },
@@ -85,7 +102,6 @@ const testAppRaces = async () => {
   };
 
   render(<App />);
-  const switchTab = (index) => flushSync(() => document.querySelectorAll('.mode-rail-btn')[index].click());
   switchTab(1);
   await waitFor(() => find('.account-row')?.textContent.includes(pcAccount.personaName || pcAccount.login),
     'The newer PC scan did not render');
@@ -101,7 +117,8 @@ const testAppRaces = async () => {
   flushSync(() => find('.account-row .login-btn').click());
   await waitFor(() => vaultRequests === 2, 'The login did not start a Vault refresh');
   const result = { status: 'ok', steamId, checkedAt: 2, cs2Banned: true, gcOk: true, gcpdOk: true };
-  flushSync(() => onCheckProgress({ scope: 'vault', accountId: first.id, state: 'done', result }));
+  const vaultAccount = { steamId, pinKey: account.pinKey, pinnedAt: null, pinKeyChanged: false };
+  flushSync(() => onCheckProgress({ scope: 'vault', accountId: first.id, state: 'done', result, vaultAccount }));
   const refreshed = { ...first, label: first.login, lastCheck: { ...result, checkedAt: 1, cs2Banned: false } };
   staleVault.resolve([refreshed, second]);
   await waitFor(() => find('.account-row .acc-label')?.textContent === refreshed.label, 'The refreshed Vault did not render');
@@ -111,16 +128,13 @@ const testAppRaces = async () => {
   flushSync(() => find('.account-row .login-btn').click());
   await waitFor(() => vaultRequests === 3, 'The second login did not start a Vault refresh');
   const staleCheck = { status: 'ok', steamId, checkedAt: 3, cs2Banned: true, gcOk: true, gcpdOk: true };
-  flushSync(() => onCheckProgress({ scope: 'vault', accountId: first.id, state: 'done', result: staleCheck }));
+  flushSync(() => onCheckProgress({ scope: 'vault', accountId: first.id, state: 'done', result: staleCheck, vaultAccount }));
   const renamed = { ...first, login: 'renamed-vault', label: 'renamed-vault', steamId: null, lastCheck: null };
   renamedVault.resolve([renamed, second]);
   await waitFor(() => find('.account-row .acc-label')?.textContent === 'renamed-vault', 'The renamed Vault row did not render');
   check(!find('.account-row .acc-mono'), 'Delayed check restored the old account SteamID onto a renamed row');
   check(!find('.account-row .ban-badge.perm'), 'Delayed check restored the old ban badge onto a renamed row');
 
-  const rightClick = (row) => row.dispatchEvent(new MouseEvent('contextmenu', {
-    bubbles: true, cancelable: true, button: 2, clientX: 24, clientY: 28,
-  }));
   const [firstRow, secondRow] = document.querySelectorAll('.account-row');
   flushSync(() => rightClick(firstRow));
   const setTimer = window.setTimeout;
@@ -149,11 +163,426 @@ const testAppRaces = async () => {
   check(canceled, 'The first menu left its close timer scheduled after unmount');
   flushSync(staleClose);
   check(find('.context-menu-title')?.textContent === second.label, 'The first menu closed its replacement');
+  flushSync(() => onCheckProgress({
+    scope: 'vault', accountId: renamed.id, state: 'done', result,
+    vaultAccount: { ...vaultAccount, pinKeyChanged: true },
+  }));
+  removedVault.resolve([renamed]);
+  await waitFor(() => document.querySelectorAll('.account-row').length === 1, 'Refresh did not remove the Vault row');
+  check(!find('.context-menu'), 'Removing the target row left the context menu open');
+  render(null);
+};
+
+const testAppPins = async (lang) => {
+  const isRu = lang === 'ru';
+  const pin = isRu ? 'Закрепить аккаунт' : 'Pin account';
+  const unpin = isRu ? 'Открепить аккаунт' : 'Unpin account';
+  const pendingWrite = deferred();
+  const staleVault = deferred();
+  const stalePc = deferred();
+  const learnedVault = deferred();
+  const subscribe = () => noop;
+  const steamId2 = '76561197960287930';
+  const other = { ...account, id: 'other', label: 'unlinked-other', login: 'unlinked-other', note: '', hasGuard: false, steamId: null, pinKey: 'vault:other' };
+  const last = { ...other, id: 'last', label: 'Unlinked last', login: 'last', pinKey: 'vault:last', pinnedAt: 12 };
+  const ban = { status: 'ok', steamId, checkedAt: 1, cs2Banned: true, gcOk: true, gcpdOk: true };
+  const linked = { ...account, label: 'LongUnbrokenAccountTitle'.repeat(12), lastCheck: ban };
+  const secondGuard = {
+    id: 'standalone', source: 'standalone', accountId: null, label: 'Other Guard', login: 'standalone',
+    steamId: null, note: '', capabilities: { hasTotp: true }, pinKey: 'guard:standalone', pinnedAt: 10,
+  };
+  const linkedGuard = {
+    ...secondGuard, id: linked.id, source: 'account', accountId: linked.id, label: linked.label,
+    login: linked.login, steamId, pinKey: linked.pinKey, pinnedAt: null,
+  };
+  const pcOther = { ...pcAccount, steamId: steamId2, pinKey: `steam:${steamId2}`, login: 'pc-other', personaName: 'PC other' };
+  let vaultRows = [other, linked, last];
+  let localRows = [pcOther, { ...pcAccount, personaName: linked.label, lastCheck: ban }];
+  let guardRows = [linkedGuard, secondGuard];
+  let stallVault = false;
+  let stallPc = false;
+  let wrote = false;
+  let onCheckProgress;
+  let learning = false;
+  const requests = [];
+  const assertRequest = (expected, number) => check(
+    requests.length === number &&
+      JSON.stringify(Object.entries(requests.at(-1)).sort()) === JSON.stringify(Object.entries(expected).sort()),
+    `Unexpected pin request ${JSON.stringify(requests.at(-1))} (expected ${JSON.stringify(expected)})`,
+  );
+  const assertNoRowPinButton = () => check(
+    ![...document.querySelectorAll('.row-tools button')].some((button) =>
+      [pin, unpin].some((label) => [button.textContent, button.title, button.getAttribute('aria-label')]
+        .some((value) => value?.includes(label))) ||
+      button.querySelector('svg.lucide-pin, svg.lucide-pin-off')),
+    'Pin or unpin appeared in the row action buttons',
+  );
+  let firstWrite = true;
+  let launched;
+  let copied;
+  window.steamDock = {
+    accounts: {
+      list: () => learning ? learnedVault.promise : stallVault ? (stallVault = false, staleVault.promise) : Promise.resolve(vaultRows),
+    },
+    pc: {
+      list: () => stallPc ? (stallPc = false, stalePc.promise) : Promise.resolve(localRows),
+      login: async (id) => { launched = id; return { ok: false }; },
+    },
+    pins: {
+      set: async (request) => {
+        requests.push(request);
+        const { expectedKey, pinned } = request;
+        wrote = true;
+        if (firstWrite) {
+          firstWrite = false;
+          await pendingWrite.promise;
+        }
+        const pinnedAt = pinned ? 100 : null;
+        const update = (rows) => rows.map((row) => row.pinKey === expectedKey ? { ...row, pinnedAt } : row);
+        vaultRows = update(vaultRows);
+        localRows = update(localRows);
+        guardRows = update(guardRows);
+        return { ok: true, pinKey: expectedKey, pinnedAt };
+      },
+    },
+    guard: {
+      list: async () => guardRows, onTimeSynced: subscribe, onRefreshProgress: subscribe,
+      codesSnapshot: async () => ({
+        codes: { [linkedGuard.id]: 'ABCDE', [secondGuard.id]: 'FGHIJ' },
+        timeOffsetSec: 0, epochSlot: Math.floor(Date.now() / 30_000),
+      }),
+      status: async () => ({ ok: false }),
+    },
+    settings: { get: async () => ({ language: lang, steamPaths: [] }) },
+    steam: {
+      status: async () => ({ found: true, activeUser: linked.login, detectedPaths: [] }),
+      login: async (id) => { launched = id; return { ok: false }; },
+      checkAll: async () => {
+        stallVault = stallPc = true;
+        return { checked: 0, total: vaultRows.length, canceled: true };
+      },
+      onLoginProgress: subscribe, onGuardPrompt: subscribe, onGuardPromptDismiss: subscribe,
+      onCheckProgress: (listener) => { onCheckProgress = listener; return noop; },
+    },
+    updates: { onState: subscribe, get: async () => undefined },
+    window: { onMaximizedChanged: subscribe, isMaximized: async () => false },
+    copyText: async (value) => { copied = value; return true; },
+  };
+
+  render(<App />);
+  await waitFor(() => document.querySelectorAll('.account-row').length === 3, 'Vault pin fixture did not load');
+  assertNoRowPinButton();
+  check(find('.account-row .acc-label').textContent === last.label, 'Vault pins did not sort first');
+  const vaultSearch = find('main input[type="text"], main input[type="search"]');
+  vaultSearch.focus();
+  press('F10', vaultSearch, true);
+  check(!find('.context-menu'), 'Shift+F10 in Vault search opened a row menu');
+  vaultSearch.blur();
+  click([...document.querySelectorAll('button')].find((button) => button.textContent.trim() === (isRu ? 'Проверить все' : 'Check all')));
+  await delay(32);
+  press('ArrowUp');
+  check(find('.account-row.is-selected .acc-label').textContent === linked.label, 'Keyboard did not select the Vault target');
+  const opener = find('.account-row.is-selected .row-tools button');
+  opener.focus();
+  press('F10', opener, true);
+  check(action(pin), 'Shift+F10 did not show pin action for Vault');
+  press('ArrowDown');
+  press('Tab');
+  check(document.activeElement === action(pin), 'Tab moved focus outside the menu');
+  press('Escape');
+  check(find('.context-menu.closing'), 'Escape did not start menu close');
+  press('Enter');
+  click(action(pin));
+  check(requests.length === 0, 'A menu item activated while closing');
+  await waitFor(() => !find('.context-menu'), 'Escape did not finish closing the menu');
+  check(document.activeElement === opener, 'Menu close did not restore focus to the opener');
+  press('F10', opener, true);
+  press('ArrowDown');
+  press('ArrowDown');
+  press('Enter');
+  assertRequest({ source: 'vault', id: linked.id, expectedKey: linked.pinKey, expectedLogin: linked.login, pinned: true }, 1);
+  check(wrote && find('.account-row .acc-label').textContent === last.label, 'Pin changed before the vault write committed');
+  press('F10', document.body, true);
+  check(action(pin)?.disabled, 'Pin action remained enabled during a write');
+  press('Escape');
+  const oldVaultRows = vaultRows;
+  const oldPcRows = localRows;
+  pendingWrite.resolve();
+  await waitFor(() => find('.account-row .acc-label')?.textContent === linked.label, 'Committed pin did not reorder Vault');
+  check(find('.account-row .acc-pin-badge')?.getAttribute('aria-label') === (isRu ? 'Аккаунт закреплён' : 'Account pinned'),
+    'Vault pin badge has no localized accessible label');
+  check(bounds('.acc-pin-badge').right <= bounds('.acc-active-pill').left && find('.account-row .ban-badge.perm'),
+    'Vault badge overlaps the active pill or hides the ban');
+  staleVault.resolve(oldVaultRows);
+  stalePc.resolve(oldPcRows);
+  await delay(125);
+  check(find('.account-row.is-selected .acc-label')?.textContent === linked.label, 'Pinning changed Vault selection or the stale check reverted it');
+  document.activeElement.blur();
+  press('Enter');
+  check(launched === linked.id, 'Enter targeted the wrong Vault account after reorder');
+  await delay(16);
+  const firstRow = find('.account-row');
+  const focusedTool = firstRow.querySelector('.row-tools button');
+  focusedTool.focus();
+  const scrollIntoView = HTMLElement.prototype.scrollIntoView;
+  let scrolled;
+  HTMLElement.prototype.scrollIntoView = function (options) {
+    if (this.classList.contains('account-row')) scrolled = [this, options?.block];
+    return scrollIntoView.call(this, options);
+  };
+  try {
+    press('ArrowDown', focusedTool);
+    flushSync(() => firstRow.dispatchEvent(new MouseEvent('mousemove', { bubbles: true })));
+    check(find('.account-row.is-selected .acc-label').textContent === last.label, 'A parked pointer stole keyboard selection');
+    check(document.activeElement !== focusedTool, 'ArrowDown left focus on the prior row tool');
+    check(scrolled?.[0] === find('.account-row.is-selected') && scrolled[1] === 'nearest', 'ArrowDown did not scroll the selected row into view');
+    press('Enter');
+    check(launched === last.id, 'Enter did not launch the newly selected row');
+  } finally {
+    HTMLElement.prototype.scrollIntoView = scrollIntoView;
+  }
+  await delay(16);
+  flushSync(() => rightClick(firstRow));
+  changeInput(vaultSearch, 'other');
+  check(!find('.context-menu') && document.activeElement === vaultSearch, 'Vault search left the menu open or stole input focus');
+  changeInput(vaultSearch, '');
+  vaultSearch.blur();
+
+  switchTab(1);
+  await waitFor(() => find('.account-row .acc-label')?.textContent === linked.label, 'PC did not show the shared pin');
+  assertNoRowPinButton();
+  check(bounds('.acc-pin-badge').right <= bounds('.acc-active-pill').left && find('.account-row .ban-badge.perm'),
+    'PC badge overlaps the active pill or hides the ban');
+  press('ContextMenu');
+  check(action(unpin), 'Context menu key did not show unpin for PC');
+  press('ArrowDown');
+  press('ArrowDown');
+  press('Enter');
+  assertRequest({ source: 'pc', id: steamId, expectedKey: linked.pinKey, pinned: false }, 2);
+  await waitFor(() => find('.account-row .acc-label')?.textContent === pcOther.personaName, 'PC did not reorder after unpin');
+  check(find('.account-row.is-selected .acc-label')?.textContent === linked.label, 'Unpinning changed PC selection');
+  press('Enter');
+  check(launched === steamId, 'Enter targeted the wrong PC account after reorder');
+  await delay(16);
+  const pcSearch = find('main input[type="text"], main input[type="search"]');
+  flushSync(() => rightClick(find('.account-row')));
+  changeInput(pcSearch, 'example');
+  check(!find('.context-menu'), 'PC search left the menu open');
+  changeInput(pcSearch, '');
+  pcSearch.blur();
+
+  switchTab(2);
+  await waitFor(() => document.querySelectorAll('.guard-list-item').length === 2, 'Guard pin fixture did not load');
+  check(find('.guard-sidebar-inbox') && find('.guard-list-item .guard-item-name').textContent === secondGuard.label,
+    'Guard Inbox or authenticator pin ordering is wrong');
+  flushSync(() => rightClick(find('.guard-inbox-btn')));
+  check(!find('.context-menu'), 'Inbox has a pin menu');
+  click(find('.guard-unlinked-toggle'));
+  check(find('.guard-list-item.muted .guard-item-name').textContent === last.label, 'Unlinked accounts did not sort independently');
+  const linkedItem = [...document.querySelectorAll('.guard-list-item')].find((row) => row.textContent.includes(linked.label));
+  click(linkedItem);
+  const keysTab = [...document.querySelectorAll('.guard-detail .segment-btn')].find((button) =>
+    button.textContent === (isRu ? 'Ключи и статус' : 'Keys & status'));
+  click(keysTab);
+  linkedItem.focus();
+  press('F10', linkedItem, true);
+  press('ArrowDown');
+  press('Enter');
+  assertRequest({ source: 'guard', id: linkedGuard.id, expectedKey: linkedGuard.pinKey, expectedLogin: linkedGuard.login, pinned: true }, 3);
+  await waitFor(() => find('.guard-list-item .guard-item-name')?.textContent === linked.label, 'Guard pin did not reorder authenticator rows');
+  check(linkedItem.classList.contains('active') && keysTab.classList.contains('active'), 'Guard reorder changed selected entry or tab');
+  const guardCode = linkedItem.querySelector('.guard-item-code');
+  check(guardCode && linkedItem.querySelector('.guard-pin-badge').getBoundingClientRect().right <= guardCode.getBoundingClientRect().left,
+    'Guard pin badge overlaps or hides the code');
+  const otherCode = [...document.querySelectorAll('.guard-item-code')].find((button) => button !== guardCode);
+  click(otherCode);
+  check(copied === 'FGHIJ' && linkedItem.classList.contains('active'), 'Copying a Guard code changed the current selection');
+  const standaloneItem = otherCode.closest('.guard-list-item');
+  flushSync(() => rightClick(standaloneItem));
+  click(action(unpin));
+  assertRequest({ source: 'guard', id: secondGuard.id, expectedKey: secondGuard.pinKey, expectedLogin: secondGuard.login, pinned: false }, 4);
+  await waitFor(() => !standaloneItem.querySelector('.guard-pin-badge'), 'Standalone Guard did not unpin');
+  flushSync(() => rightClick(standaloneItem));
+  const guardSearch = find('.guard-sidebar-search input');
+  changeInput(guardSearch, 'example');
+  check(!find('.context-menu') && document.activeElement === guardSearch, 'Guard search left the menu open or stole input focus');
+  changeInput(guardSearch, '');
+  guardSearch.blur();
+  const unlinked = [...document.querySelectorAll('.guard-list-item.muted')]
+    .find((row) => row.querySelector('.guard-item-name').textContent === other.label);
+  flushSync(() => rightClick(unlinked));
+  click(action(pin));
+  assertRequest({ source: 'vault', id: other.id, expectedKey: other.pinKey, expectedLogin: other.login, pinned: true }, 5);
+  await waitFor(() => find('.guard-list-item.muted .guard-item-name')?.textContent === other.label, 'Without Guard pin did not reorder unlinked accounts');
+  check(find('.guard-list-item .guard-item-name').textContent === linked.label, 'Without Guard pin reordered the authenticator group');
+  const unlinkedPc = [...document.querySelectorAll('.guard-list-item.muted')]
+    .find((row) => row.querySelector('.guard-item-name').textContent === pcOther.personaName);
+  flushSync(() => rightClick(unlinkedPc));
+  click(action(pin));
+  assertRequest({ source: 'pc', id: steamId2, expectedKey: pcOther.pinKey, pinned: true }, 6);
+  await waitFor(() => unlinkedPc.querySelector('.guard-pin-badge'), 'Unlinked PC row did not pin');
+
+  switchTab(0);
+  const rowFor = (label) => [...document.querySelectorAll('.account-row')]
+    .find((row) => row.querySelector('.acc-label').textContent === label);
+  flushSync(() => rightClick(rowFor(other.label)));
+  check(action(unpin), 'Pinned Vault row did not open an unpin menu');
+  vaultRows = vaultRows.map((row) => row.id === other.id ? { ...row, pinnedAt: null } : row);
+  flushSync(() => onCheckProgress({
+    scope: 'vault', accountId: other.id, state: 'done',
+    result: { ...ban, steamId: null, checkedAt: 2 },
+    vaultAccount: { steamId: null, pinKey: other.pinKey, pinnedAt: null, pinKeyChanged: false },
+  }));
+  check(action(pin), 'An open menu did not reflect the live pin state for its target');
+  const learned = { steamId: steamId2, pinKey: pcOther.pinKey, pinnedAt: 124, pinKeyChanged: true };
+  const result = { ...ban, steamId: steamId2, checkedAt: 3 };
+  learning = true;
+  vaultRows = vaultRows.map((row) => row.id === other.id ? { ...row, ...learned, lastCheck: result } : row);
+  localRows = localRows.map((row) => row.steamId === steamId2 ? { ...row, pinnedAt: learned.pinnedAt } : row);
+  flushSync(() => onCheckProgress({ scope: 'vault', accountId: other.id, state: 'done', result, vaultAccount: learned }));
+  check(!find('.context-menu'), 'A changed pin key left a stale menu open');
+  check(find('.account-row') === rowFor(other.label) && find('.account-row .acc-pin-badge') &&
+    find('.account-row .acc-mono')?.textContent === steamId2 && find('.account-row .ban-badge.perm'),
+  'Check progress did not immediately update the SteamID, pin timestamp, and check result');
+  flushSync(() => rightClick(rowFor(other.label)));
+  click(action(unpin));
+  assertRequest({ source: 'vault', id: other.id, expectedKey: learned.pinKey, expectedLogin: other.login, pinned: false }, 7);
+  learning = false;
+  learnedVault.resolve(vaultRows);
+  await delay(16);
+  render(null);
+};
+
+const testPcRefreshAndRemoval = async () => {
+  const subscribe = () => noop;
+  const secondId = '76561197960287930';
+  const second = { ...pcAccount, steamId: secondId, pinKey: `steam:${secondId}`, login: 'second', personaName: 'Second PC row' };
+  const guard = {
+    id: 'guard', source: 'standalone', label: 'Loaded Guard entry', pinKey: 'guard:guard', pinnedAt: null,
+    login: 'guard', steamId: null, note: '', capabilities: {},
+  };
+  let settings = { language: 'en', steamPaths: ['Saved Steam folder'] };
+  let pcRows = [pcAccount, second];
+  let statusFails = true;
+  let pcRequests = 0;
+  let vaultRequests = 0;
+  let nextPc;
+  let nextVault;
+  const summary = async () => ({ checked: 1, total: 1, canceled: false });
+  const toast = () => find('.toast')?.textContent ?? '';
+  const checkAll = () => click([...document.querySelectorAll('button')].find((button) => button.textContent.trim() === 'Check all'));
+  window.steamDock = {
+    accounts: {
+      list: async () => {
+        vaultRequests++;
+        const request = nextVault;
+        nextVault = undefined;
+        return request?.promise ?? [account];
+      },
+    },
+    pc: {
+      list: async () => {
+        pcRequests++;
+        const request = nextPc;
+        nextPc = undefined;
+        return request?.promise ?? pcRows;
+      },
+      login: async () => ({ ok: true }),
+      checkAll: summary,
+      remove: async (id) => {
+        pcRows = pcRows.filter((row) => row.steamId !== id);
+        return id === secondId
+          ? { ok: false, removed: true, error: 'SteamDock could not clear its saved metadata.' }
+          : { ok: false, rescan: true, error: 'Failed to read local.vdf' };
+      },
+    },
+    guard: {
+      list: async () => [guard], onTimeSynced: subscribe, onRefreshProgress: subscribe,
+      codesSnapshot: async () => ({ codes: {}, timeOffsetSec: 0, epochSlot: Math.floor(Date.now() / 30_000) }),
+    },
+    settings: { get: async () => settings },
+    steam: {
+      status: async () => {
+        if (statusFails) throw new Error('PC status failed');
+        return { found: true, detectedPaths: [] };
+      },
+      removeSavedDir: async (dir) => {
+        settings = { ...settings, steamPaths: settings.steamPaths.filter((saved) => saved !== dir) };
+        return settings;
+      },
+      login: async () => ({ ok: true }),
+      checkAll: summary,
+      onLoginProgress: subscribe, onGuardPrompt: subscribe, onGuardPromptDismiss: subscribe, onCheckProgress: subscribe,
+    },
+    updates: { onState: subscribe, get: async () => undefined },
+    window: { onMaximizedChanged: subscribe, isMaximized: async () => false },
+  };
+
+  render(<App />);
+  await waitFor(() => find('.account-row'), 'Initial PC status failure prevented Vault from loading');
+  check(!find('main [role="alert"]'), 'Initial PC status failure replaced Vault with an error');
+  switchTab(2);
+  check(find('.guard-list-item .guard-item-name')?.textContent === guard.label, 'Initial PC failure prevented Guard from loading');
+  switchTab(1);
+  await waitFor(() => find('main [role="alert"]')?.textContent.includes('PC status failed'), 'PC error was not scoped to the PC view');
+  statusFails = false;
+  click(find('main [role="alert"] button'));
+  await waitFor(() => document.querySelectorAll('.account-row').length === 2, 'PC rescan did not recover');
+
+  const staleScan = nextPc = deferred();
+  click(find('button[aria-label="Rescan Steam folder"]'));
+  const stalledRefresh = nextVault = deferred();
+  click(find('.steam-trigger'));
+  click(find('.popover-remove'));
+  await waitFor(() => !find('.popover-remove'), 'Removing a saved folder did not commit settings before refreshing');
+  staleScan.resolve([{ ...second, personaName: 'Stale scan result' }]);
+  await delay(32);
+  check(!toast().includes('Found on PC') && !find('main').textContent.includes('Stale scan result'),
+    'A superseded scan provided stale rows or a rescan toast');
+  stalledRefresh.resolve([account]);
+  await delay(16);
+  click(find('.steam-trigger'));
+
+  switchTab(0);
+  const outdatedVault = nextVault = deferred();
+  const vaultBeforeCheck = vaultRequests;
+  checkAll();
+  await waitFor(() => vaultRequests > vaultBeforeCheck, 'Vault check did not start refreshing');
+  click(find('.account-row .login-btn'));
+  await waitFor(() => vaultRequests > vaultBeforeCheck + 1, 'Vault login did not supersede the check refresh');
+  outdatedVault.resolve([account]);
+  await delay(32);
+  check(!toast().includes('Checked '), 'A superseded Vault refresh showed a bulk check summary');
+
+  switchTab(1);
+  await delay(16);
+  const outdatedPc = nextPc = deferred();
+  const pcBeforeCheck = pcRequests;
+  checkAll();
+  await waitFor(() => pcRequests > pcBeforeCheck, 'PC check did not start refreshing');
+  click(find('.account-row .login-btn'));
+  await waitFor(() => pcRequests > pcBeforeCheck + 1, 'PC login did not supersede the check refresh');
+  outdatedPc.resolve(pcRows);
+  await delay(32);
+  check(!toast().includes('Checked '), 'A superseded PC refresh showed a bulk check summary');
+
+  const remove = (login) => {
+    click(find(`button[aria-label="Remove ${login} from PC"]`));
+    click(find('.modal-footer .btn-danger'));
+  };
+  remove(second.login);
+  await waitFor(() => !find(`button[aria-label="Remove ${second.login} from PC"]`) &&
+    toast() === 'SteamDock could not clear its saved metadata.', 'PC metadata failure left a stale row or hid the partial error');
+  const pcBeforeRemoval = pcRequests;
+  remove(pcAccount.login);
+  await waitFor(() => !find('.account-row') && toast() === 'Failed to read local.vdf', 'VDF failure did not refresh the changed PC list');
+  check(pcRequests > pcBeforeRemoval, 'VDF failure did not rescan the PC list');
   render(null);
 };
 
 const run = async () => {
   check(window.innerWidth === 780, `Expected 780px viewport, got ${window.innerWidth}px`);
+  check(window.innerHeight === 460, `Expected 460px viewport, got ${window.innerHeight}px`);
   await document.fonts.ready;
 
   render(
@@ -212,7 +641,7 @@ const run = async () => {
     const label = lang === 'ru' ? 'Скопировать код CS2' : 'Copy CS2 friend code';
     const items = [
       { kind: 'item', id: 'copy-cs2', label, icon: null, hint: 'SLPBA-SJTN', onClick: noop },
-      ...Array.from({ length: 8 }, (_, index) => ({
+          ...Array.from({ length: 18 }, (_, index) => ({
         kind: 'item', id: String(index), label: 'Long context menu action '.repeat(5), icon: null, onClick: noop,
       })),
     ];
@@ -227,8 +656,18 @@ const run = async () => {
     const menu = bounds('.context-menu');
     check(menu.right <= innerWidth - 8 + 0.1 && menu.bottom <= innerHeight - 8 + 0.1,
       `${lang} settled context menu exceeds the viewport margin at ${menu.right}, ${menu.bottom}`);
+    const scrollMenu = find('.context-menu');
+    check(scrollMenu.scrollHeight > scrollMenu.clientHeight, 'Tall menu was not scrollable');
+    press('ArrowUp');
+    check(document.activeElement?.matches('.context-menu-item'), 'ArrowUp did not focus a real menu item');
+    const focused = document.activeElement.getBoundingClientRect();
+    check(focused.bottom <= menu.bottom + 0.1 && scrollMenu.scrollTop > 0, 'Keyboard focus was clipped in the tall menu');
+    scrollMenu.dispatchEvent(new WheelEvent('wheel', { bubbles: true, deltaY: 45 }));
+    check(!find('.context-menu.closing'), 'Scrolling within the menu closed it');
+    await testAppPins(lang);
   }
   await testAppRaces();
+  await testPcRefreshAndRemoval();
 };
 
 run().then(

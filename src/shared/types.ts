@@ -68,7 +68,24 @@ export interface AccountCheckResult {
   gcpdOk: boolean;
 }
 
+export type AccountPinKey = `steam:${string}` | `vault:${string}` | `guard:${string}`;
+
+export type AccountPinRequest = {
+  id: string;
+  expectedKey: AccountPinKey;
+  pinned: boolean;
+} & (
+  | { source: 'vault' | 'guard'; expectedLogin: string }
+  | { source: 'pc' }
+);
+
+export type AccountPinResult =
+  | { ok: true; pinKey: AccountPinKey; pinnedAt: number | null }
+  | { ok: false; error: string };
+
 export interface PcSteamAccountView {
+  pinKey: AccountPinKey;
+  pinnedAt: number | null;
   steamId: string;
   login: string;
   personaName: string;
@@ -80,6 +97,10 @@ export interface PcSteamAccountView {
   vaultAccountId: string | null;
   lastCheck: AccountCheckResult | null;
 }
+
+export type PcRemoveResult =
+  | { ok: true }
+  | { ok: false; error: string; removed?: boolean; rescan?: boolean };
 
 export type AppMode = 'vault' | 'pc' | 'guard';
 
@@ -99,6 +120,8 @@ export type GuardEntrySource = 'account' | 'standalone';
 
 /** Safe authenticator view sent to the renderer (raw secrets never leave main). */
 export interface GuardEntryView {
+  pinKey: AccountPinKey;
+  pinnedAt: number | null;
   id: string;
   source: GuardEntrySource;
   accountId: string | null;
@@ -379,10 +402,13 @@ export interface CheckProgressEvent {
   total: number;
   result?: AccountCheckResult;
   pcResult?: AccountCheckResult;
+  vaultAccount?: Pick<SteamAccountView, 'steamId' | 'pinKey' | 'pinnedAt'> & { pinKeyChanged: boolean };
 }
 
 /** Safe account shape sent to the renderer (secrets stay in main). */
 export interface SteamAccountView {
+  pinKey: AccountPinKey;
+  pinnedAt: number | null;
   id: string;
   label: string;
   login: string;

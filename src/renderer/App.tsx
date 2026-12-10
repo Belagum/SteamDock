@@ -1,3 +1,4 @@
+import { sortByPinnedOrder } from '@shared/account-order';
 import { encodeCs2FriendCode, matchesCs2FriendCode } from '@shared/cs2-friend-code';
 import {
   describeCooldownReason,
@@ -7,6 +8,8 @@ import {
 } from '@shared/i18n';
 import type {
   AccountCheckResult,
+  AccountPinKey,
+  AccountPinRequest,
   AppMode,
   AppSettings,
   GuardEntryConfirmationsResult,
@@ -29,6 +32,8 @@ import {
   LogIn,
   Monitor,
   Pencil,
+  Pin,
+  PinOff,
   RefreshCw,
   Search,
   Shield,
@@ -37,16 +42,19 @@ import {
   UserRoundPlus,
   X,
 } from 'lucide-react';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { applyCommittedPin, newerProgressCheck, selectedRowIndex } from './account-list-state';
 import { AccountRow } from './components/AccountRow';
 import { AddAccountModal } from './components/AddAccountModal';
 import { hasActiveBanOrCooldown, isCompleteCs2Check, isCs2Banned, isInvalidCheck } from './components/BanBadge';
-import { ContextMenu, type ContextMenuEntry } from './components/ContextMenu';
+import { ContextMenu, type ContextMenuEntry, isContextMenuShortcut } from './components/ContextMenu';
 import { GuardCodePrompt } from './components/GuardCodePrompt';
 import { GuardView } from './components/guard/GuardView';
+import type { GuardPinTarget } from './components/guard/GuardSidebar';
 import { useGuardClock } from './components/guard/useGuardClock';
 import { ModeRail } from './components/ModeRail';
 import { PcAccountRow } from './components/PcAccountRow';
+import { getUnlinkedAccounts } from './components/guard/unlinkedAccounts';
 import { SettingsModal } from './components/SettingsModal';
 import { UpdateDialog, useUpdates } from './components/UpdateDialog';
 import { SteamPathPopover } from './components/SteamPathPopover';
@@ -62,6 +70,14 @@ interface ToastState {
   kind: 'ok' | 'err';
   text: string;
 }
+
+type MenuTarget = {
+  seq: number; id: string; pinKey: AccountPinKey; x: number; y: number;
+} & (
+  | { kind: 'vault' }
+  | { kind: 'pc' }
+  | { kind: 'guard'; source: GuardPinTarget['source'] }
+);
 
 const handleSpotlightMove = (e: React.MouseEvent<HTMLElement>) => {
   const rect = e.currentTarget.getBoundingClientRect();
@@ -115,12 +131,15 @@ export const App = () => {
     document.documentElement.lang = lang;
   }, [lang]);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [pcLoadError, setPcLoadError] = useState<string | null>(null);
   const [steamStatus, setSteamStatus] = useState<SteamStatus | null>(null);
   const [search, setSearch] = useState('');
   const [filterKind, setFilterKind] = useState<FilterKind>('all');
   const [onlyBanned, setOnlyBanned] = useState(false);
   const [onlyInvalid, setOnlyInvalid] = useState(false);
-  const [selectedIndex, setSelectedIndex] = useState(0);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const previousSelectedIndex = useRef(0);
+  const scrollToSelection = useRef(false);
 
   const [addModal, setAddModal] = useState<{
     open: boolean;
@@ -150,11 +169,32 @@ export const App = () => {
   const [toast, setToast] = useState<ToastState | null>(null);
   const [searchPulseSeq, setSearchPulseSeq] = useState(0);
   const [searchPulsing, setSearchPulsing] = useState(false);
-  const [contextMenu, setContextMenu] = useState<
-    | { seq: number; kind: 'vault'; x: number; y: number; account: SteamAccountView }
-    | { seq: number; kind: 'pc'; x: number; y: number; account: PcSteamAccountView }
-    | null
-  >(null);
+  const [menuTarget, setContextMenu] = useState<MenuTarget | null>(null);
+  const unlinkedAccounts = useMemo(
+    () => mode === 'guard' ? getUnlinkedAccounts(accounts, guardEntries, pcAccounts) : [],
+    [mode, accounts, guardEntries, pcAccounts],
+  );
+  const contextMenu = useMemo(() => {
+    if (!menuTarget) return null;
+    const { id, kind, pinKey } = menuTarget;
+    if (kind === 'vault') {
+      const account = accounts.find((row) => row.id === id);
+      return account?.pinKey === pinKey ? { ...menuTarget, kind, account } : null;
+    }
+    if (kind === 'pc') {
+      const account = pcAccounts.find((row) => row.steamId === id);
+      return account?.pinKey === pinKey ? { ...menuTarget, kind, account } : null;
+    }
+    const { source } = menuTarget;
+    const rows = source === 'vault' || source === 'pc' ? unlinkedAccounts : guardEntries;
+    const account = rows.find((row) => row.id === id && row.source === source);
+    return account?.pinKey === pinKey ? { ...menuTarget, kind, account } : null;
+  }, [menuTarget, accounts, pcAccounts, guardEntries, unlinkedAccounts]);
+  useLayoutEffect(() => {
+    if (menuTarget && !contextMenu) setContextMenu(null);
+  }, [menuTarget, contextMenu]);
+  const pendingPinKeys = useRef(new Set<AccountPinKey>());
+  const [pendingPins, setPendingPins] = useState<ReadonlySet<AccountPinKey>>(() => new Set());
 
   const searchRef = useRef<HTMLInputElement | null>(null);
   const guardSearchRef = useRef<HTMLInputElement | null>(null);
@@ -163,6 +203,7 @@ export const App = () => {
   const refreshSeq = useRef(0);
   const checksDuringRefresh = useRef<Set<AccountCheckResult> | null>(null);
   const pcRefreshSeq = useRef(0);
+  const pcChecksDuringRefresh = useRef<Set<AccountCheckResult> | null>(null);
   const scanSeq = useRef(0);
   const toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const toastSeq = useRef(0);
@@ -202,15 +243,43 @@ export const App = () => {
     setGuardResults((prev) => ({ ...prev, [id]: result }));
   }, []);
 
-  const refreshAll = useCallback(async (reportLoadError = false) => {
-    const isCurrent = beginLatestRequest(refreshSeq);
+  const refreshPcList = useCallback(async () => {
     const isCurrentPc = beginLatestRequest(pcRefreshSeq);
     const progressChecks = new Set<AccountCheckResult>();
+    pcChecksDuringRefresh.current = progressChecks;
+    try {
+      const [list, status] = await Promise.all([
+        window.steamDock.pc.list(),
+        window.steamDock.steam.status(),
+      ]);
+      if (!isCurrentPc()) return;
+      setPcAccounts((prev) => {
+        const byId = new Map(prev.map((item) => [item.steamId, item]));
+        return list.map((item) => {
+          const previous = byId.get(item.steamId);
+          const check = previous?.login === item.login
+            ? newerProgressCheck(progressChecks, previous.lastCheck, item.lastCheck) : null;
+          return check ? { ...item, lastCheck: check } : item;
+        });
+      });
+      setSteamStatus(status);
+      setPcLoadError(null);
+      return list;
+    } catch (err) {
+      if (!isCurrentPc()) return;
+      setPcLoadError(err instanceof Error ? err.message : String(err));
+      throw err;
+    } finally {
+      if (isCurrentPc()) pcChecksDuringRefresh.current = null;
+    }
+  }, []);
+
+  const refreshAll = useCallback(async (reportLoadError = false) => {
+    const isCurrent = beginLatestRequest(refreshSeq);
+    const progressChecks = new Set<AccountCheckResult>();
     checksDuringRefresh.current = progressChecks;
-    const pcRequest = Promise.allSettled([
-      window.steamDock.pc.list(),
-      window.steamDock.steam.status(),
-    ]);
+    const pcRequest = refreshPcList().catch(() => undefined);
+    const pcSeq = pcRefreshSeq.current;
     try {
       const [list, gList, cfg] = await Promise.all([
         window.steamDock.accounts.list(),
@@ -223,29 +292,30 @@ export const App = () => {
         const byId = new Map(prev.map((item) => [item.id, item]));
         return list.map((item) => {
           const previous = byId.get(item.id);
-          const check = previous?.lastCheck;
-          if (!previous || !check || !progressChecks.has(check) ||
+          if (!previous ||
               previous.login.toLowerCase() !== item.login.toLowerCase() ||
               previous.authKind !== item.authKind ||
-              (item.lastCheck && check.checkedAt <= item.lastCheck.checkedAt) ||
-              (item.steamId != null && item.steamId !== previous.steamId)) return item;
-          return {
+              (item.steamId !== null && previous.steamId !== null && item.steamId !== previous.steamId)) return item;
+          const check = newerProgressCheck(progressChecks, previous.lastCheck, item.lastCheck);
+          return check ? {
             ...item,
             lastCheck: check,
-            steamId: check.status === 'ok' ? check.steamId ?? item.steamId : item.steamId,
-          };
+            steamId: previous.steamId,
+            pinKey: previous.pinKey,
+            pinnedAt: previous.pinnedAt,
+          } : item;
         });
       });
       setGuardEntries(gList);
       setSettings(cfg);
       setLoadError(null);
 
-      const [pcList, status] = await pcRequest;
-      if (!isCurrent() || !isCurrentPc()) return;
-      if (pcList.status === 'rejected') throw pcList.reason;
-      if (status.status === 'rejected') throw status.reason;
-      setPcAccounts(pcList.value);
-      setSteamStatus(status.value);
+      const pcList = await pcRequest;
+      if (!isCurrent()) return;
+      return {
+        accounts: list,
+        pcAccounts: pcSeq === pcRefreshSeq.current ? pcList : undefined,
+      };
     } catch (err) {
       if (!isCurrent()) return;
       if (!reportLoadError) throw err;
@@ -253,21 +323,47 @@ export const App = () => {
     } finally {
       if (isCurrent()) checksDuringRefresh.current = null;
     }
-  }, []);
+  }, [refreshPcList]);
+
+  const handleSetPin = async (request: AccountPinRequest) => {
+    const key = request.expectedKey;
+    if (pendingPinKeys.current.has(key)) return;
+    pendingPinKeys.current.add(key);
+    setPendingPins(new Set(pendingPinKeys.current));
+    try {
+      const result = await window.steamDock.pins.set(request);
+      if (!result.ok) {
+        showToast('err', result.error);
+        return;
+      }
+      // Discard snapshots started before the pin committed, including independent PC scans.
+      refreshSeq.current++;
+      pcRefreshSeq.current++;
+      setAccounts((rows) => applyCommittedPin(rows, result));
+      setPcAccounts((rows) => applyCommittedPin(rows, result));
+      setGuardEntries((rows) => applyCommittedPin(rows, result));
+    } catch {
+      showToast('err', l('Не удалось сохранить закрепление аккаунта', 'Could not save the account pin'));
+      return;
+    } finally {
+      pendingPinKeys.current.delete(key);
+      setPendingPins(new Set(pendingPinKeys.current));
+    }
+    try {
+      await refreshAll();
+    } catch {
+      showToast('err', l('Закрепление сохранено, но не удалось обновить списки', 'Pin change saved, but the account lists could not be refreshed'));
+    }
+  };
 
   const rescanPc = useCallback(async (announce = false) => {
-    const isCurrentPc = beginLatestRequest(pcRefreshSeq);
     const isCurrentScan = beginLatestRequest(scanSeq);
     setScanningPc(true);
+    const request = refreshPcList();
+    const pcSeq = pcRefreshSeq.current;
     try {
-      const [pcList, status] = await Promise.all([
-        window.steamDock.pc.list(),
-        window.steamDock.steam.status(),
-      ]);
-      if (!isCurrentPc()) return;
-      setPcAccounts(pcList);
-      setSteamStatus(status);
-      if (announce) {
+      const pcList = await request;
+      if (pcList && announce && isCurrentScan() && pcSeq === pcRefreshSeq.current) {
         showToast(
           'ok',
           l(
@@ -276,12 +372,16 @@ export const App = () => {
           ),
         );
       }
+    } catch (err) {
+      if (pcSeq === pcRefreshSeq.current) {
+        showToast('err', err instanceof Error ? err.message : l('Не удалось обновить список ПК', 'Could not refresh the PC accounts'));
+      }
     } finally {
       setTimeout(() => {
         if (isCurrentScan()) setScanningPc(false);
       }, 260);
     }
-  }, [lang, l, showToast]);
+  }, [lang, l, refreshPcList, showToast]);
 
   const loadAccounts = useCallback(() => refreshAll(true), [refreshAll]);
 
@@ -325,21 +425,37 @@ export const App = () => {
       if (evt.result) {
         const res = evt.result;
         if (evt.scope === 'vault') {
+          const projection = evt.vaultAccount;
           checksDuringRefresh.current?.add(res);
           setAccounts((prev) =>
-            prev.map((a) =>
-              a.id === evt.accountId
-                ? { ...a, steamId: res.status === 'ok' ? res.steamId ?? a.steamId : a.steamId, lastCheck: res }
-                : a,
-            ),
+            prev.map((a) => {
+              if (a.id === evt.accountId) {
+                if ((a.lastCheck?.checkedAt ?? 0) > res.checkedAt) return a;
+                return projection
+                  ? { ...a, steamId: projection.steamId, pinKey: projection.pinKey, pinnedAt: projection.pinnedAt, lastCheck: res }
+                  : { ...a, lastCheck: res };
+              }
+              return projection?.pinKeyChanged && a.pinKey === projection.pinKey
+                ? { ...a, pinnedAt: projection.pinnedAt } : a;
+            }),
           );
+          if (projection?.pinKeyChanged) {
+            setPcAccounts((rows) => applyCommittedPin(rows, projection));
+            setGuardEntries((rows) => applyCommittedPin(rows, projection).map((row) =>
+              row.accountId === evt.accountId
+                ? { ...row, steamId: projection.steamId, pinKey: projection.pinKey, pinnedAt: projection.pinnedAt } : row,
+            ));
+            void refreshAll().catch(() => {});
+          }
           const pcResult = evt.pcResult;
           if (pcResult?.steamId) {
+            pcChecksDuringRefresh.current?.add(pcResult);
             setPcAccounts((prev) =>
               prev.map((p) => (p.steamId === pcResult.steamId ? { ...p, lastCheck: pcResult } : p)),
             );
           }
         } else {
+          pcChecksDuringRefresh.current?.add(res);
           setPcAccounts((prev) =>
             prev.map((p) => (p.steamId === evt.accountId ? { ...p, lastCheck: res } : p)),
           );
@@ -358,7 +474,7 @@ export const App = () => {
       offCheck();
       offGuardRefresh();
     };
-  }, [applyGuardRefreshResult]);
+  }, [applyGuardRefreshResult, refreshAll]);
 
   const vaultBannedCount = useMemo(
     () => accounts.filter((a) => hasActiveBanOrCooldown(a.lastCheck)).length,
@@ -530,7 +646,7 @@ export const App = () => {
     if (next === mode) return;
     setContextMenu(null);
     setMode(next);
-    setSelectedIndex(0);
+    setSelectedId(null);
     setOnlyBanned(false);
     setOnlyInvalid(false);
     if (next === 'pc') {
@@ -538,9 +654,15 @@ export const App = () => {
     }
   };
 
+  const changeSearch = (value: string) => {
+    setContextMenu(null);
+    setSearch(value);
+    setSelectedId(null);
+  };
+
   const filteredVault = useMemo(() => {
     const q = search.trim().toLowerCase();
-    return accounts.filter((a) => {
+    return sortByPinnedOrder(accounts.filter((a) => {
       if (filterKind !== 'all' && a.authKind !== filterKind) return false;
       if (onlyBanned && !hasActiveBanOrCooldown(a.lastCheck)) return false;
       if (onlyInvalid && !isInvalidCheck(a.lastCheck)) return false;
@@ -553,12 +675,12 @@ export const App = () => {
         (a.steamId?.includes(q) ?? false) ||
         matchesCs2FriendCode(a.steamId, search)
       );
-    });
+    }));
   }, [accounts, search, filterKind, onlyBanned, onlyInvalid]);
 
   const filteredPc = useMemo(() => {
     const q = search.trim().toLowerCase();
-    return pcAccounts.filter((p) => {
+    return sortByPinnedOrder(pcAccounts.filter((p) => {
       if (onlyBanned && !hasPcFlag(p)) return false;
       if (onlyInvalid && !isInvalidCheck(p.lastCheck)) return false;
       if (!q) return true;
@@ -569,17 +691,38 @@ export const App = () => {
         (p.lastCheck?.nickname?.toLowerCase().includes(q) ?? false) ||
         matchesCs2FriendCode(p.steamId, search)
       );
-    });
+    }));
   }, [pcAccounts, search, onlyBanned, onlyInvalid]);
 
-  const currentListLen =
-    mode === 'vault' ? filteredVault.length : mode === 'pc' ? filteredPc.length : 0;
+  const displayedIds = useMemo(() =>
+    mode === 'vault' ? filteredVault.map((row) => row.id) :
+      mode === 'pc' ? filteredPc.map((row) => row.steamId) : [],
+  [mode, filteredVault, filteredPc]);
+  const currentListLen = displayedIds.length;
+  const selectedIndex = selectedRowIndex(displayedIds, selectedId, previousSelectedIndex.current);
+  const displayedSelectedId = displayedIds[selectedIndex] ?? null;
 
-  useEffect(() => {
-    if (selectedIndex >= currentListLen) {
-      setSelectedIndex(Math.max(0, currentListLen - 1));
+  useLayoutEffect(() => {
+    previousSelectedIndex.current = Math.max(0, selectedIndex);
+    if (selectedId !== displayedSelectedId) setSelectedId(displayedSelectedId);
+    if (scrollToSelection.current) {
+      scrollToSelection.current = false;
+      const row = document.querySelector('.account-row.is-selected');
+      row?.scrollIntoView({ block: 'nearest' });
+      const active = document.activeElement;
+      if (active instanceof HTMLButtonElement) {
+        const focusedRow = active.closest('.account-row');
+        if (focusedRow && focusedRow !== row) active.blur();
+      }
     }
-  }, [currentListLen, selectedIndex]);
+  }, [displayedSelectedId, selectedId, selectedIndex]);
+
+  const openRowMenu = useCallback((account: SteamAccountView | PcSteamAccountView, x: number, y: number) => {
+    const position = { seq: ++contextMenuSeq.current, x, y };
+    setContextMenu('authKind' in account
+      ? { ...position, kind: 'vault', id: account.id, pinKey: account.pinKey }
+      : { ...position, kind: 'pc', id: account.steamId, pinKey: account.pinKey });
+  }, []);
 
   const handleLoginVault = useCallback(
     async (account: SteamAccountView) => {
@@ -682,14 +825,27 @@ export const App = () => {
         switchMode('guard');
         return;
       }
-      if (mode === 'guard' || contextMenu !== null || currentListLen === 0) return;
+      if (e.defaultPrevented || mode === 'guard' || contextMenu !== null || currentListLen === 0) return;
 
-      if (e.key === 'ArrowDown') {
+      if (isContextMenuShortcut(e)) {
+        if (document.activeElement?.matches('input, textarea')) return;
+        const account = mode === 'vault' ? filteredVault[selectedIndex] : filteredPc[selectedIndex];
+        const row = document.querySelector<HTMLElement>('.account-row.is-selected');
+        if (!account || !row) return;
         e.preventDefault();
-        setSelectedIndex((i) => (i + 1) % currentListLen);
-      } else if (e.key === 'ArrowUp') {
+        row.scrollIntoView({ block: 'nearest' });
+        const rect = row.getBoundingClientRect();
+        openRowMenu(account, rect.left + 18, rect.bottom);
+      } else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
         e.preventDefault();
-        setSelectedIndex((i) => (i - 1 + currentListLen) % currentListLen);
+        const step = e.key === 'ArrowDown' ? 1 : -1;
+        const nextId = displayedIds[(selectedIndex + step + currentListLen) % currentListLen]!;
+        if (nextId === displayedSelectedId) {
+          document.querySelector('.account-row.is-selected')?.scrollIntoView({ block: 'nearest' });
+        } else {
+          scrollToSelection.current = true;
+          setSelectedId(nextId);
+        }
       } else if (e.key === 'Enter' && !loggingInId) {
         const active = document.activeElement;
         if (active && active.tagName === 'BUTTON') return;
@@ -712,9 +868,12 @@ export const App = () => {
     contextMenu,
     mode,
     currentListLen,
+    displayedIds,
+    displayedSelectedId,
     filteredVault,
     filteredPc,
     selectedIndex,
+    openRowMenu,
     loggingInId,
     focusSearchWithAnimation,
     handleLoginVault,
@@ -810,8 +969,7 @@ export const App = () => {
           `${account.login}: ${l('в CS2 активных банов нет', 'no active CS2 bans')}`,
         );
       }
-      const status = await window.steamDock.steam.status();
-      setSteamStatus(status);
+      await refreshAll();
     } catch (err) {
       showToast('err', err instanceof Error ? err.message : l('Ошибка проверки', 'Check error'));
     }
@@ -836,8 +994,7 @@ export const App = () => {
       setBulkCheck({ scope: 'vault', completed: 0, total: accounts.length });
       try {
         const summary = await window.steamDock.steam.checkAll();
-        const fresh = await window.steamDock.accounts.list();
-        setAccounts(fresh);
+        const fresh = (await refreshAll())?.accounts;
         if (summary.canceled) {
           showToast(
             'ok',
@@ -846,7 +1003,7 @@ export const App = () => {
               `Check stopped (${summary.checked}/${summary.total})`,
             ),
           );
-        } else {
+        } else if (fresh) {
           showBulkCheckResult(summary.checked, fresh.map((account) => account.lastCheck));
         }
       } catch (err) {
@@ -862,12 +1019,7 @@ export const App = () => {
     setBulkCheck({ scope: 'pc', completed: 0, total: pcAccounts.length });
     try {
       const summary = await window.steamDock.pc.checkAll();
-      const [freshPc, status] = await Promise.all([
-        window.steamDock.pc.list(),
-        window.steamDock.steam.status(),
-      ]);
-      setPcAccounts(freshPc);
-      setSteamStatus(status);
+      const freshPc = (await refreshAll())?.pcAccounts;
       if (summary.canceled) {
         showToast(
           'ok',
@@ -876,7 +1028,7 @@ export const App = () => {
             `Check stopped (${summary.checked}/${summary.total})`,
           ),
         );
-      } else {
+      } else if (freshPc) {
         showBulkCheckResult(summary.checked, freshPc.map((account) => account.lastCheck));
       }
     } catch (err) {
@@ -932,20 +1084,37 @@ export const App = () => {
     setRemovingPcBusy(true);
     try {
       const res = await window.steamDock.pc.remove(target.steamId, target.login);
-      if (!res.ok) {
-        showToast('err', res.error ?? l('Не удалось удалить аккаунт с ПК', 'Failed to remove account from PC'));
+      if (!res.ok && !res.removed) {
+        if (res.rescan) {
+          setConfirmRemovePc(null);
+          await refreshPcList().catch(() => undefined);
+        }
+        showToast('err', res.error);
         return;
       }
       setConfirmRemovePc(null);
       setDeletingIds((prev) => new Set(prev).add(target.steamId));
       await new Promise((r) => setTimeout(r, 195));
+      pcRefreshSeq.current++;
+      setPcAccounts((prev) => prev.filter((row) => row.steamId !== target.steamId));
       setDeletingIds((prev) => {
         const next = new Set(prev);
         next.delete(target.steamId);
         return next;
       });
-      await refreshAll();
-      showToast('ok', l(`Убран из Steam: ${target.login}`, `Removed from Steam: ${target.login}`));
+      const partialError = res.ok ? undefined : res.error;
+      try {
+        await refreshAll();
+      } catch {
+        const refreshError = l('Не удалось обновить список ПК', 'Could not refresh the PC accounts');
+        showToast('err', partialError ? `${partialError} ${refreshError}` : refreshError);
+        return;
+      }
+      if (partialError) showToast('err', partialError);
+      else showToast('ok', l(`Убран из Steam: ${target.login}`, `Removed from Steam: ${target.login}`));
+    } catch (err) {
+      await refreshPcList().catch(() => undefined);
+      showToast('err', err instanceof Error ? err.message : l('Не удалось удалить аккаунт с ПК', 'Failed to remove account from PC'));
     } finally {
       setRemovingPcBusy(false);
     }
@@ -1021,14 +1190,13 @@ export const App = () => {
   };
 
   const handleRemoveSavedSteamPath = async (dir: string) => {
-    const next = await window.steamDock.steam.removeSavedDir(dir);
-    setSettings(next);
-    const [status, pcList] = await Promise.all([
-      window.steamDock.steam.status(),
-      window.steamDock.pc.list(),
-    ]);
-    setSteamStatus(status);
-    setPcAccounts(pcList);
+    try {
+      const next = await window.steamDock.steam.removeSavedDir(dir);
+      setSettings(next);
+      await refreshAll();
+    } catch (err) {
+      showToast('err', err instanceof Error ? err.message : l('Не удалось обновить папки Steam', 'Could not refresh Steam folders'));
+    }
   };
 
   const handleClearSession = async () => {
@@ -1103,11 +1271,21 @@ export const App = () => {
                 {l('Повторить', 'Retry')}
               </button>
             </div>
+          ) : mode === 'pc' && pcLoadError ? (
+            <div className="empty-state" role="alert">
+              <AlertCircle size={24} aria-hidden="true" />
+              <h1 className="empty-title">{l('Не удалось обновить список ПК', 'Could not refresh the PC accounts')}</h1>
+              <p className="empty-desc">{pcLoadError}</p>
+              <button type="button" className="btn btn-secondary" onClick={() => void rescanPc()}>
+                {l('Повторить', 'Retry')}
+              </button>
+            </div>
           ) : mode === 'guard' ? (
             <GuardView
               accounts={accounts}
               pcAccounts={pcAccounts}
               entries={guardEntries}
+              unlinkedAccounts={unlinkedAccounts}
               clock={guardClock}
               resultsMap={guardResults}
               skippedIds={guardSkippedIds}
@@ -1120,12 +1298,17 @@ export const App = () => {
               onConsumedFocus={() => setGuardFocusId(null)}
               importTriggerSeq={guardImportSeq}
               searchRef={guardSearchRef}
-              onReloadVault={refreshAll}
+              onReloadVault={async () => { await refreshAll(); }}
               onLaunchAccount={(acc) => void handleLoginVault(acc)}
               onLaunchPcAccount={(acc) => void handleLoginPc(acc)}
               launchBusy={loggingInId !== null}
               onToast={showToast}
               onCopyCs2Code={handleCopyCs2Code}
+              onSearchChange={() => setContextMenu(null)}
+              onPinMenu={(account, x, y) => setContextMenu({
+                seq: ++contextMenuSeq.current, kind: 'guard', source: account.source,
+                id: account.id, pinKey: account.pinKey, x, y,
+              })}
               appModalOpen={appModalOpen}
               onModalStateChange={setGuardModalOpen}
             />
@@ -1249,14 +1432,11 @@ export const App = () => {
                     type="text"
                     className="command-input"
                     value={search}
-                    onChange={(e) => {
-                      setSearch(e.target.value);
-                      setSelectedIndex(0);
-                    }}
+                    onChange={(e) => changeSearch(e.target.value)}
                     onKeyDown={(e) => {
                       if (e.key === 'Escape') {
                         e.preventDefault();
-                        if (search) setSearch('');
+                        if (search) changeSearch('');
                         else e.currentTarget.blur();
                       }
                     }}
@@ -1271,7 +1451,7 @@ export const App = () => {
                       type="button"
                       className="icon-btn"
                       style={{ width: 24, height: 24 }}
-                      onClick={() => setSearch('')}
+                      onClick={() => changeSearch('')}
                       aria-label={l('Очистить поиск', 'Clear search')}
                     >
                       <X size={13} />
@@ -1284,7 +1464,7 @@ export const App = () => {
                       onClick={() => {
                         setOnlyBanned((v) => !v);
                         setOnlyInvalid(false);
-                        setSelectedIndex(0);
+                        setSelectedId(null);
                       }}
                     >
                       <span className="ban-filter-dot" />
@@ -1300,7 +1480,7 @@ export const App = () => {
                       onClick={() => {
                         setOnlyInvalid((v) => !v);
                         setOnlyBanned(false);
-                        setSelectedIndex(0);
+                        setSelectedId(null);
                       }}
                     >
                       <span className="ban-filter-dot" />
@@ -1339,7 +1519,7 @@ export const App = () => {
                           className={`segment-btn ${filterKind === id ? 'active' : ''}`}
                           onClick={() => {
                             setFilterKind(id);
-                            setSelectedIndex(0);
+                            setSelectedId(null);
                           }}
                         >
                           {label}
@@ -1365,7 +1545,7 @@ export const App = () => {
                       type="button"
                       className="btn btn-secondary"
                       onClick={() => {
-                        setSearch('');
+                        changeSearch('');
                         setFilterKind('all');
                         setOnlyBanned(false);
                         setOnlyInvalid(false);
@@ -1391,7 +1571,7 @@ export const App = () => {
                         pendingConfirmations={guardPendingById[acc.id] ?? 0}
                         loginStep={loggingInId === acc.id ? loginStep : null}
                         anyBusy={loggingInId !== null}
-                        onSelect={() => setSelectedIndex(idx)}
+                        onSelect={() => setSelectedId(acc.id)}
                         onLogin={(a) => void handleLoginVault(a)}
                         onCancelLogin={handleCancelLogin}
                         onCheck={(a) => void handleCheckVaultOne(a)}
@@ -1402,15 +1582,7 @@ export const App = () => {
                         }}
                         onDelete={(a) => handleDeleteVault(a)}
                         onCopyLogin={handleCopyLogin}
-                        onContextMenu={(e, a) => {
-                          setContextMenu({
-                            seq: ++contextMenuSeq.current,
-                            kind: 'vault',
-                            x: e.clientX,
-                            y: e.clientY,
-                            account: a,
-                          });
-                        }}
+                        onContextMenu={(e, a) => openRowMenu(a, e.clientX, e.clientY)}
                       />
                     ))}
                   </div>
@@ -1471,14 +1643,11 @@ export const App = () => {
                   type="text"
                   className="command-input"
                   value={search}
-                  onChange={(e) => {
-                    setSearch(e.target.value);
-                    setSelectedIndex(0);
-                  }}
+                  onChange={(e) => changeSearch(e.target.value)}
                   onKeyDown={(e) => {
                     if (e.key === 'Escape') {
                       e.preventDefault();
-                      if (search) setSearch('');
+                      if (search) changeSearch('');
                       else e.currentTarget.blur();
                     }
                   }}
@@ -1493,7 +1662,7 @@ export const App = () => {
                     type="button"
                     className="icon-btn"
                     style={{ width: 24, height: 24 }}
-                    onClick={() => setSearch('')}
+                    onClick={() => changeSearch('')}
                     aria-label={l('Очистить поиск', 'Clear search')}
                   >
                     <X size={13} />
@@ -1506,7 +1675,7 @@ export const App = () => {
                     onClick={() => {
                       setOnlyBanned((v) => !v);
                       setOnlyInvalid(false);
-                      setSelectedIndex(0);
+                      setSelectedId(null);
                     }}
                   >
                     <span className="ban-filter-dot" />
@@ -1522,7 +1691,7 @@ export const App = () => {
                     onClick={() => {
                       setOnlyInvalid((v) => !v);
                       setOnlyBanned(false);
-                      setSelectedIndex(0);
+                      setSelectedId(null);
                     }}
                   >
                     <span className="ban-filter-dot" />
@@ -1564,7 +1733,7 @@ export const App = () => {
                     type="button"
                     className="btn btn-secondary"
                     onClick={() => {
-                      setSearch('');
+                      changeSearch('');
                       setOnlyBanned(false);
                       setOnlyInvalid(false);
                     }}
@@ -1591,7 +1760,7 @@ export const App = () => {
                       showCancelCheck={!bulkCheck}
                       loginStep={loggingInId === acc.steamId ? loginStep : null}
                       anyBusy={loggingInId !== null}
-                      onSelect={() => setSelectedIndex(idx)}
+                      onSelect={() => setSelectedId(acc.steamId)}
                       onLogin={(a) => void handleLoginPc(a)}
                       onCancelLogin={handleCancelLogin}
                       onCheck={(a) => void handleCheckPcOne(a)}
@@ -1602,15 +1771,7 @@ export const App = () => {
                       }}
                       onDelete={(a) => setConfirmRemovePc(a)}
                       onCopyLogin={handleCopyLogin}
-                      onContextMenu={(e, a) => {
-                        setContextMenu({
-                          seq: ++contextMenuSeq.current,
-                          kind: 'pc',
-                          x: e.clientX,
-                          y: e.clientY,
-                          account: a,
-                        });
-                      }}
+                      onContextMenu={(e, a) => openRowMenu(a, e.clientX, e.clientY)}
                     />
                   ))}
                 </div>
@@ -1901,6 +2062,34 @@ export const App = () => {
         (() => {
           const menuSeq = contextMenu.seq;
           const closeMenu = () => setContextMenu((cur) => (cur?.seq === menuSeq ? null : cur));
+          const target = contextMenu.account;
+          const pinned = target.pinnedAt !== null;
+          const pinAction = (request: AccountPinRequest): ContextMenuEntry => ({
+            kind: 'item',
+            id: 'pin-account',
+            label: pinned ? l('Открепить аккаунт', 'Unpin account') : l('Закрепить аккаунт', 'Pin account'),
+            icon: pinned ? <PinOff size={14} /> : <Pin size={14} />,
+            disabled: pendingPins.has(request.expectedKey),
+            onClick: () => void handleSetPin(request),
+          });
+          const pin = { expectedKey: target.pinKey, pinned: !pinned };
+          if (contextMenu.kind === 'guard') {
+            const acc = contextMenu.account;
+            const request: AccountPinRequest = acc.source === 'pc'
+              ? { ...pin, source: 'pc', id: acc.id.slice(3) }
+              : { ...pin, source: acc.source === 'vault' ? 'vault' : 'guard', id: acc.id, expectedLogin: acc.login };
+            return (
+              <ContextMenu
+                key={menuSeq}
+                x={contextMenu.x}
+                y={contextMenu.y}
+                headerTitle={acc.label}
+                headerSubtitle={acc.label !== acc.login ? acc.login : undefined}
+                items={[pinAction(request)]}
+                onClose={closeMenu}
+              />
+            );
+          }
           const cs2FriendCode = encodeCs2FriendCode(contextMenu.account.steamId);
           const copyCs2Code: ContextMenuEntry | null = cs2FriendCode ? {
             kind: 'item',
@@ -1935,6 +2124,7 @@ export const App = () => {
                     hint: 'Enter',
                     onClick: () => void handleLoginVault(acc),
                   },
+              pinAction({ ...pin, source: 'vault', id: acc.id, expectedLogin: acc.login }),
               {
                 kind: 'item',
                 id: 'check',
@@ -2049,6 +2239,7 @@ export const App = () => {
                   hint: 'Enter',
                   onClick: () => void handleLoginPc(acc),
                 },
+            pinAction({ ...pin, source: 'pc', id: acc.steamId }),
             isChecking && !bulkCheck
               ? {
                   kind: 'item',

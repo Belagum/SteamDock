@@ -26,6 +26,9 @@ interface ContextMenuProps {
 
 const EDGE_MARGIN = 8;
 
+export const isContextMenuShortcut = (e: { key: string; shiftKey: boolean }) =>
+  e.key === 'ContextMenu' || (e.shiftKey && e.key === 'F10');
+
 export const ContextMenu = ({
   x,
   y,
@@ -42,16 +45,24 @@ export const ContextMenu = ({
     top: y,
     origin: 'top left',
   });
-  const [focusIdx, setFocusIdx] = useState<number>(-1);
-
   const requestClose = useCallback(() => {
     if (closeTimer.current !== null) return;
     setClosing(true);
     closeTimer.current = setTimeout(onClose, 110);
   }, [onClose]);
 
-  useLayoutEffect(() => () => {
-    if (closeTimer.current !== null) clearTimeout(closeTimer.current);
+  useLayoutEffect(() => {
+    const menu = menuRef.current;
+    const opener = document.activeElement;
+    menu?.focus({ preventScroll: true });
+    return () => {
+      if (closeTimer.current !== null) clearTimeout(closeTimer.current);
+      const active = document.activeElement;
+      if (opener instanceof HTMLElement && opener.isConnected &&
+          (active === document.body || menu?.contains(active))) {
+        opener.focus({ preventScroll: true });
+      }
+    };
   }, []);
 
   useLayoutEffect(() => {
@@ -78,71 +89,57 @@ export const ContextMenu = ({
     setPos({ left, top, origin });
   }, [x, y, items.length]);
 
-  const enabledIndices = items.reduce<number[]>((acc, entry, idx) => {
-    if (entry.kind === 'item' && !entry.disabled) acc.push(idx);
-    return acc;
-  }, []);
-
   useEffect(() => {
     const onMouseDown = (e: MouseEvent) => {
       if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
         requestClose();
       }
     };
-    const onScrollOrResize = () => requestClose();
+    const onWheel = (e: WheelEvent) => {
+      if (!menuRef.current?.contains(e.target as Node)) requestClose();
+    };
     const onBlur = () => requestClose();
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        e.stopPropagation();
-        requestClose();
+      if (!['Escape', 'ArrowDown', 'ArrowUp', 'Tab', 'Enter'].includes(e.key)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (closeTimer.current !== null) return;
+      if (e.key === 'Escape') return requestClose();
+
+      const buttons = Array.from(menuRef.current?.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:enabled') ?? []);
+      const index = buttons.findIndex((button) => button === document.activeElement);
+      if (e.key === 'Enter') {
+        buttons[index]?.click();
         return;
       }
-      if (enabledIndices.length === 0) return;
-      if (e.key === 'ArrowDown') {
-        e.preventDefault();
-        e.stopPropagation();
-        setFocusIdx((cur) => {
-          const posInList = enabledIndices.indexOf(cur);
-          return enabledIndices[(posInList + 1) % enabledIndices.length]!;
-        });
-      } else if (e.key === 'ArrowUp') {
-        e.preventDefault();
-        e.stopPropagation();
-        setFocusIdx((cur) => {
-          const posInList = enabledIndices.indexOf(cur);
-          const next = posInList <= 0 ? enabledIndices.length - 1 : posInList - 1;
-          return enabledIndices[next]!;
-        });
-      } else if (e.key === 'Enter' && focusIdx >= 0) {
-        const entry = items[focusIdx];
-        if (entry?.kind === 'item' && !entry.disabled) {
-          e.preventDefault();
-          e.stopPropagation();
-          onClose();
-          entry.onClick();
-        }
-      }
+      if (buttons.length === 0) return;
+      const backwards = e.key === 'ArrowUp' || (e.key === 'Tab' && e.shiftKey);
+      const next = backwards
+        ? index <= 0 ? buttons.length - 1 : index - 1
+        : (index + 1) % buttons.length;
+      buttons[next]?.focus({ preventScroll: true });
+      buttons[next]?.scrollIntoView({ block: 'nearest' });
     };
 
     window.addEventListener('mousedown', onMouseDown, true);
-    window.addEventListener('wheel', onScrollOrResize, { passive: true });
-    window.addEventListener('resize', onScrollOrResize);
+    window.addEventListener('wheel', onWheel, { passive: true });
+    window.addEventListener('resize', requestClose);
     window.addEventListener('blur', onBlur);
     window.addEventListener('keydown', onKeyDown, true);
     return () => {
       window.removeEventListener('mousedown', onMouseDown, true);
-      window.removeEventListener('wheel', onScrollOrResize);
-      window.removeEventListener('resize', onScrollOrResize);
+      window.removeEventListener('wheel', onWheel);
+      window.removeEventListener('resize', requestClose);
       window.removeEventListener('blur', onBlur);
       window.removeEventListener('keydown', onKeyDown, true);
     };
-  }, [enabledIndices, focusIdx, items, onClose, requestClose]);
+  }, [requestClose]);
 
   return createPortal(
     <div
       ref={menuRef}
       role="menu"
+      tabIndex={-1}
       className={`context-menu ${closing ? 'closing' : ''}`}
       style={{
         left: pos.left,
@@ -162,7 +159,7 @@ export const ContextMenu = ({
           <div className="context-menu-divider" />
         </>
       )}
-      {items.map((entry, idx) =>
+      {items.map((entry) =>
         entry.kind === 'divider' ? (
           <div key={entry.id} className="context-menu-divider" role="separator" />
         ) : (
@@ -170,16 +167,13 @@ export const ContextMenu = ({
             key={entry.id}
             type="button"
             role="menuitem"
+            tabIndex={-1}
             disabled={entry.disabled}
             className={`context-menu-item ${entry.danger ? 'danger' : ''} ${
               entry.accent ? 'accent' : ''
-            } ${focusIdx === idx ? 'focused' : ''}`}
-            onMouseEnter={() => {
-              if (!entry.disabled) setFocusIdx(idx);
-            }}
-            onMouseLeave={() => setFocusIdx(-1)}
+            }`}
             onClick={() => {
-              if (entry.disabled) return;
+              if (entry.disabled || closeTimer.current !== null) return;
               onClose();
               entry.onClick();
             }}
