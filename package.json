@@ -8,10 +8,16 @@
   "homepage": "https://github.com/Belagum/SteamDock",
   "type": "module",
   "main": "./out/main/index.js",
+  "packageManager": "pnpm@10.33.0",
+  "engines": {
+    "node": "^20.19.0 || >=22.12.0",
+    "pnpm": ">=10.0.0"
+  },
   "scripts": {
     "dev": "electron-vite dev",
     "build": "electron-vite build",
     "test": "node tests/run.mjs",
+    "verify": "pnpm run typecheck && pnpm test && pnpm run build",
     "pack": "electron-vite build && electron-builder --dir",
     "dist": "electron-vite build && electron-builder",
     "typecheck": "tsc --noEmit -p tsconfig.node.json && tsc --noEmit -p tsconfig.web.json"

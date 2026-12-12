@@ -64,16 +64,20 @@ In packaged builds, **Settings → Updates** checks stable GitHub releases and s
 
 ## Build from source
 
-Requires **Node.js 20+** and **pnpm**.
+Requires **Node.js** `^20.19.0 || >=22.12.0` and **pnpm** `>=10.0.0`. The project pins pnpm 10.33.0.
 
 ```bash
 pnpm install
 pnpm run dev        # run in development mode
 pnpm run typecheck  # TypeScript check (main + renderer)
+pnpm test           # run the test suite
 pnpm run build      # build out/ bundles
+pnpm run verify     # typecheck, test, then build
 pnpm run pack       # unpacked release/win-unpacked/
 pnpm run dist       # installer & portable packages in release/
 ```
+
+The layout test requires Chromium, Chrome, or Edge. Set `STEAMDOCK_TEST_BROWSER` to the executable path if detection fails. Without a browser, the test skips locally and fails in CI (`STEAMDOCK_REQUIRE_BROWSER=1`).
 
 ## Notes
 

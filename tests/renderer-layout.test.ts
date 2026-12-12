@@ -6,8 +6,11 @@ import { delimiter, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import test from 'node:test';
 
+const requireBrowser = process.env.STEAMDOCK_REQUIRE_BROWSER === '1' || process.env.STEAMDOCK_REQUIRE_BROWSER === 'true';
+const browserHint = 'Chromium, Chrome or Edge not found. Set STEAMDOCK_TEST_BROWSER to the browser executable.';
 const browser = [
   process.env.STEAMDOCK_TEST_BROWSER,
+  process.env.CHROME_BIN,
   ...[process.env['ProgramFiles(x86)'], process.env.ProgramFiles].flatMap((base) => base ? [
     join(base, 'Microsoft/Edge/Application/msedge.exe'),
     join(base, 'Google/Chrome/Application/chrome.exe'),
@@ -22,9 +25,9 @@ const browser = [
 ].find((path) => path && existsSync(path));
 
 test('Chromium renders the 780×460 layout and handles pinning, refresh, and context menu races', {
-  skip: !browser && 'Set STEAMDOCK_TEST_BROWSER to a Chromium browser executable',
+  skip: !browser && !requireBrowser && browserHint,
 }, async () => {
-  assert.ok(browser);
+  assert.ok(browser, browserHint);
   assert.ok(process.env.STEAMDOCK_TEST_DIR);
   const directory = join(process.env.STEAMDOCK_TEST_DIR, 'renderer-layout');
   await mkdir(directory);
