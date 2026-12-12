@@ -10,13 +10,14 @@
   "main": "./out/main/index.js",
   "packageManager": "pnpm@10.33.0",
   "engines": {
-    "node": "^20.19.0 || >=22.12.0",
+    "node": ">=22.12.0",
     "pnpm": ">=10.0.0"
   },
   "scripts": {
     "dev": "electron-vite dev",
     "build": "electron-vite build",
     "test": "node tests/run.mjs",
+    "test:smoke": "node scripts/electron-smoke.mjs",
     "verify": "pnpm run typecheck && pnpm test && pnpm run build",
     "pack": "electron-vite build && electron-builder --dir",
     "dist": "electron-vite build && electron-builder",
@@ -34,8 +35,8 @@
     "@types/react": "^19.0.2",
     "@types/react-dom": "^19.0.2",
     "@vitejs/plugin-react": "^4.3.4",
-    "electron": "33.4.11",
-    "electron-builder": "^25.1.8",
+    "electron": "45.7.0",
+    "electron-builder": "^26.18.0",
     "electron-vite": "^5.0.0",
     "lucide-react": "^0.469.0",
     "react": "^19.0.0",

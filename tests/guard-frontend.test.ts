@@ -54,7 +54,7 @@ test('rejects foreign, embedded, and malformed Steam QR URLs', () => {
   }
 });
 
-test('clipboard clears an unchanged secret and preserves unrelated or newer content', (t) => {
+test('clipboard clears an unchanged secret and preserves unrelated or newer content', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   let text = '';
   const write = createClipboardWriter({
@@ -63,29 +63,90 @@ test('clipboard clears an unchanged secret and preserves unrelated or newer cont
     clear: () => { text = ''; },
   });
 
-  write('R-CODE', 30_000);
+  await write('R-CODE', 30_000);
   t.mock.timers.tick(29_999);
   assert.equal(text, 'R-CODE');
   t.mock.timers.tick(1);
+  await Promise.resolve();
   assert.equal(text, '');
 
-  write('R-CODE', 30_000);
+  await write('R-CODE', 30_000);
   text = 'copied in another app';
   t.mock.timers.tick(30_000);
+  await Promise.resolve();
   assert.equal(text, 'copied in another app');
 
-  write('R-CODE', 30_000);
+  await write('R-CODE', 30_000);
   t.mock.timers.tick(15_000);
-  write('R-CODE', 30_000);
+  await write('R-CODE', 30_000);
   t.mock.timers.tick(15_000);
+  await Promise.resolve();
   assert.equal(text, 'R-CODE');
   t.mock.timers.tick(15_000);
+  await Promise.resolve();
   assert.equal(text, '');
 
-  write('R-CODE', 30_000);
-  write('R-CODE');
+  await write('R-CODE', 30_000);
+  await write('R-CODE');
   t.mock.timers.tick(30_000);
+  await Promise.resolve();
   assert.equal(text, 'R-CODE');
+});
+
+test('clipboard ignores a stale async read and honors the newer write timer', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let text = '';
+  let resolveFirstRead!: (value: string) => void;
+  const firstRead = new Promise<string>((resolve) => { resolveFirstRead = resolve; });
+  const clipboard = {
+    readText: t.mock.fn(() => firstRead),
+    writeText: async (value: string) => { text = value; },
+    clear: () => { text = ''; },
+  };
+  const write = createClipboardWriter(clipboard);
+
+  await write('old code', 30_000);
+  t.mock.timers.tick(30_000);
+  assert.equal(clipboard.readText.mock.callCount(), 1);
+
+  await write('new code', 30_000);
+  resolveFirstRead('old code');
+  await firstRead;
+  assert.equal(text, 'new code');
+
+  clipboard.readText.mock.mockImplementation(async () => text);
+  t.mock.timers.tick(30_000);
+  await Promise.resolve();
+  assert.equal(text, '');
+});
+
+test('clipboard serializes async writes and starts the timer after the latest write commits', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let text = '';
+  let commitFirstWrite!: () => void;
+  const firstWrite = new Promise<void>((resolve) => { commitFirstWrite = resolve; });
+  const clipboard = {
+    readText: async () => text,
+    writeText: t.mock.fn(async (value: string) => {
+      if (value === 'old code') await firstWrite;
+      text = value;
+    }),
+    clear: () => { text = ''; },
+  };
+  const write = createClipboardWriter(clipboard);
+
+  const older = write('old code', 30_000);
+  const newer = write('new code', 30_000);
+  t.mock.timers.tick(30_000);
+  await Promise.resolve();
+  assert.equal(clipboard.writeText.mock.callCount(), 1);
+
+  commitFirstWrite();
+  await Promise.all([older, newer]);
+  assert.equal(text, 'new code');
+  t.mock.timers.tick(30_000);
+  await Promise.resolve();
+  assert.equal(text, '');
 });
 
 const preview: GuardPreviewInfo = {

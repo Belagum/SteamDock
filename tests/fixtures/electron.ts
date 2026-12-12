@@ -33,8 +33,8 @@ export class BrowserWindow {
 }
 
 export const clipboard = {
-  readText: () => '',
-  writeText: (_value: string) => {},
+  readText: async () => '',
+  writeText: async (_value: string) => {},
   clear: () => {},
 };
 

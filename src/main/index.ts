@@ -224,9 +224,9 @@ const registerIpc = () => {
   handle('window:is-maximized', () => mainWindow?.isMaximized() ?? false);
 
   const writeClipboardText = createClipboardWriter(clipboard);
-  handle('app:copy-text', (_e, text: string, clearAfterMs?: number) => {
-    writeClipboardText(String(text ?? ''), clearAfterMs);
-  });
+  handle('app:copy-text', (_e, text: string, clearAfterMs?: number) =>
+    writeClipboardText(String(text ?? ''), clearAfterMs),
+  );
 
   handle('accounts:list', () => listAccounts());
   handle('accounts:upsert', async (_e, input: SteamAccountInput) => {
