@@ -89,8 +89,6 @@ const isValidJwtHeader = (jwt: string): boolean => {
   return header !== null && (typeof header.typ === 'string' || typeof header.alg === 'string');
 };
 
-export const looksLikeSteamJwt = (raw: string): boolean => parseSteamTokenInput(raw) !== null;
-
 /** Parses either a bare JWT or `<login>:<jwt>` / `<login>----<jwt>` / `<login>;<jwt>`. */
 export const parseSteamTokenInput = (raw: string): ParsedSteamToken | null => {
   const trimmed = raw.trim();

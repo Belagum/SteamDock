@@ -25,6 +25,7 @@ import type {
   LoginResult,
   MafileImportRequestItem,
   MafileImportResult,
+  MafileSource,
   PcSteamAccountView,
   PendingLoginApprovalView,
   PickSteamDirResult,
@@ -98,8 +99,9 @@ const api = {
       ipcRenderer.on('guard:time-synced', handler);
       return () => { ipcRenderer.removeListener('guard:time-synced', handler); };
     },
-    preview: (raw: string) => ipcRenderer.invoke('guard:preview', raw) as Promise<GuardPreviewInfo>,
-    pickFiles: (opts?: { multi?: boolean }) =>
+    preview: (input: string | MafileSource) => ipcRenderer.invoke('guard:preview', input) as Promise<GuardPreviewInfo>,
+    discardFiles: (ids: string[]) => ipcRenderer.invoke('guard:discard-files', ids) as Promise<void>,
+    pickFiles: (opts?: { multi?: boolean; scope?: number }) =>
       ipcRenderer.invoke('guard:pick-files', opts) as Promise<{
         canceled: boolean;
         files: PickedMafileItem[];

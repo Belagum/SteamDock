@@ -6,7 +6,6 @@ import type {
   GuardFetchError,
   PcSteamAccountView,
   PendingLoginApprovalView,
-  PickedMafileItem,
   SteamAccountView,
   SteamConfirmationView,
   TwoFactorStatusView,
@@ -25,7 +24,7 @@ import {
 } from 'lucide-react';
 import { type RefObject, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { useI18n } from '../../i18n';
+import { guardCodeCopiedMessage, useI18n } from '../../i18n';
 import { Cs2FriendCodeButton } from '../Cs2FriendCodeButton';
 import { GuardConfirmationDetailsModal } from './GuardConfirmationDetailsModal';
 import { GuardConfirmationsPane } from './GuardConfirmationsPane';
@@ -33,6 +32,7 @@ import { GuardConnectSessionModal } from './GuardConnectSessionModal';
 import { GuardDevicesPane } from './GuardDevicesPane';
 import { GuardHeroCard } from './GuardHeroCard';
 import { GuardImportModal } from './GuardImportModal';
+import type { MafileSelection } from '../mafileInput';
 import { GuardKeysPane } from './GuardKeysPane';
 import { GuardLifecycleModal, type LifecycleModalMode } from './GuardLifecycleModal';
 import { GuardPromoteModal } from './GuardPromoteModal';
@@ -107,7 +107,7 @@ export const GuardView = ({
   appModalOpen,
   onModalStateChange,
 }: GuardViewProps) => {
-  const { l } = useI18n();
+  const { lang, l } = useI18n();
   const [selection, setSelection] = useState<GuardSelection>(() =>
     entries.length > 0
       ? { kind: 'entry', id: entries[0]!.id }
@@ -154,7 +154,7 @@ export const GuardView = ({
     targetLabel?: string | null;
     targetLogin?: string | null;
     targetSteamId?: string | null;
-    initialFiles?: PickedMafileItem[];
+    initialFiles?: MafileSelection[];
   }>({ open: false });
   const [qrEntry, setQrEntry] = useState<GuardEntryView | null>(null);
   const [connectTarget, setConnectTarget] = useState<{
@@ -580,7 +580,7 @@ export const GuardView = ({
     if (dropped.length === 0) return;
 
     try {
-      const loaded: PickedMafileItem[] = [];
+      const loaded: MafileSelection[] = [];
       for (const f of dropped) {
         const content = await f.text().catch(() => '');
         const preview = await window.steamDock.guard.preview(content);
@@ -708,7 +708,7 @@ export const GuardView = ({
               if (next.kind === 'entry') setDetailTab('confirmations');
             }}
             codes={clock.codes}
-            remainingSeconds={clock.remainingSeconds}
+            timeOffsetSec={clock.timeOffsetSec}
             pendingCounts={pendingCounts}
             totalPendingCount={totalPendingCount}
             refreshingIds={refreshingIds}
@@ -722,7 +722,7 @@ export const GuardView = ({
             onCopyCode={(entry, code) => {
               if (clock.getCurrentCode(entry.id) !== code) return false;
               void window.steamDock.copyText(code);
-              onToast('ok', l(`${entry.label}: код скопирован (${code})`, `${entry.label}: copied (${code})`));
+              onToast('ok', guardCodeCopiedMessage(lang));
               return true;
             }}
           />
@@ -816,7 +816,6 @@ export const GuardView = ({
                     <GuardHeroCard
                       entry={selectedEntry}
                       code={clock.codes[selectedEntry.id] ?? null}
-                      remainingSeconds={clock.remainingSeconds}
                       timeOffsetSec={clock.timeOffsetSec}
                       timeSyncedAt={clock.timeSyncedAt}
                       syncingTime={clock.syncingTime}
@@ -825,7 +824,7 @@ export const GuardView = ({
                       onCopyCode={(code) => {
                         if (clock.getCurrentCode(selectedEntry.id) !== code) return false;
                         void window.steamDock.copyText(code);
-                        onToast('ok', l(`Код скопирован: ${code}`, `Copied code: ${code}`));
+                        onToast('ok', guardCodeCopiedMessage(lang));
                         return true;
                       }}
                       onOpenQr={() => setQrEntry(selectedEntry)}

@@ -839,7 +839,7 @@ button.ban-badge:active:not(:disabled) {
   color: var(--text-primary);
 }
 
-/* Workspace body with vertical Telegram-style mode rail */
+/* Workspace body with vertical SteamDock mode rail */
 .workspace-body {
   flex: 1;
   min-height: 0;

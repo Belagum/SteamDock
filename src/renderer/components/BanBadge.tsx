@@ -9,8 +9,8 @@ import {
   ShieldAlert,
   VolumeX,
 } from 'lucide-react';
-import { useEffect, useState } from 'react';
 import { useI18n } from '../i18n';
+import { useBanTime } from './sharedClock';
 import { Tooltip } from './Tooltip';
 
 const APP_NAMES: Record<number, string> = {
@@ -120,31 +120,19 @@ const formatCheckedAgo = (checkedAt: number, nowMs: number, lang: AppLanguage): 
 interface BanBadgeProps {
   check: AccountCheckResult | null;
   checking: boolean;
-  phase?: string;
   onRecheck: () => void;
   disabled?: boolean;
 }
 
-export const BanBadge = ({ check, checking, phase, onRecheck, disabled }: BanBadgeProps) => {
+export const BanBadge = ({ check, checking, onRecheck, disabled }: BanBadgeProps) => {
   const { lang, l } = useI18n();
-  const [nowMs, setNowMs] = useState(() => Date.now());
-
-  useEffect(() => {
-    const hasTimer = Boolean(
-      (check?.cooldown && check.cooldown.expiresAt > Date.now()) ||
-        (check?.tradeBanExpiresAt && check.tradeBanExpiresAt > Date.now()) ||
-        check?.checkedAt,
-    );
-    if (!hasTimer) return;
-    const id = setInterval(() => setNowMs(Date.now()), 30_000);
-    return () => clearInterval(id);
-  }, [check?.cooldown?.expiresAt, check?.tradeBanExpiresAt, check?.checkedAt]);
+  const nowMs = useBanTime(Boolean(check && !checking));
 
   if (checking) {
     return (
       <span className="ban-badge checking" aria-live="polite">
         <Loader2 size={11.5} className="spin" />
-        <span>{phase || l('Проверка…', 'Checking…')}</span>
+        <span>{l('Проверка…', 'Checking…')}</span>
       </span>
     );
   }

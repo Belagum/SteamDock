@@ -9,14 +9,6 @@ export const killSteamMainProcess = (): Promise<void> => killProcesses([STEAM_IM
 
 export const killSteamWebHelpers = (): Promise<void> => killProcesses([STEAM_WEBHELPER_IMAGE]);
 
-export const killSteamProcesses = async (): Promise<void> => {
-  await killSteamMainProcess();
-  const remaining = await listSteamPids();
-  if (remaining !== null && remaining.length === 0) {
-    await killSteamWebHelpers();
-  }
-};
-
 export const waitForSteamExit = (timeoutMs = 5000, signal?: AbortSignal): Promise<boolean> =>
   waitForExit(STEAM_IMAGE, timeoutMs, signal);
 

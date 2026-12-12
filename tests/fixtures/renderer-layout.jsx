@@ -7,7 +7,11 @@ import { AccountRow } from '../../src/renderer/components/AccountRow';
 import { ContextMenu } from '../../src/renderer/components/ContextMenu';
 import { PcAccountRow } from '../../src/renderer/components/PcAccountRow';
 import { GuardHeroCard } from '../../src/renderer/components/guard/GuardHeroCard';
+import { GuardKeysPane } from '../../src/renderer/components/guard/GuardKeysPane';
+import { useGuardClock } from '../../src/renderer/components/guard/useGuardClock';
+import { useGuardRemainingSeconds } from '../../src/renderer/components/guard/useGuardRemainingSeconds';
 import { I18nProvider } from '../../src/renderer/i18n';
+import { getGuardTime } from '../../src/shared/guard-time';
 import '../../src/renderer/styles/global.css';
 import '../../src/renderer/styles/guard.css';
 
@@ -37,7 +41,8 @@ const settleAnimations = () => {
 const check = (condition, message) => {
   if (!condition) throw new Error(message);
 };
-const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const realSetTimeout = window.setTimeout.bind(window);
+const delay = (ms) => new Promise((resolve) => realSetTimeout(resolve, ms));
 const waitFor = async (condition, message) => {
   for (let attempt = 0; attempt < 30; attempt++) {
     if (condition()) return;
@@ -397,6 +402,10 @@ const testAppPins = async (lang) => {
   const otherCode = [...document.querySelectorAll('.guard-item-code')].find((button) => button !== guardCode);
   click(otherCode);
   check(copied === 'FGHIJ' && linkedItem.classList.contains('active'), 'Copying a Guard code changed the current selection');
+  const copiedMessage = lang === 'ru' ? 'Код Guard скопирован' : 'Guard code copied';
+  check(find('.toast')?.textContent === copiedMessage, 'Guard sidebar toast exposed the copied code');
+  click(find('.guard-totp-copy-area'));
+  check(copied === 'ABCDE' && find('.toast')?.textContent === copiedMessage, 'Guard detail toast exposed the copied code');
   const standaloneItem = otherCode.closest('.guard-list-item');
   flushSync(() => rightClick(standaloneItem));
   click(action(unpin));
@@ -580,6 +589,176 @@ const testPcRefreshAndRemoval = async () => {
   render(null);
 };
 
+const testGuardTiming = async () => {
+  render(null);
+  const originalNow = Date.now;
+  const originalSetTimeout = window.setTimeout;
+  const originalClearTimeout = window.clearTimeout;
+  const previousSteamDock = window.steamDock;
+  let now = Math.floor(originalNow() / 30_000) * 30_000 + 1000;
+  let visibility = 'visible';
+  let nextTimerId = 0;
+  const timers = new Map();
+  Date.now = () => now;
+  window.setTimeout = (callback, ms, ...args) => {
+    const id = ++nextTimerId;
+    timers.set(id, { at: now + Math.max(1, ms || 0), run: () => callback(...args) });
+    return id;
+  };
+  window.clearTimeout = (id) => timers.delete(id);
+  Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => visibility });
+  const setVisibility = (state) => {
+    visibility = state;
+    flushSync(() => document.dispatchEvent(new Event('visibilitychange')));
+  };
+  const advance = (ms) => flushSync(() => {
+    const stop = now + ms;
+    for (;;) {
+      const next = [...timers].filter(([, timer]) => timer.at <= stop).sort((a, b) => a[1].at - b[1].at)[0];
+      if (!next) break;
+      const [id, timer] = next;
+      now = timer.at;
+      timers.delete(id);
+      timer.run();
+    }
+    now = stop;
+  });
+
+  try {
+    let requests = 0;
+    let parentRenders = 0;
+    let clock;
+    let timeSynced;
+    let offset = 0;
+    let ids = ['first'];
+    const countdown = () => find('.test-countdown')?.textContent;
+    window.steamDock = {
+      guard: {
+        codesSnapshot: async () => {
+          requests++;
+          return {
+            ...getGuardTime(Date.now(), offset),
+            timeOffsetSec: offset, timeSyncedAt: offset ? Date.now() : null,
+            codes: Object.fromEntries(ids.map((id) => [id, 'ABCDE'])),
+          };
+        },
+        onTimeSynced: (listener) => { timeSynced = listener; return noop; },
+      },
+    };
+    const Countdown = ({ offset }) => <span className="test-countdown">{useGuardRemainingSeconds(offset)}</span>;
+    const ClockProbe = ({ entries }) => {
+      parentRenders++;
+      clock = useGuardClock(entries);
+      return <Countdown offset={clock.timeOffsetSec} />;
+    };
+    render(<ClockProbe entries={[{ id: 'first' }]} />);
+    await waitFor(() => clock.codes.first === 'ABCDE', 'Initial Guard slot did not load');
+    const initialRenders = parentRenders;
+    advance(1000);
+    check(countdown() === '28' && requests === 1 && parentRenders === initialRenders,
+      'Guard countdown rerendered its parent or refetched within the same slot');
+
+    setVisibility('hidden');
+    advance(59_000);
+    check(countdown() === '28' && requests === 1, 'Guard countdown or snapshot kept ticking in a hidden document');
+    check(clock.getCurrentCode('first') === null, 'A stale Guard code could still be copied');
+    setVisibility('visible');
+    await waitFor(() => clock.codes.first === 'ABCDE', 'Guard slot did not reload on visibility change');
+    check(countdown() === '29' && requests === 2, 'Guard countdown did not resync on visibility change');
+
+    ids = ['second'];
+    render(<ClockProbe entries={[{ id: 'second' }]} />);
+    await waitFor(() => clock.codes.second === 'ABCDE', 'Guard IDs changed without refreshing the codes');
+    check(requests === 3 && clock.getCurrentCode('first') === null, 'Replaced Guard IDs retained a previous code');
+    offset = 5;
+    flushSync(() => timeSynced({ ok: true, offsetSec: offset, syncedAt: now }));
+    await waitFor(() => clock.timeOffsetSec === 5 && countdown() === '24', 'Steam offset did not reach the countdown');
+    check(requests === 4, 'Steam time sync did not fetch exactly one snapshot');
+    advance(24_000);
+    await waitFor(() => clock.codes.second === 'ABCDE', 'New Guard slot did not load at the offset boundary');
+    check(requests === 5 && countdown() === '30', 'Guard codes did not follow the offset slot boundary');
+
+    const rcode = 'R12345';
+    const uri = 'otpauth://totp/Steam:example';
+    const slow = deferred();
+    let rcodeReads = 0;
+    window.steamDock.guard.revealSecret = async (id, field) => {
+      if (id === 'slow') return slow.promise;
+      if (field === 'uri') return uri;
+      rcodeReads++;
+      return rcode;
+    };
+    const pane = (id) => (
+      <GuardKeysPane entry={{
+        id, source: 'standalone', label: id, login: id, note: '', hasUri: true,
+        capabilities: { hasRevocationCode: true, hasTotp: true },
+      }} totalGuardCount={2} onToast={noop} />
+    );
+    const rcodeText = () => find('.guard-rcode-val')?.textContent;
+    const uriText = () => find('.guard-uri-box code')?.textContent;
+    render(pane('first'));
+    click(find('[aria-label="Reveal R-code"]'));
+    click(find('.guard-uri-row button'));
+    await waitFor(() => rcodeText() === rcode && uriText() === uri, 'Guard secrets did not reveal');
+    advance(29_999);
+    check(rcodeText() === rcode && uriText() === uri, 'Guard secrets hid before 30 seconds');
+    advance(1);
+    check(rcodeText() !== rcode && !uriText(), 'Guard secrets remained visible after 30 seconds');
+
+    click(find('[aria-label="Reveal R-code"]'));
+    await waitFor(() => rcodeText() === rcode, 'R-code did not reveal again after expiry');
+    check(rcodeReads === 2, 'The expired R-code remained in React state');
+    click(find('[aria-label="Hide R-code"]'));
+    click(find('[aria-label="Reveal R-code"]'));
+    await waitFor(() => rcodeText() === rcode, 'R-code did not reveal again after manually hiding');
+    check(rcodeReads === 3, 'Manual hide retained the R-code in React state');
+
+    render(pane('slow'));
+    check(rcodeText() !== rcode && !uriText(), 'Switching Guard entries retained a revealed secret');
+    click(find('[aria-label="Reveal R-code"]'));
+    render(pane('second'));
+    slow.resolve(rcode);
+    await delay(16);
+    check(rcodeText() !== rcode, 'A delayed reveal leaked a secret after switching entries');
+    click(find('[aria-label="Reveal R-code"]'));
+    await waitFor(() => rcodeText() === rcode, 'The selected entry did not reveal its R-code');
+    render(null);
+    check(![...timers.values()].some((timer) => timer.at === now + 30_000), 'Unmount left a Guard secret timer running');
+
+    const expiresIn = 1350;
+    const permanentCheck = { status: 'ok', checkedAt: now, cs2Banned: true, gcOk: true, gcpdOk: true };
+    const coolingCheck = {
+      ...permanentCheck, cs2Banned: false,
+      cooldown: { expiresAt: now + expiresIn, sources: [], isCalibration: false, isVacLive: false },
+    };
+    const vaultRows = [
+      { ...account, hasGuard: false, lastCheck: permanentCheck },
+      { ...account, id: 'cooldown', label: 'Temporary cooldown', hasGuard: false, lastCheck: coolingCheck },
+    ];
+    window.steamDock = {
+      ...previousSteamDock,
+      accounts: { ...previousSteamDock.accounts, list: async () => vaultRows },
+      guard: { ...previousSteamDock.guard, list: async () => [] },
+    };
+    render(<App />);
+    const count = () => find('.ban-filter-pill')?.textContent.trim();
+    await waitFor(() => count()?.endsWith('2') && find('.ban-badge.cooldown'), 'Initial cooldown filter was not populated');
+    click(find('.ban-filter-pill'));
+    advance(expiresIn - 1);
+    check(count()?.endsWith('2'), 'Cooldown left the active filter before expiry');
+    advance(1);
+    check(count()?.endsWith('1') && !find('.ban-badge.cooldown') && find('.ban-filter-pill.active'),
+      'Expired cooldown left the active badge count or filter stale');
+  } finally {
+    render(null);
+    Date.now = originalNow;
+    window.setTimeout = originalSetTimeout;
+    window.clearTimeout = originalClearTimeout;
+    window.steamDock = previousSteamDock;
+    delete document.visibilityState;
+  }
+};
+
 const run = async () => {
   check(window.innerWidth === 780, `Expected 780px viewport, got ${window.innerWidth}px`);
   check(window.innerHeight === 460, `Expected 460px viewport, got ${window.innerHeight}px`);
@@ -589,7 +768,7 @@ const run = async () => {
     <I18nProvider lang="ru">
       <div style={{ width: 676, marginLeft: 104 }}>
         <AccountRow account={account} index={0} isActiveSteamUser isSelected
-          isDeleting={false} isChecking={false} guardCode="WWWWW" guardRemainingSeconds={29}
+          isDeleting={false} isChecking={false} guardCode="WWWWW" guardTimeOffsetSec={0}
           getCurrentGuardCode={() => 'WWWWW'} pendingConfirmations={0} loginStep={null}
           anyBusy={false} onSelect={noop} onLogin={noop} onCancelLogin={noop}
           onCheck={noop} onOpenGuard={noop} onEdit={noop} onDelete={noop} onCopyLogin={noop}
@@ -622,7 +801,7 @@ const run = async () => {
           <GuardHeroCard entry={{
             label: 'LongUnbrokenGuardTitle'.repeat(12), login: 'example', source: 'standalone', steamId,
             capabilities: { hasConfirmations: true, hasMobileSession: true },
-          }} code={null} remainingSeconds={29} timeOffsetSec={0} timeSyncedAt={null} syncingTime={false}
+          }} code={null} timeOffsetSec={0} timeSyncedAt={null} syncingTime={false}
             onSyncTime={noop} onCopyCode={noop} onCopyCs2Code={async () => true} onOpenQr={noop}
             onOpenConnectSession={noop} onOpenPromote={noop} onOpenFinalize={noop} onLaunchSteam={noop}
           />
@@ -668,6 +847,7 @@ const run = async () => {
   }
   await testAppRaces();
   await testPcRefreshAndRemoval();
+  await testGuardTiming();
 };
 
 run().then(

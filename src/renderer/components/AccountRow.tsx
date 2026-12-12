@@ -15,36 +15,57 @@ import {
 } from 'lucide-react';
 import { useMemo, useState } from 'react';
 import { getLoginStepLabel, useI18n } from '../i18n';
+import { avatarStyleFor, initialsFor } from './accountAvatar';
 import { AccountPinBadge } from './AccountPinBadge';
 import { BanBadge } from './BanBadge';
+import { useGuardRemainingSeconds } from './guard/useGuardRemainingSeconds';
 import { Tooltip } from './Tooltip';
 
-const AVATAR_TONES = [
-  { bg: 'rgba(129, 140, 248, 0.14)', fg: '#c7d2fe' },
-  { bg: 'rgba(56, 189, 248, 0.13)', fg: '#bae6fd' },
-  { bg: 'rgba(52, 211, 153, 0.13)', fg: '#a7f3d0' },
-  { bg: 'rgba(251, 191, 36, 0.12)', fg: '#fde68a' },
-  { bg: 'rgba(244, 114, 182, 0.13)', fg: '#fbcfe8' },
-  { bg: 'rgba(161, 161, 170, 0.14)', fg: '#e4e4e7' },
-] as const;
+const GuardCodePill = ({ code, offset, getCurrentGuardCode }: {
+  code: string;
+  offset: number;
+  getCurrentGuardCode: () => string | null;
+}) => {
+  const { l } = useI18n();
+  const [copiedGuard, setCopiedGuard] = useState(false);
+  const guardRemainingSeconds = useGuardRemainingSeconds(offset);
 
-const avatarStyleFor = (seed: string) => {
-  let hash = 0;
-  for (let i = 0; i < seed.length; i++) {
-    hash = (hash * 31 + seed.charCodeAt(i)) >>> 0;
-  }
-  const tone = AVATAR_TONES[hash % AVATAR_TONES.length]!;
-  return { background: tone.bg, color: tone.fg };
-};
+  const copyGuard = () => {
+    if (getCurrentGuardCode() !== code) return;
+    void window.steamDock.copyText(code);
+    setCopiedGuard(true);
+    setTimeout(() => setCopiedGuard(false), 1400);
+  };
 
-const initialsFor = (label: string, login: string): string => {
-  const clean = (label || login).replace(/[^a-zA-Zа-яА-ЯёЁ0-9\s_-]/g, '').trim();
-  if (!clean) return 'ST';
-  const words = clean.split(/[\s_-]+/).filter(Boolean);
-  if (words.length >= 2) {
-    return `${words[0]![0]}${words[1]![0]}`.toUpperCase();
-  }
-  return clean.slice(0, 2).toUpperCase();
+  return (
+    <Tooltip
+      title={l('Код Steam Guard', 'Steam Guard code')}
+      description={l(
+        'Нажмите, чтобы скопировать текущий одноразовый код.',
+        'Click to copy the current one-time code.',
+      )}
+      placement="top"
+    >
+      <button type="button" className={`guard-pill ${copiedGuard ? 'copied' : ''}`} onClick={copyGuard}>
+        {copiedGuard ? (
+          <>
+            <Check size={12} style={{ color: 'var(--ok)' }} />
+            <span className="guard-copied">{l('Скопировано', 'Copied')}</span>
+          </>
+        ) : (
+          <>
+            <Shield size={11.5} style={{ color: 'var(--text-muted)' }} />
+            <span key={code} className="guard-code">{code}</span>
+            <span className="guard-timer">{guardRemainingSeconds}s</span>
+          </>
+        )}
+        <span
+          className={`guard-bar ${guardRemainingSeconds <= 6 ? 'low' : ''}`}
+          style={{ width: `${Math.round((guardRemainingSeconds / 30) * 100)}%` }}
+        />
+      </button>
+    </Tooltip>
+  );
 };
 
 interface AccountRowProps {
@@ -55,7 +76,7 @@ interface AccountRowProps {
   isDeleting: boolean;
   isChecking: boolean;
   guardCode: string | null;
-  guardRemainingSeconds: number;
+  guardTimeOffsetSec: number;
   getCurrentGuardCode: () => string | null;
   pendingConfirmations: number;
   loginStep: LoginStep | null;
@@ -79,7 +100,7 @@ export const AccountRow = ({
   isDeleting,
   isChecking,
   guardCode,
-  guardRemainingSeconds,
+  guardTimeOffsetSec,
   getCurrentGuardCode,
   pendingConfirmations,
   loginStep,
@@ -95,17 +116,9 @@ export const AccountRow = ({
   onContextMenu,
 }: AccountRowProps) => {
   const { lang, l } = useI18n();
-  const [copiedGuard, setCopiedGuard] = useState(false);
 
   const avatarStyle = useMemo(() => avatarStyleFor(account.login), [account.login]);
   const initials = useMemo(() => initialsFor(account.label, account.login), [account.label, account.login]);
-
-  const copyGuard = () => {
-    if (!guardCode || getCurrentGuardCode() !== guardCode) return;
-    void window.steamDock.copyText(guardCode);
-    setCopiedGuard(true);
-    setTimeout(() => setCopiedGuard(false), 1400);
-  };
 
   const isLoggingIn = loginStep !== null;
   const subParts: { key: string; node: React.ReactNode }[] = [];
@@ -197,33 +210,7 @@ export const AccountRow = ({
         )}
 
         {account.hasGuard && guardCode && (
-          <Tooltip
-            title={l('Код Steam Guard', 'Steam Guard code')}
-            description={l(
-              'Нажмите, чтобы скопировать текущий одноразовый код.',
-              'Click to copy the current one-time code.',
-            )}
-            placement="top"
-          >
-            <button type="button" className={`guard-pill ${copiedGuard ? 'copied' : ''}`} onClick={copyGuard}>
-              {copiedGuard ? (
-                <>
-                  <Check size={12} style={{ color: 'var(--ok)' }} />
-                  <span className="guard-copied">{l('Скопировано', 'Copied')}</span>
-                </>
-              ) : (
-                <>
-                  <Shield size={11.5} style={{ color: 'var(--text-muted)' }} />
-                  <span key={guardCode} className="guard-code">{guardCode}</span>
-                  <span className="guard-timer">{guardRemainingSeconds}s</span>
-                </>
-              )}
-              <span
-                className={`guard-bar ${guardRemainingSeconds <= 6 ? 'low' : ''}`}
-                style={{ width: `${Math.round((guardRemainingSeconds / 30) * 100)}%` }}
-              />
-            </button>
-          </Tooltip>
+          <GuardCodePill code={guardCode} offset={guardTimeOffsetSec} getCurrentGuardCode={getCurrentGuardCode} />
         )}
 
         <Tooltip

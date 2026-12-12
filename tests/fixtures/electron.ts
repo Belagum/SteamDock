@@ -1,3 +1,4 @@
+import { EventEmitter } from 'node:events';
 import { join } from 'node:path';
 
 export const app = {
@@ -15,22 +16,39 @@ export const app = {
   },
 };
 
-export class BrowserWindow {
+export class BrowserWindow extends EventEmitter {
   static current: BrowserWindow;
 
-  constructor() { BrowserWindow.current = this; }
+  constructor() {
+    super();
+    BrowserWindow.current = this;
+  }
 
-  webContents = {
+  webContents = Object.assign(new EventEmitter(), {
     mainFrame: {},
-    on: (_name: string, _listener: unknown) => {},
     setWindowOpenHandler: (_handler: unknown) => {},
     send: (_name: string, ..._args: unknown[]) => {},
-  };
-  on(_name: string, _listener: unknown) {}
+  });
   isDestroyed() { return false; }
   async loadFile(_path: string) {}
   async loadURL(_url: string) {}
 }
+
+type PermissionRequest = (contents: unknown, permission: string, respond: (granted: boolean) => void) => void;
+type PermissionCheck = (contents: unknown, permission: string) => boolean;
+
+export const session = {
+  defaultSession: {
+    permissionRequest: undefined as PermissionRequest | undefined,
+    permissionCheck: undefined as PermissionCheck | undefined,
+    setPermissionRequestHandler(handler: PermissionRequest) {
+      this.permissionRequest = handler;
+    },
+    setPermissionCheckHandler(handler: PermissionCheck) {
+      this.permissionCheck = handler;
+    },
+  },
+};
 
 export const clipboard = {
   readText: async () => '',

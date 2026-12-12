@@ -1,4 +1,5 @@
 import { createHash, createHmac, randomUUID } from 'node:crypto';
+import { getGuardTime } from '@shared/guard-time';
 import type { GuardPreviewInfo, SteamTimeSyncInfo, TokenPlatform } from '@shared/types';
 import { inspectSteamJwt, parseSteamTokenInput } from './token';
 
@@ -26,16 +27,7 @@ export const getTimeSyncInfo = (): SteamTimeSyncInfo => ({
 export const getGuardEpochInfo = (
   nowMs = Date.now(),
   offsetSec = cachedTimeOffsetSec,
-): { unixSec: number; epochSlot: number; remainingSeconds: number } => {
-  const unixSec = Math.floor(nowMs / 1000) + offsetSec;
-  const epochSlot = Math.floor(unixSec / 30);
-  const mod = ((unixSec % 30) + 30) % 30;
-  return {
-    unixSec,
-    epochSlot,
-    remainingSeconds: 30 - mod,
-  };
-};
+) => getGuardTime(nowMs, offsetSec);
 
 /** Synchronizes local clock offset against Steam's `ITwoFactorService/QueryTime/v1/`. */
 export const syncSteamTimeOffset = async (force = false): Promise<SteamTimeSyncInfo> => {
@@ -515,9 +507,6 @@ export const parseGuardInput = (raw: string): ParsedGuardInput | null => {
     sessionTokenPlatform: null,
   };
 };
-
-export const parseGuardSecret = (raw: string): string | null =>
-  parseGuardInput(raw)?.sharedSecret ?? null;
 
 export const previewGuardInput = (raw: string): GuardPreviewInfo => {
   const parsed = parseGuardInput(raw);

@@ -19,6 +19,7 @@ import {
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { useI18n } from '../../i18n';
 import { formatDateTime } from './guardAvatar';
+import { useTimedSecret } from './useTimedSecret';
 
 interface GuardKeysPaneProps {
   entry: GuardEntryView;
@@ -67,10 +68,8 @@ export const GuardKeysPane = ({
   onToast,
 }: GuardKeysPaneProps) => {
   const { lang, l } = useI18n();
-  const [rcode, setRcode] = useState<string | null>(null);
-  const [rcodeVisible, setRcodeVisible] = useState(false);
-  const [uri, setUri] = useState<string | null>(null);
-  const [uriVisible, setUriVisible] = useState(false);
+  const { value: rcode, toggle: toggleRcode } = useTimedSecret(entry.id);
+  const { value: uri, toggle: toggleUri } = useTimedSecret(entry.id);
   const [includeSessionExport, setIncludeSessionExport] = useState(false);
   const [exporting, setExporting] = useState(false);
   const [confirmUnlink, setConfirmUnlink] = useState(false);
@@ -86,10 +85,6 @@ export const GuardKeysPane = ({
   }, [entry.id]);
 
   useEffect(() => {
-    setRcode(null);
-    setRcodeVisible(false);
-    setUri(null);
-    setUriVisible(false);
     setConfirmUnlink(false);
     setEditingMeta(false);
     setMetaLabel(entry.label);
@@ -123,32 +118,10 @@ export const GuardKeysPane = ({
     }
   };
 
-  const revealRcode = async () => {
-    if (rcodeVisible) {
-      setRcodeVisible(false);
-      return;
-    }
-    const secret = rcode ?? await readSecret('revocationCode');
-    if (!secret || entryIdRef.current !== entry.id) return;
-    setRcode(secret);
-    setRcodeVisible(true);
-  };
-
   const copyRcode = async () => {
     const secret = rcode ?? await readSecret('revocationCode');
     if (!secret || entryIdRef.current !== entry.id) return;
     await copyValue('rcode', secret, l('R-код', 'R-code'));
-  };
-
-  const revealUri = async () => {
-    if (uriVisible) {
-      setUriVisible(false);
-      return;
-    }
-    const secret = uri ?? await readSecret('uri');
-    if (!secret || entryIdRef.current !== entry.id) return;
-    setUri(secret);
-    setUriVisible(true);
   };
 
   const handleExportOne = async () => {
@@ -206,15 +179,15 @@ export const GuardKeysPane = ({
           {entry.capabilities.hasRevocationCode ? (
             <div className="guard-rcode-box">
               <span className="guard-rcode-val mono">
-                {rcodeVisible && rcode ? rcode : 'R•••••'}
+                {rcode ?? 'R•••••'}
               </span>
               <button
                 type="button"
                 className="icon-btn"
-                onClick={() => void revealRcode()}
-                aria-label={rcodeVisible ? l('Скрыть R-код', 'Hide R-code') : l('Показать R-код', 'Reveal R-code')}
+                onClick={() => void toggleRcode(() => readSecret('revocationCode'))}
+                aria-label={rcode ? l('Скрыть R-код', 'Hide R-code') : l('Показать R-код', 'Reveal R-code')}
               >
-                {rcodeVisible ? <EyeOff size={13.5} /> : <Eye size={13.5} />}
+                {rcode ? <EyeOff size={13.5} /> : <Eye size={13.5} />}
               </button>
               <button
                 type="button"
@@ -363,11 +336,11 @@ export const GuardKeysPane = ({
 
         {entry.hasUri && (
           <div className="guard-uri-row">
-            <button type="button" className="btn-ghost guard-picker-link" onClick={() => void revealUri()}>
-              {uriVisible ? <EyeOff size={11.5} /> : <Eye size={11.5} />}
-              <span>{uriVisible ? l('Скрыть otpauth URI', 'Hide otpauth URI') : l('Показать otpauth URI', 'Show otpauth URI')}</span>
+            <button type="button" className="btn-ghost guard-picker-link" onClick={() => void toggleUri(() => readSecret('uri'))}>
+              {uri ? <EyeOff size={11.5} /> : <Eye size={11.5} />}
+              <span>{uri ? l('Скрыть otpauth URI', 'Hide otpauth URI') : l('Показать otpauth URI', 'Show otpauth URI')}</span>
             </button>
-            {uriVisible && uri && (
+            {uri && (
               <div className="guard-uri-box">
                 <code className="mono">{uri}</code>
                 <button

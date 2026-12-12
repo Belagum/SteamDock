@@ -52,6 +52,7 @@ import { GuardCodePrompt } from './components/GuardCodePrompt';
 import { GuardView } from './components/guard/GuardView';
 import type { GuardPinTarget } from './components/guard/GuardSidebar';
 import { useGuardClock } from './components/guard/useGuardClock';
+import { useNextBanExpiry } from './components/sharedClock';
 import { ModeRail } from './components/ModeRail';
 import { PcAccountRow } from './components/PcAccountRow';
 import { getUnlinkedAccounts } from './components/guard/unlinkedAccounts';
@@ -60,7 +61,7 @@ import { UpdateDialog, useUpdates } from './components/UpdateDialog';
 import { SteamPathPopover } from './components/SteamPathPopover';
 import { TitleBar } from './components/TitleBar';
 import { Tooltip } from './components/Tooltip';
-import { I18nProvider, pluralAccounts, pluralConfirmations, pluralGuards } from './i18n';
+import { guardCodeCopiedMessage, I18nProvider, pluralAccounts, pluralConfirmations, pluralGuards } from './i18n';
 import { beginLatestRequest } from './latest-request';
 
 type FilterKind = 'all' | 'token' | 'password';
@@ -83,11 +84,6 @@ const handleSpotlightMove = (e: React.MouseEvent<HTMLElement>) => {
   const rect = e.currentTarget.getBoundingClientRect();
   e.currentTarget.style.setProperty('--mx', `${e.clientX - rect.left}px`);
   e.currentTarget.style.setProperty('--my', `${e.clientY - rect.top}px`);
-};
-
-const hasPcFlag = (acc: PcSteamAccountView): boolean => {
-  if (!acc.lastCheck) return false;
-  return hasActiveBanOrCooldown(acc.lastCheck);
 };
 
 export const App = () => {
@@ -115,7 +111,7 @@ export const App = () => {
   const [confirmDeleteVault, setConfirmDeleteVault] = useState<SteamAccountView | null>(null);
   const [scanningPc, setScanningPc] = useState(false);
 
-  const guardClock = useGuardClock(guardEntries.length);
+  const guardClock = useGuardClock(guardEntries);
 
   const [settings, setSettings] = useState<AppSettings>(() => ({
     steamPath: null,
@@ -157,7 +153,6 @@ export const App = () => {
   const [loggingInId, setLoggingInId] = useState<string | null>(null);
   const [loginStep, setLoginStep] = useState<LoginStep | null>(null);
   const [checkingIds, setCheckingIds] = useState<ReadonlySet<string>>(() => new Set());
-  const [checkingPhases, setCheckingPhases] = useState<Record<string, string>>({});
   const [bulkCheck, setBulkCheck] = useState<{
     scope: AppMode;
     completed: number;
@@ -407,18 +402,6 @@ export const App = () => {
         else next.delete(evt.accountId);
         return next;
       });
-      setCheckingPhases((prev) => {
-        if (evt.state === 'checking') {
-          if (evt.phase && prev[evt.accountId] !== evt.phase) {
-            return { ...prev, [evt.accountId]: evt.phase };
-          }
-          return prev;
-        }
-        if (!(evt.accountId in prev)) return prev;
-        const next = { ...prev };
-        delete next[evt.accountId];
-        return next;
-      });
       if (evt.bulk) {
         setBulkCheck({ scope: evt.scope, completed: evt.completed, total: evt.total });
       }
@@ -476,13 +459,26 @@ export const App = () => {
     };
   }, [applyGuardRefreshResult, refreshAll]);
 
+  const banExpiries = useMemo(() => {
+    const now = Date.now();
+    const expiries = new Set<number>();
+    for (const { lastCheck } of [...accounts, ...pcAccounts]) {
+      const cooldown = lastCheck?.cooldown;
+      if (lastCheck?.status === 'ok' && cooldown && !cooldown.isCalibration &&
+          cooldown.expiresAt > now && !lastCheck.accountLocked && !isCs2Banned(lastCheck)) {
+        expiries.add(cooldown.expiresAt);
+      }
+    }
+    return [...expiries].sort((a, b) => a - b);
+  }, [accounts, pcAccounts]);
+  const nextBanExpiry = useNextBanExpiry(banExpiries);
   const vaultBannedCount = useMemo(
     () => accounts.filter((a) => hasActiveBanOrCooldown(a.lastCheck)).length,
-    [accounts],
+    [accounts, nextBanExpiry],
   );
   const pcBannedCount = useMemo(
-    () => pcAccounts.filter((p) => hasPcFlag(p)).length,
-    [pcAccounts],
+    () => pcAccounts.filter((p) => hasActiveBanOrCooldown(p.lastCheck)).length,
+    [pcAccounts, nextBanExpiry],
   );
   const vaultInvalidCount = useMemo(
     () => accounts.filter((a) => isInvalidCheck(a.lastCheck)).length,
@@ -676,12 +672,12 @@ export const App = () => {
         matchesCs2FriendCode(a.steamId, search)
       );
     }));
-  }, [accounts, search, filterKind, onlyBanned, onlyInvalid]);
+  }, [accounts, search, filterKind, onlyBanned, onlyInvalid, onlyBanned ? nextBanExpiry : undefined]);
 
   const filteredPc = useMemo(() => {
     const q = search.trim().toLowerCase();
     return sortByPinnedOrder(pcAccounts.filter((p) => {
-      if (onlyBanned && !hasPcFlag(p)) return false;
+      if (onlyBanned && !hasActiveBanOrCooldown(p.lastCheck)) return false;
       if (onlyInvalid && !isInvalidCheck(p.lastCheck)) return false;
       if (!q) return true;
       return (
@@ -692,7 +688,7 @@ export const App = () => {
         matchesCs2FriendCode(p.steamId, search)
       );
     }));
-  }, [pcAccounts, search, onlyBanned, onlyInvalid]);
+  }, [pcAccounts, search, onlyBanned, onlyInvalid, onlyBanned ? nextBanExpiry : undefined]);
 
   const displayedIds = useMemo(() =>
     mode === 'vault' ? filteredVault.map((row) => row.id) :
@@ -1036,7 +1032,6 @@ export const App = () => {
     } finally {
       setBulkCheck(null);
       setCheckingIds(new Set());
-      setCheckingPhases({});
     }
   };
 
@@ -1142,13 +1137,17 @@ export const App = () => {
   };
 
   const handleCopyGuardCode = async (account: SteamAccountView) => {
-    const info = await window.steamDock.accounts.guardCode(account.id);
-    if (!info) {
-      showToast('err', l('Не удалось получить код Guard', 'Could not get Steam Guard code'));
-      return;
+    try {
+      const info = await window.steamDock.accounts.guardCode(account.id);
+      if (info && Date.now() < info.expiresAt) {
+        await window.steamDock.copyText(info.code);
+        showToast('ok', guardCodeCopiedMessage(lang));
+        return;
+      }
+    } catch {
+      // Report both clipboard errors and failures to obtain a fresh code.
     }
-    void window.steamDock.copyText(info.code);
-    showToast('ok', l(`Код Guard скопирован: ${info.code}`, `Copied Guard code: ${info.code}`));
+    showToast('err', l('Не удалось получить код Guard', 'Could not get Steam Guard code'));
   };
 
   const handleUpdateSettings = async (patch: Partial<AppSettings>) => {
@@ -1566,7 +1565,7 @@ export const App = () => {
                         isDeleting={deletingIds.has(acc.id)}
                         isChecking={checkingIds.has(acc.id)}
                         guardCode={guardClock.codes[acc.id] ?? null}
-                        guardRemainingSeconds={guardClock.remainingSeconds}
+                        guardTimeOffsetSec={guardClock.timeOffsetSec}
                         getCurrentGuardCode={() => guardClock.getCurrentCode(acc.id)}
                         pendingConfirmations={guardPendingById[acc.id] ?? 0}
                         loginStep={loggingInId === acc.id ? loginStep : null}
@@ -1756,7 +1755,6 @@ export const App = () => {
                       isSelected={idx === selectedIndex}
                       isDeleting={deletingIds.has(acc.steamId)}
                       isChecking={checkingIds.has(acc.steamId)}
-                      checkPhase={checkingPhases[acc.steamId]}
                       showCancelCheck={!bulkCheck}
                       loginStep={loggingInId === acc.steamId ? loginStep : null}
                       anyBusy={loggingInId !== null}

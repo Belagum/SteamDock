@@ -23,6 +23,7 @@ export const getUnlinkedAccounts = (
   pcAccounts: PcSteamAccountView[],
 ): UnlinkedGuardAccount[] => {
   const out: UnlinkedGuardAccount[] = [];
+  const accountIds = new Set(accounts.map((account) => account.id));
   const coveredSids = new Set(accounts.flatMap((a) => a.steamId ? [a.steamId] : []));
   const guardLoginsWithoutSteamId = new Set<string>();
   const pcByLogin = new Map<string, PcSteamAccountView | null>();
@@ -63,7 +64,7 @@ export const getUnlinkedAccounts = (
 
   for (const pc of pcAccounts) {
     if (
-      (pc.vaultAccountId && accounts.some((a) => a.id === pc.vaultAccountId)) ||
+      (pc.vaultAccountId && accountIds.has(pc.vaultAccountId)) ||
       coveredSids.has(pc.steamId) ||
       guardLoginsWithoutSteamId.has(normalizeLogin(pc.login))
     ) {

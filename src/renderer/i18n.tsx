@@ -31,6 +31,9 @@ export const I18nProvider = ({
 
 export const useI18n = () => useContext(I18nContext);
 
+export const guardCodeCopiedMessage = (lang: AppLanguage): string =>
+  lang === 'ru' ? 'Код Guard скопирован' : 'Guard code copied';
+
 export const pluralAccounts = (count: number, lang: AppLanguage): string => {
   if (lang === 'en') {
     return count === 1 ? '1 account' : `${count} accounts`;

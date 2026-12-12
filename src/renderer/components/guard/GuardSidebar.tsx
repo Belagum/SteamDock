@@ -17,6 +17,7 @@ import { useI18n } from '../../i18n';
 import { AccountPinBadge } from '../AccountPinBadge';
 import { isContextMenuShortcut } from '../ContextMenu';
 import { guardAvatarStyleFor, guardInitialsFor } from './guardAvatar';
+import { useGuardRemainingSeconds } from './useGuardRemainingSeconds';
 import type { UnlinkedGuardAccount } from './unlinkedAccounts';
 
 export type GuardSelection =
@@ -32,7 +33,7 @@ interface GuardSidebarProps {
   selection: GuardSelection;
   onSelect: (next: GuardSelection) => void;
   codes: Record<string, string>;
-  remainingSeconds: number;
+  timeOffsetSec: number;
   pendingCounts: Record<string, number>;
   totalPendingCount: number;
   refreshingIds: ReadonlySet<string>;
@@ -43,11 +44,12 @@ interface GuardSidebarProps {
   onPinMenu: (target: GuardPinTarget, x: number, y: number) => void;
 }
 
-const MiniRing = ({ remaining }: { remaining: number }) => {
+const MiniRing = ({ offset }: { offset: number }) => {
+  const remaining = useGuardRemainingSeconds(offset);
   const r = 5.5;
   const c = 2 * Math.PI * r;
   const progress = Math.max(0, Math.min(1, remaining / 30));
-  const offset = c * (1 - progress);
+  const dashOffset = c * (1 - progress);
   const low = remaining <= 6;
   return (
     <svg className={`guard-mini-ring ${low ? 'low' : ''}`} width="14" height="14" viewBox="0 0 14 14" aria-hidden="true">
@@ -61,7 +63,7 @@ const MiniRing = ({ remaining }: { remaining: number }) => {
         strokeWidth="1.6"
         strokeLinecap="round"
         strokeDasharray={c}
-        strokeDashoffset={offset}
+        strokeDashoffset={dashOffset}
         transform="rotate(-90 7 7)"
       />
     </svg>
@@ -74,7 +76,7 @@ export const GuardSidebar = ({
   selection,
   onSelect,
   codes,
-  remainingSeconds,
+  timeOffsetSec,
   pendingCounts,
   totalPendingCount,
   refreshingIds,
@@ -271,7 +273,7 @@ export const GuardSidebar = ({
                       ) : (
                         <>
                           <span key={code} className="guard-item-code-text">{code}</span>
-                          <MiniRing remaining={remainingSeconds} />
+                          <MiniRing offset={timeOffsetSec} />
                         </>
                       )}
                     </button>

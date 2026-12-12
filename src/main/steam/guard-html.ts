@@ -212,8 +212,6 @@ const textContent = (element: HtmlElement): string => {
     .filter(Boolean).join('\n');
 };
 
-export const stripHtmlToText = (html: string): string => textContent(parseHtml(html).root);
-
 const isItem = (el: HtmlElement) => el.classes.has('trade_item') || el.classes.has('econ_item');
 const attr = (el: HtmlElement | undefined, name: string) => el?.attrs.get(name)?.trim() || null;
 const firstImage = (el: HtmlElement | undefined) => el

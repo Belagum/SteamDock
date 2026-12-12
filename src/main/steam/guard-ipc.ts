@@ -6,6 +6,7 @@ import type {
   GuardMafileExportResult,
   GuardRefreshProgressEvent,
   MafileImportRequestItem,
+  MafileSource,
   PickedMafileItem,
 } from '@shared/types';
 import { type BrowserWindow, dialog } from 'electron';
@@ -65,9 +66,30 @@ import {
   previewGuardInput,
   syncSteamTimeOffset,
 } from './mafile';
+import { MAX_MAFILE_BYTES, resolveMafileItems, stagedMafiles, stagedMafileUnavailable } from './staged-mafiles';
 
-const MAX_MAFILE_BYTES = 512 * 1024;
 const BULK_REFRESH_PAUSE_MS = 350;
+
+const readMafile = async (path: string): Promise<string> => {
+  const stat = await fs.stat(path);
+  if (!stat.isFile()) throw new Error(m('Ожидался обычный файл', 'Expected a regular file'));
+  const tooLarge = () => new Error(m('Файл слишком большой (> 512 КБ)', 'File is too large (> 512 KB)'));
+  if (stat.size > MAX_MAFILE_BYTES) throw tooLarge();
+  const file = await fs.open(path, 'r');
+  try {
+    const buffer = Buffer.alloc(MAX_MAFILE_BYTES + 1);
+    let length = 0;
+    while (length < buffer.length) {
+      const { bytesRead } = await file.read(buffer, length, buffer.length - length);
+      if (!bytesRead) break;
+      length += bytesRead;
+    }
+    if (length > MAX_MAFILE_BYTES) throw tooLarge();
+    return buffer.toString('utf8', 0, length);
+  } finally {
+    await file.close();
+  }
+};
 
 export interface GuardIpcContext {
   getWindow: () => BrowserWindow | null;
@@ -239,13 +261,27 @@ export const registerGuardIpc = (ctx: GuardIpcContext): void => {
 
   handle('guard:sync-time', () => syncSteamTimeOffset(true));
 
-  handle('guard:preview', (_e, raw: string) => previewGuardInput(String(raw ?? '')));
+  handle('guard:preview', (_e, input: string | MafileSource) => {
+    if (input && typeof input === 'object' && typeof input.stagedId === 'string') {
+      const preview = stagedMafiles.preview(input.stagedId);
+      if (!preview) throw new Error(stagedMafileUnavailable());
+      return preview;
+    }
+    return previewGuardInput(typeof input === 'string' ? input : input?.content ?? '');
+  });
+
+  handle('guard:discard-files', (_e, ids: string[]) => {
+    if (!Array.isArray(ids)) return;
+    for (const id of ids) if (typeof id === 'string') stagedMafiles.discard(id);
+  });
 
   handle(
     'guard:pick-files',
-    async (_e, opts?: { multi?: boolean }): Promise<{ canceled: boolean; files: PickedMafileItem[]; errors: string[] }> => {
+    async (_e, opts?: { multi?: boolean; scope?: number }): Promise<{ canceled: boolean; files: PickedMafileItem[]; errors: string[] }> => {
       const win = ctx.getWindow();
       if (!win) return { canceled: true, files: [], errors: [] };
+      const generation = stagedMafiles.generation;
+      const scope = Number.isSafeInteger(opts?.scope) ? opts?.scope : undefined;
       const res = await dialog.showOpenDialog(win, {
         title: opts?.multi
           ? m('Выберите файлы .maFile', 'Select .maFile files')
@@ -263,19 +299,16 @@ export const registerGuardIpc = (ctx: GuardIpcContext): void => {
       const files: PickedMafileItem[] = [];
       const errors: string[] = [];
       for (const filePath of res.filePaths) {
+        if (generation !== stagedMafiles.generation) return { canceled: true, files: [], errors: [] };
         const name = basename(filePath);
         try {
-          const stat = await fs.stat(filePath);
-          if (stat.size > MAX_MAFILE_BYTES) {
-            errors.push(
-              m(`${name}: файл слишком большой (> 512 КБ)`, `${name}: file too large (> 512 KB)`),
-            );
-            continue;
-          }
-          const content = await fs.readFile(filePath, 'utf8');
-          files.push({ name, content, preview: previewGuardInput(content) });
+          const content = await readMafile(filePath);
+          if (generation !== stagedMafiles.generation) return { canceled: true, files: [], errors: [] };
+          files.push(stagedMafiles.stage(name, content, scope));
         } catch (err) {
-          errors.push(`${name}: ${err instanceof Error ? err.message : String(err)}`);
+          const message = err instanceof Error && !('code' in err)
+            ? err.message : m('Не удалось прочитать файл', 'Could not read the file');
+          errors.push(`${name}: ${message}`);
         }
       }
       return { canceled: false, files, errors };
@@ -283,8 +316,14 @@ export const registerGuardIpc = (ctx: GuardIpcContext): void => {
   );
 
   handle('guard:import', async (_e, items: MafileImportRequestItem[]) => {
-    const safeItems = Array.isArray(items) ? items : [];
-    const result = await importMafiles(safeItems);
+    const batch = resolveMafileItems(Array.isArray(items) ? items : []);
+    let committed = false;
+    const result = await importMafiles(batch.items).then((result) => {
+      committed = result.entryIds.length > 0;
+      return result;
+    }).finally(() => batch.finish(committed));
+    result.skipped += batch.errors.length;
+    result.errors.unshift(...batch.errors);
     for (const id of result.entryIds) {
       clearVolatileMobileToken(id);
       invalidateGuardSession(id);

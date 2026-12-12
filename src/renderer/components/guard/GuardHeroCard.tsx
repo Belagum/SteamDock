@@ -15,11 +15,11 @@ import { useI18n } from '../../i18n';
 import { Cs2FriendCodeButton } from '../Cs2FriendCodeButton';
 import { Tooltip } from '../Tooltip';
 import { guardAvatarStyleFor, guardInitialsFor } from './guardAvatar';
+import { useGuardRemainingSeconds } from './useGuardRemainingSeconds';
 
 interface GuardHeroCardProps {
   entry: GuardEntryView;
   code: string | null;
-  remainingSeconds: number;
   timeOffsetSec: number;
   timeSyncedAt: number | null;
   syncingTime: boolean;
@@ -34,31 +34,13 @@ interface GuardHeroCardProps {
   launchDisabled?: boolean;
 }
 
-export const GuardHeroCard = ({
-  entry,
-  code,
-  remainingSeconds,
-  timeOffsetSec,
-  timeSyncedAt,
-  syncingTime,
-  onSyncTime,
-  onCopyCode,
-  onCopyCs2Code,
-  onOpenQr,
-  onOpenConnectSession,
-  onOpenPromote,
-  onOpenFinalize,
-  onLaunchSteam,
-  launchDisabled,
-}: GuardHeroCardProps) => {
+const GuardTotpCard = ({
+  code, timeOffsetSec, timeSyncedAt, syncingTime, onSyncTime, onCopyCode, onOpenQr,
+}: Pick<GuardHeroCardProps, 'code' | 'timeOffsetSec' | 'timeSyncedAt' | 'syncingTime' |
+  'onSyncTime' | 'onCopyCode' | 'onOpenQr'>) => {
   const { l } = useI18n();
   const [copied, setCopied] = useState(false);
-  const steamId = entry.steamId ?? entry.pcSteamId;
-  const cs2FriendCode = useMemo(() => encodeCs2FriendCode(steamId), [steamId]);
-
-  const avatarStyle = guardAvatarStyleFor(entry.login || entry.label);
-  const initials = guardInitialsFor(entry.label, entry.login);
-
+  const remainingSeconds = useGuardRemainingSeconds(timeOffsetSec);
   const radius = 11;
   const circumference = 2 * Math.PI * radius;
   const pct = Math.max(0, Math.min(1, remainingSeconds / 30));
@@ -78,6 +60,137 @@ export const GuardHeroCard = ({
       : timeOffsetSec === 0
         ? '±0s'
         : `${timeOffsetSec > 0 ? '+' : ''}${timeOffsetSec}s`;
+
+  return (
+    <div className={`guard-totp-stage ${low ? 'is-low' : ''} ${copied ? 'is-copied' : ''}`}>
+      <button
+        type="button"
+        className="guard-totp-copy-area"
+        onClick={handleCopy}
+        disabled={!code}
+        aria-label={l('Скопировать код Steam Guard', 'Copy Steam Guard code')}
+      >
+        <span key={code ?? 'empty'} className="guard-totp-digits">
+          {(code ?? '-----').split('').map((ch, idx) => (
+            <span key={idx} className="guard-totp-char">{ch}</span>
+          ))}
+        </span>
+        <span className={`guard-totp-hint ${copied ? 'ok' : ''}`}>
+          {copied ? (
+            <>
+              <Check size={13} />
+              <span>{l('Скопировано', 'Copied')}</span>
+            </>
+          ) : (
+            <>
+              <Copy size={12.5} />
+              <span>{l('Копировать', 'Copy')}</span>
+            </>
+          )}
+        </span>
+      </button>
+
+      <div className="guard-totp-right">
+        <div className={`guard-timer-gauge ${low ? 'low' : ''}`}>
+          <svg width="28" height="28" viewBox="0 0 28 28" aria-hidden="true">
+            <circle cx="14" cy="14" r={radius} fill="none" stroke="rgba(255,255,255,0.09)" strokeWidth="2.2" />
+            <circle
+              cx="14"
+              cy="14"
+              r={radius}
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2.2"
+              strokeLinecap="round"
+              strokeDasharray={circumference}
+              strokeDashoffset={dashOffset}
+              transform="rotate(-90 14 14)"
+            />
+          </svg>
+          <span className="guard-timer-num">{code ? remainingSeconds : '—'}</span>
+        </div>
+
+        <Tooltip
+          title={l('Синхронизация времени Steam', 'Steam server time sync')}
+          description={
+            timeSyncedAt
+              ? l(
+                  `Сдвиг: ${formattedOffset}. Нажмите, чтобы синхронизировать снова (QueryTime).`,
+                  `Offset: ${formattedOffset}. Click to re-sync via QueryTime.`,
+                )
+              : l(
+                  'Используются системные часы. Нажмите для синхронизации с серверами Steam.',
+                  'Using system clock. Click to sync with Steam servers.',
+                )
+          }
+          placement="bottom"
+          align="right"
+        >
+          <button
+            type="button"
+            className={`guard-sync-chip ${Math.abs(timeOffsetSec) >= 5 ? 'skew' : ''}`}
+            onClick={onSyncTime}
+            disabled={syncingTime}
+          >
+            {syncingTime ? (
+              <RefreshCw size={11.5} className="spin" />
+            ) : (
+              <Clock size={11.5} />
+            )}
+            <span className="mono">{formattedOffset}</span>
+          </button>
+        </Tooltip>
+
+        <Tooltip
+          title={l('Подтвердить QR-вход', 'Approve QR sign-in')}
+          description={l(
+            'Вставьте ссылку s.team/q/... или скриншот QR-кода (Ctrl+V).',
+            'Paste an s.team/q/... link or QR screenshot (Ctrl+V).',
+          )}
+          placement="bottom"
+          align="right"
+        >
+          <button
+            type="button"
+            className="btn btn-secondary guard-btn-sm guard-qr-trigger"
+            onClick={onOpenQr}
+          >
+            <QrCode size={13.5} />
+            <span>{l('QR-вход', 'QR login')}</span>
+          </button>
+        </Tooltip>
+      </div>
+
+      <span
+        className={`guard-totp-progress ${low ? 'low' : ''}`}
+        style={{ width: `${Math.round(pct * 100)}%` }}
+      />
+    </div>
+  );
+};
+
+export const GuardHeroCard = ({
+  entry,
+  code,
+  timeOffsetSec,
+  timeSyncedAt,
+  syncingTime,
+  onSyncTime,
+  onCopyCode,
+  onCopyCs2Code,
+  onOpenQr,
+  onOpenConnectSession,
+  onOpenPromote,
+  onOpenFinalize,
+  onLaunchSteam,
+  launchDisabled,
+}: GuardHeroCardProps) => {
+  const { l } = useI18n();
+  const steamId = entry.steamId ?? entry.pcSteamId;
+  const cs2FriendCode = useMemo(() => encodeCs2FriendCode(steamId), [steamId]);
+
+  const avatarStyle = guardAvatarStyleFor(entry.login || entry.label);
+  const initials = guardInitialsFor(entry.label, entry.login);
 
   const caps = entry.capabilities;
 
@@ -194,110 +307,15 @@ export const GuardHeroCard = ({
         </div>
       )}
 
-      <div className={`guard-totp-stage ${low ? 'is-low' : ''} ${copied ? 'is-copied' : ''}`}>
-        <button
-          type="button"
-          className="guard-totp-copy-area"
-          onClick={handleCopy}
-          disabled={!code}
-          aria-label={l('Скопировать код Steam Guard', 'Copy Steam Guard code')}
-        >
-          <span key={code ?? 'empty'} className="guard-totp-digits">
-            {(code ?? '-----').split('').map((ch, idx) => (
-              <span key={idx} className="guard-totp-char">{ch}</span>
-            ))}
-          </span>
-          <span className={`guard-totp-hint ${copied ? 'ok' : ''}`}>
-            {copied ? (
-              <>
-                <Check size={13} />
-                <span>{l('Скопировано', 'Copied')}</span>
-              </>
-            ) : (
-              <>
-                <Copy size={12.5} />
-                <span>{l('Копировать', 'Copy')}</span>
-              </>
-            )}
-          </span>
-        </button>
-
-        <div className="guard-totp-right">
-          <div className={`guard-timer-gauge ${low ? 'low' : ''}`}>
-            <svg width="28" height="28" viewBox="0 0 28 28" aria-hidden="true">
-              <circle cx="14" cy="14" r={radius} fill="none" stroke="rgba(255,255,255,0.09)" strokeWidth="2.2" />
-              <circle
-                cx="14"
-                cy="14"
-                r={radius}
-                fill="none"
-                stroke="currentColor"
-                strokeWidth="2.2"
-                strokeLinecap="round"
-                strokeDasharray={circumference}
-                strokeDashoffset={dashOffset}
-                transform="rotate(-90 14 14)"
-              />
-            </svg>
-            <span className="guard-timer-num">{code ? remainingSeconds : '—'}</span>
-          </div>
-
-          <Tooltip
-            title={l('Синхронизация времени Steam', 'Steam server time sync')}
-            description={
-              timeSyncedAt
-                ? l(
-                    `Сдвиг: ${formattedOffset}. Нажмите, чтобы синхронизировать снова (QueryTime).`,
-                    `Offset: ${formattedOffset}. Click to re-sync via QueryTime.`,
-                  )
-                : l(
-                    'Используются системные часы. Нажмите для синхронизации с серверами Steam.',
-                    'Using system clock. Click to sync with Steam servers.',
-                  )
-            }
-            placement="bottom"
-            align="right"
-          >
-            <button
-              type="button"
-              className={`guard-sync-chip ${Math.abs(timeOffsetSec) >= 5 ? 'skew' : ''}`}
-              onClick={onSyncTime}
-              disabled={syncingTime}
-            >
-              {syncingTime ? (
-                <RefreshCw size={11.5} className="spin" />
-              ) : (
-                <Clock size={11.5} />
-              )}
-              <span className="mono">{formattedOffset}</span>
-            </button>
-          </Tooltip>
-
-          <Tooltip
-            title={l('Подтвердить QR-вход', 'Approve QR sign-in')}
-            description={l(
-              'Вставьте ссылку s.team/q/... или скриншот QR-кода (Ctrl+V).',
-              'Paste an s.team/q/... link or QR screenshot (Ctrl+V).',
-            )}
-            placement="bottom"
-            align="right"
-          >
-            <button
-              type="button"
-              className="btn btn-secondary guard-btn-sm guard-qr-trigger"
-              onClick={onOpenQr}
-            >
-              <QrCode size={13.5} />
-              <span>{l('QR-вход', 'QR login')}</span>
-            </button>
-          </Tooltip>
-        </div>
-
-        <span
-          className={`guard-totp-progress ${low ? 'low' : ''}`}
-          style={{ width: `${Math.round(pct * 100)}%` }}
-        />
-      </div>
+      <GuardTotpCard
+        code={code}
+        timeOffsetSec={timeOffsetSec}
+        timeSyncedAt={timeSyncedAt}
+        syncingTime={syncingTime}
+        onSyncTime={onSyncTime}
+        onCopyCode={onCopyCode}
+        onOpenQr={onOpenQr}
+      />
     </div>
   );
 };

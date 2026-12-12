@@ -1,13 +1,15 @@
-import type { GuardCapabilities, GuardPreviewInfo } from '@shared/types';
+import type { GuardCapabilities, GuardPreviewInfo, PickedMafileItem } from '@shared/types';
 import { AlertTriangle, Check, FileKey2, FolderOpen, X } from 'lucide-react';
 import { useState } from 'react';
 import { useI18n } from '../i18n';
 
 interface MafilePickerFieldProps {
   value: string;
+  stagedId?: string;
   fileName: string | null;
   preview: GuardPreviewInfo | null;
-  onChange: (next: string, fileName: string | null, preview?: GuardPreviewInfo) => void;
+  pickFile: () => ReturnType<Window['steamDock']['guard']['pickFiles']>;
+  onChange: (next: string | PickedMafileItem, fileName: string | null) => void;
   existingCapabilities?: GuardCapabilities | null;
   clearExisting?: boolean;
   onClearExisting?: (clear: boolean) => void;
@@ -22,8 +24,10 @@ const MAX_DROP_BYTES = 512 * 1024;
 
 export const MafilePickerField = ({
   value,
+  stagedId,
   fileName,
   preview,
+  pickFile,
   onChange,
   existingCapabilities = null,
   clearExisting = false,
@@ -38,11 +42,11 @@ export const MafilePickerField = ({
   const [dragging, setDragging] = useState(false);
   const [dropError, setDropError] = useState<string | null>(null);
 
-  const pickFile = async () => {
+  const handlePick = async () => {
     if (disabled) return;
     setDropError(null);
     try {
-      const res = await window.steamDock.guard.pickFiles({ multi: false });
+      const res = await pickFile();
       if (res.canceled) return;
       if (res.errors.length > 0 && res.files.length === 0) {
         setDropError(res.errors[0]!);
@@ -51,7 +55,7 @@ export const MafilePickerField = ({
       const first = res.files[0];
       if (!first) return;
       onClearExisting?.(false);
-      onChange(first.content, first.name, first.preview);
+      onChange(first, first.name);
     } catch (err) {
       setDropError(err instanceof Error ? err.message : String(err));
     }
@@ -89,7 +93,8 @@ export const MafilePickerField = ({
         preview.accountName.toLowerCase() !== cleanExpectedLogin,
     );
 
-  const hasExisting = Boolean(existingCapabilities && !clearExisting && !value.trim());
+  const hasInput = Boolean(stagedId || value.trim());
+  const hasExisting = Boolean(existingCapabilities && !clearExisting && !hasInput);
 
   return (
     <div className="field">
@@ -98,7 +103,7 @@ export const MafilePickerField = ({
           <span>{l('Steam Guard / .maFile (необязательно)', 'Steam Guard / .maFile (optional)')}</span>
         </label>
         <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-          {value.trim() && (
+          {hasInput && (
             <button
               type="button"
               className="btn-ghost guard-picker-link"
@@ -130,7 +135,7 @@ export const MafilePickerField = ({
               {l('Вернуть Guard', 'Keep Guard')}
             </button>
           )}
-          <button type="button" className="btn-ghost guard-picker-link" onClick={() => void pickFile()} disabled={disabled}>
+          <button type="button" className="btn-ghost guard-picker-link" onClick={() => void handlePick()} disabled={disabled}>
             <FolderOpen size={11.5} />
             <span>{l('Выбрать файл', 'Choose file')}</span>
           </button>
@@ -250,7 +255,7 @@ export const MafilePickerField = ({
         </div>
       )}
 
-      {preview && !preview.valid && value.trim() && (
+      {preview && !preview.valid && hasInput && (
         <span className="guard-picker-warn danger">
           {l(
             'Не удалось распознать maFile JSON, otpauth:// или shared_secret',

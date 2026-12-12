@@ -118,3 +118,20 @@ test('unlinked PC rows stay visible when matching logins have distinct or ambigu
   assert.deepEqual(visiblePcIds([knownVault], [], [pc, { ...otherPc, vaultAccountId: 'deleted' }]), [otherPc.steamId]);
   assert.deepEqual(visiblePcIds([knownVault], [], [pc, { ...otherPc, vaultAccountId: vault.id }]), []);
 });
+
+test('unlinked rows preserve order and duplicates while hiding PC links to any existing Vault ID', () => {
+  const protectedVault = { ...vault, id: 'guarded', login: 'guarded', hasGuard: true };
+  const linkedToVault = { ...pc, login: 'other', vaultAccountId: vault.id };
+  const linkedToGuard = { ...pc, login: 'guarded', vaultAccountId: protectedVault.id };
+  const danglingLink = { ...pc, login: 'orphan', vaultAccountId: 'deleted' };
+  const duplicate = { ...danglingLink, personaName: 'Duplicate PC projection' };
+  const unlinkedPc = { ...pc, login: 'unlinked', steamId: '76561197960287930' };
+  const rows = getUnlinkedAccounts(
+    [vault, { ...vault, label: 'Duplicate Vault projection' }, protectedVault],
+    [],
+    [linkedToVault, linkedToGuard, danglingLink, duplicate, unlinkedPc],
+  );
+  assert.deepEqual(rows.map((row) => row.vaultAccount ?? row.pcAccount), [
+    vault, { ...vault, label: 'Duplicate Vault projection' }, danglingLink, duplicate, unlinkedPc,
+  ]);
+});

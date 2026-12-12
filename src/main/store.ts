@@ -48,7 +48,7 @@ import {
   parseGuardInput,
 } from './steam/mafile';
 import { normalizeSteamDir, samePath } from './steam/paths';
-import { inspectSteamJwt, looksLikeSteamJwt, parseSteamTokenInput } from './steam/token';
+import { inspectSteamJwt, parseSteamTokenInput } from './steam/token';
 
 interface PersistedData {
   version: 1;
@@ -806,9 +806,8 @@ export const upsertAccount = withVaultWrite(
       steamId = parsedFromLogin.steamId;
       rawLogin = parsedFromLogin.login ?? '';
     } else if (rawSecret) {
-      authKind = looksLikeSteamJwt(rawSecret) ? 'token' : 'password';
-      steamId =
-        authKind === 'password' && existing?.authKind === 'password' ? existing.steamId : null;
+      authKind = 'password';
+      steamId = existing?.authKind === 'password' ? existing.steamId : null;
     }
 
     const clearingGuardSteamId = input.clearGuard && existing?.authKind === 'password' &&
@@ -986,7 +985,7 @@ const stripMafileExt = (filename: string): string =>
   basename(filename).replace(/\.(mafile|json)$/i, '').trim();
 
 export const bulkImportAccounts = withVaultWrite(
-  async (text: string, opts?: BulkImportOptions): Promise<BulkImportResult> => {
+  async (text: string, opts?: BulkImportOptions<{ content: string }>): Promise<BulkImportResult> => {
     const lines = text.split(/\r?\n/);
 
     let added = 0;
@@ -1243,7 +1242,7 @@ export const bulkImportAccounts = withVaultWrite(
 );
 
 export const importMafiles = withVaultWrite(
-  async (items: MafileImportRequestItem[]): Promise<MafileImportResult> => {
+  async (items: MafileImportRequestItem<{ content: string }>[]): Promise<MafileImportResult> => {
     const data = await loadData();
     const nextAccounts = [...data.accounts];
     const nextGuards = [...(data.guards ?? [])];

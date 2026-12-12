@@ -23,6 +23,7 @@
     "src/renderer/components/guard/qrDecode.ts",
     "src/renderer/components/guard/unlinkedAccounts.ts",
     "src/renderer/components/mafileInput.ts",
+    "src/renderer/components/sharedClock.ts",
     "src/renderer/latest-request.ts",
     "src/renderer/account-list-state.ts",
     "tests/**/*"

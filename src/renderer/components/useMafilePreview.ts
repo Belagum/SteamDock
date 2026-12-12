@@ -23,5 +23,5 @@ export const useMafilePreview = (raw: string, onError: (message: string) => void
     };
   }, [trimmed, info, onError]);
 
-  return { info, setPreview };
+  return { info };
 };

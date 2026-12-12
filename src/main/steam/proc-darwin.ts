@@ -42,14 +42,3 @@ export const findDarwinPids = async (
   const procs = await listDarwinProcesses();
   return procs.filter((proc) => proc.pid !== process.pid && match(proc)).map((proc) => proc.pid);
 };
-
-const escapeRegExp = (value: string): string => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-
-/**
- * True when the command line carries `-workdir <dir>` as a standalone flag
- * pair. The directory is matched as a whole word, so a workdir with spaces
- * (`…/Application Support/…`) still matches exactly once, and a longer path
- * that merely starts with it does not match at all.
- */
-export const hasWorkdirFlag = (command: string, workdir: string): boolean =>
-  new RegExp(`(^|\\s)-workdir ${escapeRegExp(workdir)}($|\\s)`).test(command);

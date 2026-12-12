@@ -2,13 +2,13 @@ import type {
   GuardEntryView,
   MafileImportRequestItem,
   PcSteamAccountView,
-  PickedMafileItem,
   SteamAccountView,
 } from '@shared/types';
 import { Check, FileKey2, FolderOpen, Link2, Loader2, Upload, X } from 'lucide-react';
 import { type FormEvent, useCallback, useEffect, useState } from 'react';
 import { useI18n } from '../../i18n';
-import { identifyMafiles, mergeMafiles } from '../mafileInput';
+import { type MafileSelection, identifyMafiles, mafileSource, mergeMafiles } from '../mafileInput';
+import { useMafilePicker } from '../useMafilePicker';
 import { useMafilePreview } from '../useMafilePreview';
 
 interface GuardImportModalProps {
@@ -21,7 +21,7 @@ interface GuardImportModalProps {
   targetLogin?: string | null;
   targetSteamId?: string | null;
   initialTab?: 'files' | 'paste';
-  initialFiles?: PickedMafileItem[];
+  initialFiles?: MafileSelection[];
   onClose: () => void;
   onImported: (message: string, firstEntryId?: string) => void;
 }
@@ -44,6 +44,7 @@ export const GuardImportModal = ({
   const { l } = useI18n();
   const [tab, setTab] = useState<'files' | 'paste'>(initialTab);
   const [files, setFiles] = useState(() => mergeMafiles([], identifyMafiles(initialFiles)));
+  const picker = useMafilePicker();
   const [replaceExisting, setReplaceExisting] = useState(Boolean(targetId));
   const [pasteText, setPasteText] = useState('');
   const [pasteName, setPasteName] = useState('');
@@ -62,7 +63,7 @@ export const GuardImportModal = ({
   }, [busy, onClose]);
 
   const matchLabelFor = useCallback(
-    (file: PickedMafileItem): { text: string; tone: 'ok' | 'warn' | 'muted' } => {
+    (file: MafileSelection): { text: string; tone: 'ok' | 'warn' | 'muted' } => {
       if (!file.preview.valid) {
         return { text: l('Неверный формат', 'Invalid file'), tone: 'warn' };
       }
@@ -129,10 +130,11 @@ export const GuardImportModal = ({
     if (busy) return;
     setError(null);
     try {
-      const res = await window.steamDock.guard.pickFiles({ multi: !targetId });
+      const res = await picker.pick(!targetId);
       if (res.canceled) return;
       const incoming = identifyMafiles(res.files);
       if (incoming.length > 0) {
+        if (targetId && files[0]?.stagedId !== incoming[0]?.stagedId) picker.remove(files[0]?.stagedId);
         setFiles((prev) => targetId ? incoming.slice(0, 1) : mergeMafiles(prev, incoming));
       }
       if (res.errors.length > 0) setError(res.errors[0]!);
@@ -153,7 +155,7 @@ export const GuardImportModal = ({
         setError(l('Для привязки к аккаунту выберите один .maFile', 'Choose one .maFile to attach to this account'));
         return;
       }
-      const loaded: PickedMafileItem[] = [];
+      const loaded: MafileSelection[] = [];
       for (const f of dropped) {
         if (f.size > 512 * 1024) continue;
         const content = await f.text().catch(() => '');
@@ -162,6 +164,7 @@ export const GuardImportModal = ({
       }
       const incoming = identifyMafiles(loaded);
       if (incoming.length > 0) {
+        if (targetId) picker.clear();
         setFiles((prev) => targetId ? incoming.slice(0, 1) : mergeMafiles(prev, incoming));
       }
     } catch (err) {
@@ -185,7 +188,7 @@ export const GuardImportModal = ({
         }
         items = valid.map((f) => ({
           name: f.name,
-          content: f.content,
+          ...mafileSource(f),
           ...(targetId ? { targetAccountId: targetId } : {}),
           ...(targetLogin ? { targetLogin } : {}),
           ...(targetSteamId ? { targetSteamId } : {}),
@@ -381,7 +384,10 @@ export const GuardImportModal = ({
                         <button
                           type="button"
                           className="icon-btn"
-                          onClick={() => setFiles((prev) => prev.filter((x) => x.id !== f.id))}
+                          onClick={() => {
+                            picker.remove(f.stagedId);
+                            setFiles((prev) => prev.filter((x) => x.id !== f.id));
+                          }}
                           aria-label={l('Убрать файл', 'Remove file')}
                         >
                           <X size={13} />

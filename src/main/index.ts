@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { guardSlotEndMs } from '@shared/guard-time';
 import type {
   AccountCheckResult,
   AccountPinResult,
@@ -18,7 +19,7 @@ import type {
   SteamAccountInput,
   SteamStatus,
 } from '@shared/types';
-import { BrowserWindow, app, clipboard, dialog } from 'electron';
+import { BrowserWindow, app, clipboard, dialog, session } from 'electron';
 import { isPinRequest, resolvePinKey, steamIdFromPinKey } from './account-pins';
 import { createClipboardWriter } from './clipboard';
 import { m } from './i18n';
@@ -47,6 +48,7 @@ import {
 } from './steam/paths';
 import { checkPcSteamAccount } from './steam/pc-check';
 import { readAutoLoginUser } from './steam/registry';
+import { resolveMafileItems, stagedMafiles, stagedMafileUnavailable } from './steam/staged-mafiles';
 import {
   bulkImportAccounts,
   deleteAccount,
@@ -136,6 +138,8 @@ const createWindow = () => {
   mainWindow.webContents.on('will-navigate', (event) => event.preventDefault());
   mainWindow.webContents.on('will-frame-navigate', (event) => event.preventDefault());
   mainWindow.webContents.on('will-redirect', (event) => event.preventDefault());
+  mainWindow.webContents.on('did-start-loading', () => stagedMafiles.clear());
+  mainWindow.webContents.on('render-process-gone', () => stagedMafiles.clear());
   mainWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
 
   mainWindow.on('ready-to-show', () => {
@@ -150,6 +154,7 @@ const createWindow = () => {
   });
 
   mainWindow.on('closed', () => {
+    stagedMafiles.clear();
     for (const prompt of pendingGuardPrompts.values()) prompt.resolve(null);
     mainWindow = null;
   });
@@ -230,16 +235,39 @@ const registerIpc = () => {
 
   handle('accounts:list', () => listAccounts());
   handle('accounts:upsert', async (_e, input: SteamAccountInput) => {
-    const res = await upsertAccount(input);
-    if (res.ok) {
-      clearVolatileMobileToken(res.account.id);
-      invalidateGuardSession(res.account.id);
+    const { stagedId, ...account } = input;
+    const file = !account.clearGuard && typeof stagedId === 'string' ? stagedMafiles.acquire(stagedId) : undefined;
+    if (!account.clearGuard && stagedId !== undefined && !file) {
+      return { ok: false as const, error: stagedMafileUnavailable() };
     }
-    return res;
+    let committed = false;
+    try {
+      const res = await upsertAccount(file ? { ...account, guard: file.content } : account);
+      if (res.ok) {
+        committed = true;
+        clearVolatileMobileToken(res.account.id);
+        invalidateGuardSession(res.account.id);
+      }
+      return res;
+    } finally {
+      file?.finish(committed);
+    }
   });
-  handle('accounts:bulk-import', (_e, text: string, opts?: BulkImportOptions) =>
-    bulkImportAccounts(text, opts),
-  );
+  handle('accounts:bulk-import', async (_e, text: string, opts?: BulkImportOptions) => {
+    const batch = resolveMafileItems(Array.isArray(opts?.mafiles) ? opts.mafiles : []);
+    let committed = false;
+    try {
+      const result = await bulkImportAccounts(text, { ...opts, mafiles: batch.items });
+      committed = result.added + (result.linkedMafiles ?? 0) + (result.addedStandalone ?? 0) > 0;
+      return {
+        ...result,
+        skipped: result.skipped + batch.errors.length,
+        errors: [...batch.errors, ...result.errors].slice(0, 6),
+      };
+    } finally {
+      batch.finish(committed);
+    }
+  });
   handle('accounts:delete', (_e, id: string, opts?: { keepGuard?: boolean }) => withPcAccountChange(async () => {
     clearVolatileMobileToken(id);
     invalidateGuardSession(id);
@@ -269,10 +297,11 @@ const registerIpc = () => {
     if (!secret) return null;
     const offsetSec = getCachedTimeOffsetSec();
     const nowMs = Date.now();
-    const { remainingSeconds } = getGuardEpochInfo(nowMs, offsetSec);
+    const { epochSlot, remainingSeconds } = getGuardEpochInfo(nowMs, offsetSec);
     return {
       code: generateSteamGuardCode(secret, nowMs, offsetSec),
       remainingSeconds,
+      expiresAt: guardSlotEndMs(epochSlot, offsetSec),
     };
   });
 
@@ -732,6 +761,8 @@ const registerIpc = () => {
 };
 
 app.whenReady().then(() => {
+  session.defaultSession.setPermissionRequestHandler((_contents, _permission, callback) => callback(false));
+  session.defaultSession.setPermissionCheckHandler(() => false);
   registerIpc();
   registerUpdates(() => mainWindow);
   createWindow();

@@ -174,20 +174,21 @@ export interface GuardPreviewInfo {
 
 export interface PickedMafileItem {
   name: string;
-  content: string;
+  stagedId: string;
   preview: GuardPreviewInfo;
 }
 
-export interface MafileImportRequestItem {
+export type MafileSource = { content: string; stagedId?: never } | { stagedId: string; content?: never };
+
+export type MafileImportRequestItem<Source = MafileSource> = Source & {
   name?: string;
-  content: string;
   targetAccountId?: string;
   /** Optional metadata when linking directly to a local PC Steam account (`pc:<steamId>`). */
   targetLogin?: string;
   targetSteamId?: string;
   targetLabel?: string;
   mode?: 'auto' | 'standalone' | 'replace';
-}
+};
 
 export interface MafileImportResult {
   linked: number;
@@ -382,13 +383,12 @@ export interface TransferChallengeResult {
   entryId?: string;
 }
 
-export interface BulkImportMafileInput {
+export type BulkImportMafileInput<Source = MafileSource> = Source & {
   name: string;
-  content: string;
-}
+};
 
-export interface BulkImportOptions {
-  mafiles?: BulkImportMafileInput[];
+export interface BulkImportOptions<Source = MafileSource> {
+  mafiles?: BulkImportMafileInput<Source>[];
   importUnmatchedAsStandalone?: boolean;
 }
 
@@ -397,7 +397,6 @@ export interface CheckProgressEvent {
   bulk: boolean;
   accountId: string;
   state: 'checking' | 'done' | 'error';
-  phase?: string;
   completed: number;
   total: number;
   result?: AccountCheckResult;
@@ -431,6 +430,7 @@ export interface SteamAccountInput {
   secret: string;
   /** Optional maFile JSON, otpauth:// URI, or bare shared_secret. */
   guard?: string;
+  stagedId?: string;
   clearGuard?: boolean;
   /** Explicitly link an existing standalone Guard entry (pass null to skip auto-linking). */
   linkStandaloneGuardId?: string | null;
@@ -504,4 +504,5 @@ export interface PickSteamDirResult {
 export interface GuardCodeInfo {
   code: string;
   remainingSeconds: number;
+  expiresAt: number;
 }

@@ -1,11 +1,10 @@
-// Environment sanitising for GUI apps we launch (Steam, Telegram Desktop).
+// Environment sanitising for Steam processes launched by SteamDock.
 //
 // An AppImage's AppRun prepends the bundle's own directories to the loader and
 // toolkit search paths — correct for *us*, wrong for everyone we start.
 // Steam's launcher script re-execs into its runtime and refuses to start under
-// a foreign `LD_LIBRARY_PATH`; Telegram Desktop picks up the bundle's GTK
-// modules and dies before drawing a window. So, only when we are running from
-// a bundle, every entry pointing into it is removed again: a linuxdeploy-style
+// a foreign `LD_LIBRARY_PATH`. When running from a bundle, SteamDock removes
+// entries pointing into it: a linuxdeploy-style
 // `${VAR}_ORIG` snapshot wins when present, otherwise the variable is filtered
 // entry by entry and dropped if nothing of the user's own remains.
 //
