@@ -966,16 +966,46 @@ const testPartialMafileImport = async () => {
   await waitFor(() => keepOpen === false, 'Guard import did not complete on retry');
   render(null);
 
+  const read = deferred();
   const preview = deferred();
-  window.steamDock.guard.preview = () => preview.promise;
+  const file = new File(['dropped'], 'dropped.maFile');
+  let readCalls = 0;
+  Object.defineProperty(file, 'text', {
+    value: () => {
+      readCalls++;
+      return read.promise;
+    },
+  });
+  let previewCalls = 0;
+  let previewContent;
+  window.steamDock.guard.preview = (content) => {
+    previewCalls++;
+    previewContent = content;
+    return preview.promise;
+  };
+
   render(modal(<GuardImportModal accounts={[]} entries={[]} onClose={noop} onImported={noop} />));
+  check(!submit().disabled && !find('.guard-import-row'),
+    'Before drop, guard import should have an enabled submit button and no rows');
+
   const dataTransfer = new DataTransfer();
-  dataTransfer.items.add(new File(['dropped'], 'dropped.maFile'));
+  dataTransfer.items.add(file);
   flushSync(() => find('.guard-dropzone').dispatchEvent(new DragEvent('drop', { bubbles: true, dataTransfer })));
-  check(submit().disabled, 'Guard import remained enabled while reading a drop');
+  check(readCalls === 1 && previewCalls === 0 && submit().disabled,
+    'After drop, guard import should read the file once, defer preview, and disable submit');
+
+  read.resolve('dropped');
+  await waitFor(() => previewCalls === 1 && previewContent === 'dropped',
+    'After file read, guard import should preview the dropped content exactly once');
+  check(submit().disabled && !find('.guard-import-row'),
+    'While preview is pending, guard import should keep submit disabled and show no rows');
+
   preview.resolve({ valid: true, accountName: 'dropped' });
-  await waitFor(() => !submit().disabled && find('.guard-import-row')?.textContent.includes('dropped'),
-    'Guard import did not unlock after reading a drop');
+  await waitFor(() => {
+    const rows = document.querySelectorAll('.guard-import-row');
+    return !submit().disabled && rows.length === 1 && rows[0].textContent.includes('dropped.maFile') &&
+      !find('.form-error');
+  }, 'After preview, guard import should enable submit and show one dropped.maFile row without errors');
   render(null);
 };
 
