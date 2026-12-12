@@ -7,7 +7,7 @@ import type {
 import { Check, FileKey2, FolderOpen, Link2, Loader2, Upload, X } from 'lucide-react';
 import { type FormEvent, useCallback, useEffect, useState } from 'react';
 import { useI18n } from '../../i18n';
-import { type MafileSelection, identifyMafiles, mafileSource, mergeMafiles } from '../mafileInput';
+import { type MafileSelection, identifyMafiles, mafileImportErrors, mafileSource, mergeMafiles } from '../mafileInput';
 import { useMafilePicker } from '../useMafilePicker';
 import { useMafilePreview } from '../useMafilePreview';
 
@@ -23,7 +23,7 @@ interface GuardImportModalProps {
   initialTab?: 'files' | 'paste';
   initialFiles?: MafileSelection[];
   onClose: () => void;
-  onImported: (message: string, firstEntryId?: string) => void;
+  onImported: (message: string, firstEntryId?: string, keepOpen?: boolean) => void;
 }
 
 const stripExt = (name: string) => name.replace(/\.(mafile|json)$/i, '').trim().toLowerCase();
@@ -129,6 +129,7 @@ export const GuardImportModal = ({
   const pickFiles = async () => {
     if (busy) return;
     setError(null);
+    setBusy(true);
     try {
       const res = await picker.pick(!targetId);
       if (res.canceled) return;
@@ -140,6 +141,8 @@ export const GuardImportModal = ({
       if (res.errors.length > 0) setError(res.errors[0]!);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
     }
   };
 
@@ -149,6 +152,7 @@ export const GuardImportModal = ({
     if (busy) return;
     setError(null);
 
+    setBusy(true);
     try {
       const dropped = [...(e.dataTransfer.files ?? [])];
       if (targetId && dropped.length > 1) {
@@ -169,6 +173,8 @@ export const GuardImportModal = ({
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
     }
   };
 
@@ -181,12 +187,11 @@ export const GuardImportModal = ({
     try {
       let items: MafileImportRequestItem[];
       if (tab === 'files') {
-        const valid = files.filter((f) => f.preview.valid);
-        if (valid.length === 0) {
+        if (!files.some((f) => f.preview.valid)) {
           setError(l('Выберите хотя бы один корректный .maFile', 'Select at least one valid .maFile'));
           return;
         }
-        items = valid.map((f) => ({
+        items = files.map((f) => ({
           name: f.name,
           ...mafileSource(f),
           ...(targetId ? { targetAccountId: targetId } : {}),
@@ -236,7 +241,7 @@ export const GuardImportModal = ({
       const res = await window.steamDock.guard.import(items);
       const total = res.linked + res.addedStandalone + res.replaced;
       if (total === 0) {
-        setError(res.errors[0] ?? l('Ничего не импортировано', 'Nothing was imported'));
+        setError(mafileImportErrors(res.mafileResults, res.errors) || l('Ничего не импортировано', 'Nothing was imported'));
         return;
       }
       const parts: string[] = [];
@@ -246,7 +251,13 @@ export const GuardImportModal = ({
         parts.push(l(`standalone: ${res.addedStandalone}`, `standalone: ${res.addedStandalone}`));
       }
       if (res.skipped > 0) parts.push(l(`пропущено: ${res.skipped}`, `skipped: ${res.skipped}`));
-      onImported(`${l('Готово', 'Done')}: ${parts.join(', ')}`, res.entryIds[0]);
+      const keepOpen = tab === 'files' && res.mafileResults.some((result) => !result.ok);
+      if (keepOpen) {
+        const importedFiles = new Set(files.filter((_, index) => res.mafileResults[index]?.ok).map((file) => file.id));
+        setFiles((current) => current.filter((file) => !importedFiles.has(file.id)));
+        setError(mafileImportErrors(res.mafileResults, res.errors));
+      }
+      onImported(`${l('Готово', 'Done')}: ${parts.join(', ')}`, res.entryIds[0], keepOpen);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -335,6 +346,7 @@ export const GuardImportModal = ({
                 <button
                   type="button"
                   className="btn btn-secondary guard-btn-sm"
+                  disabled={busy}
                   onClick={(e) => {
                     e.stopPropagation();
                     void pickFiles();
@@ -384,6 +396,7 @@ export const GuardImportModal = ({
                         <button
                           type="button"
                           className="icon-btn"
+                          disabled={busy}
                           onClick={() => {
                             picker.remove(f.stagedId);
                             setFiles((prev) => prev.filter((x) => x.id !== f.id));
@@ -403,6 +416,7 @@ export const GuardImportModal = ({
                   <input
                     type="checkbox"
                     checked={replaceExisting}
+                    disabled={busy}
                     onChange={(e) => setReplaceExisting(e.target.checked)}
                   />
                   <span>

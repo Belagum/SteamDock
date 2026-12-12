@@ -9,6 +9,7 @@ import type {
   BulkImportResult,
   CancelPendingAuthenticatorResult,
   CheckProgressEvent,
+  ClipboardWriteOptions,
   PcRemoveResult,
   ConfirmationDetailsView,
   GuardCodeInfo,
@@ -74,8 +75,8 @@ const api = {
       };
     },
   },
-  copyText: (text: string, clearAfterMs?: number) =>
-    ipcRenderer.invoke('app:copy-text', text, clearAfterMs) as Promise<void>,
+  copyText: (text: string, options?: number | ClipboardWriteOptions) =>
+    ipcRenderer.invoke('app:copy-text', text, options) as Promise<void>,
   accounts: {
     list: () => ipcRenderer.invoke('accounts:list') as Promise<SteamAccountView[]>,
     upsert: (input: SteamAccountInput) =>

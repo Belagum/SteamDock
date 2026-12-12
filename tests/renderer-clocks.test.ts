@@ -63,3 +63,27 @@ test('a Steam offset puts the next slot boundary at the exact millisecond used f
   assert.equal(boundary.epochSlot, before.epochSlot + 1);
   assert.equal(boundary.remainingSeconds, 30);
 });
+
+test('the Guard slot follows visible 60-second wall-clock jumps on the next tick and immediately on focus', (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let now = 1000;
+  t.mock.method(Date, 'now', () => now);
+  const page = Object.assign(new EventTarget(), { visibilityState: 'visible' as DocumentVisibilityState });
+  const window = new EventTarget();
+  const clock = createSharedClock(1000, page, window);
+  const readSlot = () => getGuardTime(clock.getSnapshot(), 0).epochSlot;
+  const off = clock.subscribe(() => {});
+  assert.equal(readSlot(), 0);
+
+  now += 60_000;
+  t.mock.timers.tick(1000);
+  assert.equal(readSlot(), 2);
+  now += 60_000;
+  window.dispatchEvent(new Event('focus'));
+  assert.equal(readSlot(), 4);
+  off();
+
+  now += 60_000;
+  window.dispatchEvent(new Event('focus'));
+  assert.equal(readSlot(), 4);
+});

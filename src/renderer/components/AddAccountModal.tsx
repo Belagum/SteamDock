@@ -3,7 +3,7 @@ import { Check, FileKey2, FolderOpen, Shield, X } from 'lucide-react';
 import { type FormEvent, useCallback, useEffect, useMemo, useState } from 'react';
 import { useI18n } from '../i18n';
 import { MafilePickerField } from './MafilePickerField';
-import { type LocalMafile, type MafileSelection, identifyMafiles, mafileSource, mergeMafiles } from './mafileInput';
+import { type LocalMafile, type MafileSelection, identifyMafiles, mafileImportErrors, mafileSource, mergeMafiles } from './mafileInput';
 import { useMafilePicker } from './useMafilePicker';
 import { useMafilePreview } from './useMafilePreview';
 
@@ -15,7 +15,7 @@ interface AddAccountModalProps {
   editing?: SteamAccountView | null;
   standaloneGuards?: GuardEntryView[];
   onClose: () => void;
-  onSaved: (message: string) => void;
+  onSaved: (message: string, keepOpen?: boolean) => void;
 }
 
 const JWT_ANY_RE = /[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}/g;
@@ -80,7 +80,7 @@ export const AddAccountModal = ({
   const [busy, setBusy] = useState(false);
   const [closing, setClosing] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const { info: textPreview } = useMafilePreview(guard, setError);
+  const { info: textPreview } = useMafilePreview(pickedGuard ? '' : guard, setError);
   const guardPreview = pickedGuard?.preview ?? textPreview;
   const hasGuardInput = Boolean(pickedGuard || guard.trim());
   const suggestedLogin = guardPreview?.valid ? guardPreview.accountName : null;
@@ -130,6 +130,8 @@ export const AddAccountModal = ({
   };
 
   const pickBulkMafiles = async () => {
+    if (busy) return;
+    setBusy(true);
     try {
       const res = await bulkPicker.pick(true);
       if (res.canceled) return;
@@ -138,6 +140,8 @@ export const AddAccountModal = ({
       if (res.errors.length > 0) setError(res.errors[0]!);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
     }
   };
 
@@ -147,19 +151,21 @@ export const AddAccountModal = ({
     e.preventDefault();
     if (busy) return;
 
+    setBusy(true);
     try {
       const added: MafileSelection[] = [];
       for (const file of files) {
         if (file.size > 512 * 1024) continue;
         const content = await file.text().catch(() => '');
-        if (!content.trim()) continue;
         const preview = await window.steamDock.guard.preview(content);
-        if (preview.valid) added.push({ name: file.name, content, preview });
+        added.push({ name: file.name, content, preview });
       }
       const incoming = identifyMafiles(added);
       setBulkMafiles((prev) => mergeMafiles(prev, incoming));
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
     }
   };
 
@@ -178,7 +184,6 @@ export const AddAccountModal = ({
               'Paste at least one line or attach .maFile files',
             ),
           );
-          setBusy(false);
           return;
         }
         const res = await window.steamDock.accounts.bulkImport(bulkText, {
@@ -191,8 +196,7 @@ export const AddAccountModal = ({
         });
         const totalOk = res.added + (res.linkedMafiles ?? 0) + (res.addedStandalone ?? 0);
         if (totalOk === 0) {
-          setError(res.errors[0] ?? l('Не удалось распознать строки', 'Could not parse any lines'));
-          setBusy(false);
+          setError(mafileImportErrors(res.mafileResults, res.errors) || l('Не удалось распознать строки', 'Could not parse any lines'));
           return;
         }
         const parts: string[] = [];
@@ -214,9 +218,18 @@ export const AddAccountModal = ({
           res.skipped > 0
             ? l(` (пропущено: ${res.skipped})`, ` (skipped: ${res.skipped})`)
             : '';
-        const firstError = res.errors[0] ? '. ' + res.errors[0] : '';
+        const keepOpen = res.skipped > 0 || res.mafileResults.some((result) => !result.ok);
+        if (keepOpen) {
+          const importedFiles = new Set(bulkMafiles.filter((_, index) => res.mafileResults[index]?.ok).map((file) => file.id));
+          setBulkMafiles((current) => current.filter((file) => !importedFiles.has(file.id)));
+          const importedLines = new Set(res.importedLineIndices);
+          setBulkText(bulkText.split(/\r?\n/).filter((_, index) => !importedLines.has(index)).join('\n'));
+          setError(mafileImportErrors(res.mafileResults, res.errors));
+        }
+        const firstError = !keepOpen && res.errors[0] ? '. ' + res.errors[0] : '';
         onSaved(
           `${l('Импортировано', 'Imported')}: ${parts.join(', ')}${extra}${firstError}`,
+          keepOpen,
         );
         return;
       }
@@ -225,7 +238,6 @@ export const AddAccountModal = ({
       const preview = guardPreview ?? (rawGuard ? await window.steamDock.guard.preview(rawGuard) : null);
       if ((rawGuard || guardFileName !== null) && !preview?.valid) {
         setError(l('Некорректный секрет Steam Guard', 'Invalid Steam Guard secret'));
-        setBusy(false);
         return;
       }
 
@@ -248,7 +260,6 @@ export const AddAccountModal = ({
 
       if (!res.ok) {
         setError(res.error);
-        setBusy(false);
         return;
       }
 
@@ -268,6 +279,7 @@ export const AddAccountModal = ({
         : l(`Аккаунт ${res.account.label} добавлен`, `Added ${res.account.label}`)) + linkedNote + preservedNote);
     } catch (err) {
       setError(err instanceof Error ? err.message : l('Неизвестная ошибка', 'Unknown error'));
+    } finally {
       setBusy(false);
     }
   };
@@ -354,6 +366,7 @@ export const AddAccountModal = ({
                     <button
                       type="button"
                       className="btn-ghost guard-picker-link"
+                      disabled={busy}
                       onClick={() => void pickBulkMafiles()}
                     >
                       <FolderOpen size={11.5} />
@@ -369,6 +382,7 @@ export const AddAccountModal = ({
                     className="textarea"
                     style={{ minHeight: 136 }}
                     value={bulkText}
+                    disabled={busy}
                     onChange={(e) => setBulkText(e.target.value)}
                     placeholder={
                       'login:eyAidHlwIjoiSldUIi...\nlogin:eyAidHlwIjoiSldUIi...:shared_secret\nlogin2:password\nlogin3:password:shared_secret'
@@ -407,6 +421,7 @@ export const AddAccountModal = ({
                       <button
                         type="button"
                         className="btn-ghost guard-picker-link"
+                        disabled={busy}
                         onClick={() => {
                           bulkPicker.clear();
                           setBulkMafiles([]);
@@ -416,12 +431,13 @@ export const AddAccountModal = ({
                       </button>
                     </div>
                     <div className="guard-bulk-chips">
-                      {bulkMafiles.slice(0, 8).map((f) => (
+                      {bulkMafiles.map((f) => (
                         <span key={f.id} className="guard-cap-chip">
                           <span>{f.preview.accountName || f.name}</span>
                           <button
                             type="button"
                             className="guard-chip-x"
+                            disabled={busy}
                             onClick={() => {
                               bulkPicker.remove(f.stagedId);
                               setBulkMafiles((prev) => prev.filter((x) => x.id !== f.id));
@@ -432,14 +448,12 @@ export const AddAccountModal = ({
                           </button>
                         </span>
                       ))}
-                      {bulkMafiles.length > 8 && (
-                        <span className="guard-cap-chip">+{bulkMafiles.length - 8}</span>
-                      )}
                     </div>
                     <label className="guard-checkbox-row">
                       <input
                         type="checkbox"
                         checked={importUnmatchedStandalone}
+                        disabled={busy}
                         onChange={(e) => setImportUnmatchedStandalone(e.target.checked)}
                       />
                       <span>
@@ -532,6 +546,7 @@ export const AddAccountModal = ({
                   fileName={guardFileName}
                   preview={guardPreview}
                   pickFile={() => guardPicker.pick(false)}
+                  onReadingChange={setBusy}
                   disabled={busy}
                   onChange={(next, fileName) => {
                     if (typeof next === 'string') guardPicker.clear();

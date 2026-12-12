@@ -123,6 +123,7 @@
     },
     "mac": {
       "category": "public.app-category.utilities",
+      "minimumSystemVersion": "13.0",
       "identity": null,
       "artifactName": "SteamDock-${version}-mac-${arch}.${ext}",
       "target": [

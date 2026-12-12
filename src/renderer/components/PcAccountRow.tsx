@@ -52,7 +52,7 @@ interface PcAccountRowProps {
   onCancelCheck?: () => void;
   onLinkToken: (account: PcSteamAccountView) => void;
   onDelete: (account: PcSteamAccountView) => void;
-  onCopyLogin: (login: string) => void;
+  onCopyLogin: (login: string) => Promise<boolean>;
   onContextMenu: (e: React.MouseEvent, account: PcSteamAccountView) => void;
 }
 

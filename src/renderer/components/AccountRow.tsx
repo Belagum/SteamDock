@@ -13,29 +13,23 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import { useMemo, useState } from 'react';
+import { useMemo } from 'react';
 import { getLoginStepLabel, useI18n } from '../i18n';
 import { avatarStyleFor, initialsFor } from './accountAvatar';
 import { AccountPinBadge } from './AccountPinBadge';
 import { BanBadge } from './BanBadge';
+import { useGuardCopy } from './guard/useGuardCopy';
 import { useGuardRemainingSeconds } from './guard/useGuardRemainingSeconds';
 import { Tooltip } from './Tooltip';
 
-const GuardCodePill = ({ code, offset, getCurrentGuardCode }: {
+const GuardCodePill = ({ code, offset, onCopyCode }: {
   code: string;
   offset: number;
-  getCurrentGuardCode: () => string | null;
+  onCopyCode: (code: string) => Promise<boolean>;
 }) => {
   const { l } = useI18n();
-  const [copiedGuard, setCopiedGuard] = useState(false);
+  const { copied: copiedGuard, copy: copyGuard } = useGuardCopy(code, onCopyCode);
   const guardRemainingSeconds = useGuardRemainingSeconds(offset);
-
-  const copyGuard = () => {
-    if (getCurrentGuardCode() !== code) return;
-    void window.steamDock.copyText(code);
-    setCopiedGuard(true);
-    setTimeout(() => setCopiedGuard(false), 1400);
-  };
 
   return (
     <Tooltip
@@ -77,7 +71,7 @@ interface AccountRowProps {
   isChecking: boolean;
   guardCode: string | null;
   guardTimeOffsetSec: number;
-  getCurrentGuardCode: () => string | null;
+  onCopyGuardCode: (code: string) => Promise<boolean>;
   pendingConfirmations: number;
   loginStep: LoginStep | null;
   anyBusy: boolean;
@@ -88,7 +82,7 @@ interface AccountRowProps {
   onOpenGuard: (account: SteamAccountView) => void;
   onEdit: (account: SteamAccountView) => void;
   onDelete: (account: SteamAccountView) => void;
-  onCopyLogin: (login: string) => void;
+  onCopyLogin: (login: string) => Promise<boolean>;
   onContextMenu: (e: React.MouseEvent, account: SteamAccountView) => void;
 }
 
@@ -101,7 +95,7 @@ export const AccountRow = ({
   isChecking,
   guardCode,
   guardTimeOffsetSec,
-  getCurrentGuardCode,
+  onCopyGuardCode,
   pendingConfirmations,
   loginStep,
   anyBusy,
@@ -210,7 +204,7 @@ export const AccountRow = ({
         )}
 
         {account.hasGuard && guardCode && (
-          <GuardCodePill code={guardCode} offset={guardTimeOffsetSec} getCurrentGuardCode={getCurrentGuardCode} />
+          <GuardCodePill code={guardCode} offset={guardTimeOffsetSec} onCopyCode={onCopyGuardCode} />
         )}
 
         <Tooltip

@@ -14,6 +14,7 @@ import type {
   GuardEntryView,
   MafileImportRequestItem,
   MafileImportResult,
+  MafileItemResult,
   SteamAccountInput,
   SteamAccountView,
   TokenPlatform,
@@ -325,7 +326,7 @@ export const buildStoredGuardFromParsed = (
   const steamId = parsed.steamId ?? (sameSecret ? existing.steamId : null) ?? opts?.steamId ?? null;
   const mobileRefreshToken =
     parsed.sessionRefreshToken ?? (sameSecret ? existing.mobileRefreshToken : null);
-  const pendingFinalize = parsed.pendingFinalize ?? existing?.pendingFinalize;
+  const pendingFinalize = parsed.pendingFinalize ?? (sameSecret ? existing.pendingFinalize : undefined);
   const accountName =
     parsed.accountName ?? (sameSecret ? existing.accountName : null) ?? (opts?.login || null);
 
@@ -993,6 +994,8 @@ export const bulkImportAccounts = withVaultWrite(
     let linkedMafiles = 0;
     let addedStandalone = 0;
     const errors: string[] = [];
+    const mafileResults: MafileItemResult[] = [];
+    const importedLineIndices: number[] = [];
     const data = await loadData();
     const nextAccounts = [...data.accounts];
     const nextGuards = [...(data.guards ?? [])];
@@ -1075,6 +1078,7 @@ export const bulkImportAccounts = withVaultWrite(
         };
         nextAccounts.unshift(entry);
         newlyAdded.add(entry.id);
+        importedLineIndices.push(i);
         added++;
         continue;
       }
@@ -1128,21 +1132,21 @@ export const bulkImportAccounts = withVaultWrite(
       }, guard?.steamId ?? null);
       nextAccounts.unshift(entry);
       newlyAdded.add(entry.id);
+      importedLineIndices.push(i);
       added++;
     }
 
     // Auto-match attached .maFile items to newly imported accounts, then existing vault accounts.
     if (opts?.mafiles && opts.mafiles.length > 0) {
       for (const file of opts.mafiles) {
+        const rejectFile = (error: string) => {
+          skipped++;
+          errors.push(error);
+          mafileResults.push({ ok: false, error });
+        };
         const parsed = parseGuardInput(file.content);
         if (!parsed) {
-          skipped++;
-          errors.push(
-            m(
-              `Файл ${file.name}: некорректный maFile`,
-              `File ${file.name}: invalid maFile`,
-            ),
-          );
+          rejectFile(m(`Файл ${file.name}: некорректный maFile`, `File ${file.name}: invalid maFile`));
           continue;
         }
         const matchIn = (pool: StoredSteamAccount[]) => {
@@ -1170,12 +1174,15 @@ export const bulkImportAccounts = withVaultWrite(
           matchIn(nextAccounts.filter((a) => !a.guard || a.guard.sharedSecret === parsed.sharedSecret));
 
         if (guardIdentityError(target ? storedAccountSteamId(target) : null, parsed)) {
-          skipped++;
-          errors.push(file.name + '. ' + steamIdMismatchMessage());
+          rejectFile(file.name + '. ' + steamIdMismatchMessage());
           continue;
         }
 
         if (target) {
+          if (target.guard && target.guard.sharedSecret !== parsed.sharedSecret) {
+            rejectFile(file.name + '. ' + m('Уже привязан другой maFile', 'Another maFile is already linked'));
+            continue;
+          }
           const built = buildStoredGuardFromParsed(parsed, {
             existing: target.guard,
             login: target.login,
@@ -1197,14 +1204,15 @@ export const bulkImportAccounts = withVaultWrite(
           });
           addedStandalone++;
         } else {
-          skipped++;
-          errors.push(
+          rejectFile(
             m(
               `Файл ${file.name}: не найден совпадающий аккаунт`,
               `File ${file.name}: no matching account found`,
             ),
           );
+          continue;
         }
+        mafileResults.push({ ok: true });
       }
     }
 
@@ -1237,6 +1245,8 @@ export const bulkImportAccounts = withVaultWrite(
       linkedMafiles,
       addedStandalone,
       errors: errors.slice(0, 6),
+      mafileResults,
+      importedLineIndices,
     };
   },
 );
@@ -1252,14 +1262,23 @@ export const importMafiles = withVaultWrite(
     let skipped = 0;
     const errors: string[] = [];
     const entryIds: string[] = [];
+    const mafileResults: MafileItemResult[] = [];
+    const accept = (entryId: string) => {
+      entryIds.push(entryId);
+      mafileResults.push({ ok: true });
+    };
+    const reject = (error: string) => {
+      skipped++;
+      errors.push(error);
+      mafileResults.push({ ok: false, error });
+    };
 
     for (let i = 0; i < items.length; i++) {
       const item = items[i]!;
       const labelHint = item.name ? stripMafileExt(item.name) : '';
       const parsed = parseGuardInput(item.content);
       if (!parsed) {
-        skipped++;
-        errors.push(
+        reject(
           m(
             `${item.name ?? `Запись ${i + 1}`}: некорректный maFile / shared_secret / otpauth`,
             `${item.name ?? `Item ${i + 1}`}: invalid maFile / shared_secret / otpauth`,
@@ -1269,8 +1288,7 @@ export const importMafiles = withVaultWrite(
       }
 
       const rejectMismatch = () => {
-        skipped++;
-        errors.push((item.name ?? m('Запись ', 'Item ') + (i + 1)) + '. ' + steamIdMismatchMessage());
+        reject((item.name ?? m('Запись ', 'Item ') + (i + 1)) + '. ' + steamIdMismatchMessage());
       };
       if (parsed.sessionTokenMismatch) {
         rejectMismatch();
@@ -1310,7 +1328,7 @@ export const importMafiles = withVaultWrite(
               guard: built,
             };
             replaced++;
-            entryIds.push(sg.id);
+            accept(sg.id);
           } else {
             const built = buildStoredGuardFromParsed(parsed, {
               login: pcLogin || parsed.accountName || '',
@@ -1327,7 +1345,7 @@ export const importMafiles = withVaultWrite(
             };
             nextGuards.unshift(created);
             linked++;
-            entryIds.push(created.id);
+            accept(created.id);
           }
           continue;
         }
@@ -1352,7 +1370,7 @@ export const importMafiles = withVaultWrite(
           }, built.steamId);
           if (hadGuard) replaced++;
           else linked++;
-          entryIds.push(acc.id);
+          accept(acc.id);
           continue;
         }
         const sgIdx = nextGuards.findIndex((g) => g.id === item.targetAccountId);
@@ -1374,9 +1392,13 @@ export const importMafiles = withVaultWrite(
             guard: built,
           };
           replaced++;
-          entryIds.push(sg.id);
+          accept(sg.id);
           continue;
         }
+        // A removed explicit target must never fall back to replacing a different account by login.
+        reject((item.name ?? m('Запись ', 'Item ') + (i + 1)) + '. ' +
+          m('Выбранная запись больше недоступна', 'The selected entry is no longer available'));
+        continue;
       }
 
       const mode = item.mode ?? 'auto';
@@ -1411,10 +1433,9 @@ export const importMafiles = withVaultWrite(
             }, built.steamId);
             if (acc.guard) replaced++;
             else linked++;
-            entryIds.push(acc.id);
+            accept(acc.id);
           } else {
-            skipped++;
-            errors.push(
+            reject(
               m(
                 `${acc.label}: уже привязан другой maFile (выберите замену)`,
                 `${acc.label}: another maFile is already linked (choose replace)`,
@@ -1456,10 +1477,9 @@ export const importMafiles = withVaultWrite(
             guard: built,
           };
           replaced++;
-          entryIds.push(sg.id);
+          accept(sg.id);
         } else {
-          skipped++;
-          errors.push(
+          reject(
             m(
               `${sg.label}: standalone maFile уже существует (выберите замену)`,
               `${sg.label}: standalone maFile already exists (choose replace)`,
@@ -1485,7 +1505,7 @@ export const importMafiles = withVaultWrite(
       };
       nextGuards.unshift(created);
       addedStandalone++;
-      entryIds.push(created.id);
+      accept(created.id);
     }
 
     if (linked > 0 || addedStandalone > 0 || replaced > 0) {
@@ -1499,6 +1519,7 @@ export const importMafiles = withVaultWrite(
       skipped,
       errors: errors.slice(0, 8),
       entryIds,
+      mafileResults,
     };
   },
 );

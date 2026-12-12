@@ -97,6 +97,19 @@ test('suppresses only the selected version unless automatic checks are off', () 
   assert.equal(shouldNotify({ ...prefs, automatic: false }, '2.2.0', 99), false);
 });
 
+test('offers Electron 45 updates on Ventura and preserves older releases on Monterey', () => {
+  const monterey = { platform: 'darwin', arch: 'arm64', osRelease: '21.6.0' };
+  const ventura = { ...monterey, osRelease: '22.0.0' };
+  const rollout = { tag_name: 'v1.3.1', assets: [asset('SteamDock-1.3.1-mac-arm64.dmg')] };
+  assert.equal(parseRelease(rollout, '1.3.0', monterey).status, 'no-release');
+  assert.equal(parseRelease(raw, '1.3.0', monterey).status, 'no-release');
+  assert.equal(parseAvailable(rollout, '1.3.0', ventura).release.packages[0]?.name, 'SteamDock-1.3.1-mac-arm64.dmg');
+  const previous = { tag_name: 'v1.3.0', assets: [asset('SteamDock-1.3.0-mac-arm64.dmg')] };
+  assert.equal(parseAvailable(previous, '1.2.2', monterey).assets[0]?.name, 'SteamDock-1.3.0-mac-arm64.dmg');
+  assert.equal(parseRelease(raw, '1.3.0', { ...monterey, arch: 'x64' }).status, 'no-release');
+  assert.equal(parseAvailable(raw, '1.3.0', { ...ventura, arch: 'x64' }).assets[0]?.name, 'SteamDock-1.10.0-mac-x64.dmg');
+});
+
 test('follows release CDN redirects and rejects foreign or insecure redirects before fetching', async () => {
   const source = parseAvailable().assets[0].url;
   const signal = new AbortController().signal;

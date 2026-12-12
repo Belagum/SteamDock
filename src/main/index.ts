@@ -8,6 +8,7 @@ import type {
   AppSettings,
   BulkImportOptions,
   CheckProgressEvent,
+  ClipboardWriteOptions,
   GuardCodeInfo,
   GuardPromptReply,
   GuardPromptRequest,
@@ -48,7 +49,7 @@ import {
 } from './steam/paths';
 import { checkPcSteamAccount } from './steam/pc-check';
 import { readAutoLoginUser } from './steam/registry';
-import { resolveMafileItems, stagedMafiles, stagedMafileUnavailable } from './steam/staged-mafiles';
+import { invalidMafileInput, isMafileContent, resolveMafileItems, stagedMafiles, stagedMafileUnavailable } from './steam/staged-mafiles';
 import {
   bulkImportAccounts,
   deleteAccount,
@@ -229,15 +230,19 @@ const registerIpc = () => {
   handle('window:is-maximized', () => mainWindow?.isMaximized() ?? false);
 
   const writeClipboardText = createClipboardWriter(clipboard);
-  handle('app:copy-text', (_e, text: string, clearAfterMs?: number) =>
-    writeClipboardText(String(text ?? ''), clearAfterMs),
+  handle('app:copy-text', (_e, text: string, options?: number | ClipboardWriteOptions) =>
+    writeClipboardText(String(text ?? ''), options),
   );
 
   handle('accounts:list', () => listAccounts());
   handle('accounts:upsert', async (_e, input: SteamAccountInput) => {
     const { stagedId, ...account } = input;
-    const file = !account.clearGuard && typeof stagedId === 'string' ? stagedMafiles.acquire(stagedId) : undefined;
-    if (!account.clearGuard && stagedId !== undefined && !file) {
+    if ((stagedId !== undefined && (account.clearGuard || account.guard !== undefined)) ||
+        (account.guard !== undefined && !isMafileContent(account.guard))) {
+      return { ok: false as const, error: invalidMafileInput() };
+    }
+    const file = typeof stagedId === 'string' ? stagedMafiles.acquire(stagedId) : undefined;
+    if (stagedId !== undefined && !file) {
       return { ok: false as const, error: stagedMafileUnavailable() };
     }
     let committed = false;
@@ -254,18 +259,23 @@ const registerIpc = () => {
     }
   });
   handle('accounts:bulk-import', async (_e, text: string, opts?: BulkImportOptions) => {
-    const batch = resolveMafileItems(Array.isArray(opts?.mafiles) ? opts.mafiles : []);
-    let committed = false;
+    const validOptions = opts === undefined || (opts && typeof opts === 'object' && !Array.isArray(opts) &&
+      (opts.importUnmatchedAsStandalone === undefined || typeof opts.importUnmatchedAsStandalone === 'boolean'));
+    const batch = validOptions && typeof text === 'string'
+      ? resolveMafileItems(opts?.mafiles === undefined ? [] : opts.mafiles, 'bulk')
+      : { ok: false as const, errors: [invalidMafileInput()] };
+    if (!batch.ok) {
+      return {
+        added: 0, linkedMafiles: 0, addedStandalone: 0, skipped: batch.errors.length,
+        errors: batch.errors.slice(0, 6), mafileResults: [], importedLineIndices: [],
+      };
+    }
     try {
       const result = await bulkImportAccounts(text, { ...opts, mafiles: batch.items });
-      committed = result.added + (result.linkedMafiles ?? 0) + (result.addedStandalone ?? 0) > 0;
-      return {
-        ...result,
-        skipped: result.skipped + batch.errors.length,
-        errors: [...batch.errors, ...result.errors].slice(0, 6),
-      };
+      batch.finish(result.mafileResults);
+      return { ...result, mafileResults: batch.resultsForRequest(result.mafileResults) };
     } finally {
-      batch.finish(committed);
+      batch.finish();
     }
   });
   handle('accounts:delete', (_e, id: string, opts?: { keepGuard?: boolean }) => withPcAccountChange(async () => {

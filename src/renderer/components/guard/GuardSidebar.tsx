@@ -17,6 +17,7 @@ import { useI18n } from '../../i18n';
 import { AccountPinBadge } from '../AccountPinBadge';
 import { isContextMenuShortcut } from '../ContextMenu';
 import { guardAvatarStyleFor, guardInitialsFor } from './guardAvatar';
+import { useGuardCopy } from './useGuardCopy';
 import { useGuardRemainingSeconds } from './useGuardRemainingSeconds';
 import type { UnlinkedGuardAccount } from './unlinkedAccounts';
 
@@ -40,7 +41,7 @@ interface GuardSidebarProps {
   search: string;
   onSearchChange: (val: string) => void;
   searchRef: RefObject<HTMLInputElement | null>;
-  onCopyCode: (entry: GuardEntryView, code: string) => boolean;
+  onCopyCode: (entry: GuardEntryView, code: string) => Promise<boolean>;
   onPinMenu: (target: GuardPinTarget, x: number, y: number) => void;
 }
 
@@ -70,6 +71,35 @@ const MiniRing = ({ offset }: { offset: number }) => {
   );
 };
 
+const GuardItemCode = ({ code, offset, onCopy }: {
+  code: string;
+  offset: number;
+  onCopy: (code: string) => Promise<boolean>;
+}) => {
+  const { l } = useI18n();
+  const { copied, copy } = useGuardCopy(code, onCopy);
+  return (
+    <button
+      type="button"
+      className={`guard-item-code ${copied ? 'copied' : ''}`}
+      onClick={(event) => {
+        event.stopPropagation();
+        void copy();
+      }}
+      title={l('Скопировать код', 'Copy code')}
+    >
+      {copied ? (
+        <Check size={12} style={{ color: 'var(--ok)' }} />
+      ) : (
+        <>
+          <span key={code} className="guard-item-code-text">{code}</span>
+          <MiniRing offset={offset} />
+        </>
+      )}
+    </button>
+  );
+};
+
 export const GuardSidebar = ({
   entries,
   unlinkedAccounts,
@@ -88,7 +118,6 @@ export const GuardSidebar = ({
 }: GuardSidebarProps) => {
   const { l } = useI18n();
   const [unlinkedOpen, setUnlinkedOpen] = useState(entries.length === 0);
-  const [copiedId, setCopiedId] = useState<string | null>(null);
 
   const q = search.trim().toLowerCase();
 
@@ -116,15 +145,6 @@ export const GuardSidebar = ({
         matchesCs2FriendCode(a.steamId, search),
     ));
   }, [unlinkedAccounts, q, search]);
-
-  const triggerCopy = (e: React.MouseEvent, entry: GuardEntryView, code: string) => {
-    e.stopPropagation();
-    if (!onCopyCode(entry, code)) return;
-    setCopiedId(entry.id);
-    setTimeout(() => {
-      setCopiedId((cur) => (cur === entry.id ? null : cur));
-    }, 1200);
-  };
 
   const openPointerMenu = (e: React.MouseEvent, target: GuardPinTarget) => {
     e.preventDefault();
@@ -198,7 +218,6 @@ export const GuardSidebar = ({
               const code = codes[entry.id];
               const pending = pendingCounts[entry.id] ?? 0;
               const isRefreshing = refreshingIds.has(entry.id);
-              const isCopied = copiedId === entry.id;
               const avatarStyle = guardAvatarStyleFor(entry.login || entry.label);
               const initials = guardInitialsFor(entry.label, entry.login);
 
@@ -262,21 +281,7 @@ export const GuardSidebar = ({
                   </div>
 
                   {code && (
-                    <button
-                      type="button"
-                      className={`guard-item-code ${isCopied ? 'copied' : ''}`}
-                      onClick={(e) => triggerCopy(e, entry, code)}
-                      title={l('Скопировать код', 'Copy code')}
-                    >
-                      {isCopied ? (
-                        <Check size={12} style={{ color: 'var(--ok)' }} />
-                      ) : (
-                        <>
-                          <span key={code} className="guard-item-code-text">{code}</span>
-                          <MiniRing offset={timeOffsetSec} />
-                        </>
-                      )}
-                    </button>
+                    <GuardItemCode code={code} offset={timeOffsetSec} onCopy={(value) => onCopyCode(entry, value)} />
                   )}
                 </div>
               );

@@ -91,16 +91,18 @@ export const GuardKeysPane = ({
     setMetaNote(entry.note);
   }, [entry.id, entry.label, entry.note]);
 
-  const copyValue = async (key: string, val: string, label: string) => {
-    if (entryIdRef.current !== entry.id) return;
+  const copyValue = async (key: string, val: string, label: string): Promise<boolean> => {
+    if (entryIdRef.current !== entry.id) return false;
     try {
       await window.steamDock.copyText(val, 30_000);
-      if (entryIdRef.current !== entry.id) return;
+      if (entryIdRef.current !== entry.id) return false;
       setCopiedField(key);
       setTimeout(() => setCopiedField((c) => (c === key ? null : c)), 1300);
       onToast('ok', l(`${label} скопирован`, `Copied ${label}`));
-    } catch (err) {
-      if (entryIdRef.current === entry.id) onToast('err', err instanceof Error ? err.message : String(err));
+      return true;
+    } catch {
+      if (entryIdRef.current === entry.id) onToast('err', l('Не удалось скопировать секрет', 'Could not copy the secret'));
+      return false;
     }
   };
 
@@ -112,16 +114,16 @@ export const GuardKeysPane = ({
         onToast('err', l('Секрет отсутствует в maFile', 'Secret not found in maFile'));
       }
       return secret;
-    } catch (err) {
-      if (entryIdRef.current === entry.id) onToast('err', err instanceof Error ? err.message : String(err));
+    } catch {
+      if (entryIdRef.current === entry.id) onToast('err', l('Не удалось получить секрет', 'Could not retrieve the secret'));
       return null;
     }
   };
 
   const copyRcode = async () => {
     const secret = rcode ?? await readSecret('revocationCode');
-    if (!secret || entryIdRef.current !== entry.id) return;
-    await copyValue('rcode', secret, l('R-код', 'R-code'));
+    if (!secret || entryIdRef.current !== entry.id) return false;
+    return copyValue('rcode', secret, l('R-код', 'R-code'));
   };
 
   const handleExportOne = async () => {

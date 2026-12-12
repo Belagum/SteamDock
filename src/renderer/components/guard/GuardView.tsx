@@ -24,15 +24,15 @@ import {
 } from 'lucide-react';
 import { type RefObject, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { guardCodeCopiedMessage, useI18n } from '../../i18n';
+import { useI18n } from '../../i18n';
 import { Cs2FriendCodeButton } from '../Cs2FriendCodeButton';
+import type { MafileSelection } from '../mafileInput';
 import { GuardConfirmationDetailsModal } from './GuardConfirmationDetailsModal';
 import { GuardConfirmationsPane } from './GuardConfirmationsPane';
 import { GuardConnectSessionModal } from './GuardConnectSessionModal';
 import { GuardDevicesPane } from './GuardDevicesPane';
 import { GuardHeroCard } from './GuardHeroCard';
 import { GuardImportModal } from './GuardImportModal';
-import type { MafileSelection } from '../mafileInput';
 import { GuardKeysPane } from './GuardKeysPane';
 import { GuardLifecycleModal, type LifecycleModalMode } from './GuardLifecycleModal';
 import { GuardPromoteModal } from './GuardPromoteModal';
@@ -73,6 +73,7 @@ interface GuardViewProps {
   launchBusy: boolean;
   onToast: (kind: 'ok' | 'err', text: string) => void;
   onCopyCs2Code: (code: string) => Promise<boolean>;
+  onCopyGuardCode: (entryId: string, code: string) => Promise<boolean>;
   onPinMenu: (target: GuardPinTarget, x: number, y: number) => void;
   onSearchChange: () => void;
   appModalOpen: boolean;
@@ -102,12 +103,13 @@ export const GuardView = ({
   launchBusy,
   onToast,
   onCopyCs2Code,
+  onCopyGuardCode,
   onPinMenu,
   onSearchChange,
   appModalOpen,
   onModalStateChange,
 }: GuardViewProps) => {
-  const { lang, l } = useI18n();
+  const { l } = useI18n();
   const [selection, setSelection] = useState<GuardSelection>(() =>
     entries.length > 0
       ? { kind: 'entry', id: entries[0]!.id }
@@ -185,6 +187,11 @@ export const GuardView = ({
     promoteEntry !== null;
 
   const modalOpenRef = useRef(false);
+  useEffect(() => {
+    // The modal owns the selection after mount. Do not retain dropped secrets in the parent.
+    if (importModal.initialFiles) setImportModal((current) => ({ ...current, initialFiles: undefined }));
+  }, [importModal.initialFiles]);
+
   useLayoutEffect(() => {
     modalOpenRef.current = anyModalOpen || appModalOpen;
   }, [anyModalOpen, appModalOpen]);
@@ -719,12 +726,7 @@ export const GuardView = ({
             }}
             searchRef={searchRef}
             onPinMenu={onPinMenu}
-            onCopyCode={(entry, code) => {
-              if (clock.getCurrentCode(entry.id) !== code) return false;
-              void window.steamDock.copyText(code);
-              onToast('ok', guardCodeCopiedMessage(lang));
-              return true;
-            }}
+            onCopyCode={(entry, code) => onCopyGuardCode(entry.id, code)}
           />
 
           <div className="guard-detail">
@@ -821,12 +823,7 @@ export const GuardView = ({
                       syncingTime={clock.syncingTime}
                       onSyncTime={() => void handleSyncTime()}
                       onCopyCs2Code={onCopyCs2Code}
-                      onCopyCode={(code) => {
-                        if (clock.getCurrentCode(selectedEntry.id) !== code) return false;
-                        void window.steamDock.copyText(code);
-                        onToast('ok', guardCodeCopiedMessage(lang));
-                        return true;
-                      }}
+                      onCopyCode={(code) => onCopyGuardCode(selectedEntry.id, code)}
                       onOpenQr={() => setQrEntry(selectedEntry)}
                       onOpenConnectSession={() => openConnectForEntry(selectedEntry)}
                       onOpenPromote={() => setPromoteEntry(selectedEntry)}
@@ -964,7 +961,7 @@ export const GuardView = ({
                         />
                       ) : (
                         <GuardKeysPane
-                          key={selectedEntry.id}
+                          key={`${selectedEntry.id}:${selectedEntry.addedAt}`}
                           entry={selectedEntry}
                           status={statusMap[selectedEntry.id] ?? null}
                           statusLoading={statusLoadingIds.has(selectedEntry.id)}
@@ -1320,12 +1317,12 @@ export const GuardView = ({
           initialTab={importModal.tab}
           initialFiles={importModal.initialFiles}
           onClose={() => setImportModal({ open: false })}
-          onImported={(msg, firstEntryId) => {
-            setImportModal({ open: false });
+          onImported={(msg, firstEntryId, keepOpen) => {
+            if (!keepOpen) setImportModal({ open: false });
             const generation = selectionGenRef.current;
+            void clock.refreshCodes();
             void onReloadVault().then(() => {
-              void clock.refreshCodes();
-              if (firstEntryId && selectionGenRef.current === generation) {
+              if (!keepOpen && firstEntryId && selectionGenRef.current === generation) {
                 setSelection({ kind: 'entry', id: firstEntryId });
                 setDetailTab('confirmations');
               }
@@ -1388,8 +1385,8 @@ export const GuardView = ({
             const id = resolvedEntryId ?? lifecycleModal.entryId;
             setLifecycleModal(null);
             const generation = selectionGenRef.current;
+            void clock.refreshCodes();
             void onReloadVault().then(() => {
-              void clock.refreshCodes();
               if (selectionGenRef.current === generation && lifecycleModal.mode !== 'remove') {
                 setSelection({ kind: 'entry', id });
               }

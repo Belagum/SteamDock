@@ -1,12 +1,7 @@
-import type { GuardPreviewInfo, MafileSource } from '@shared/types';
+import type { GuardPreviewInfo, MafileItemResult, MafileSource } from '@shared/types';
 
-export interface MafilePreview {
-  raw: string;
-  info: GuardPreviewInfo;
-}
-
-export const previewForText = (preview: MafilePreview | null, text: string) =>
-  preview && preview.raw === text.trim() ? preview.info : null;
+export const mafileImportErrors = (results: readonly MafileItemResult[], errors: readonly string[]) =>
+  [...new Set([...results.flatMap((result) => result.ok ? [] : [result.error]), ...errors])].join('\n');
 
 export type MafileSelection = MafileSource & { name: string; preview: GuardPreviewInfo };
 export type LocalMafile = MafileSelection & { id: number };

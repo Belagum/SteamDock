@@ -5,6 +5,7 @@ export const createSharedClock = (
   visibility: (Pick<EventTarget, 'addEventListener' | 'removeEventListener'> & {
     visibilityState: DocumentVisibilityState;
   }) | undefined,
+  focus?: Pick<EventTarget, 'addEventListener' | 'removeEventListener'>,
 ) => {
   const listeners = new Map<() => void, ((now: number) => number | undefined) | undefined>();
   let now = Date.now();
@@ -40,6 +41,7 @@ export const createSharedClock = (
     listeners.set(listener, nextDeadline);
     if (listeners.size === 1) {
       visibility?.addEventListener('visibilitychange', tick);
+      focus?.addEventListener('focus', tick);
       tick();
     } else if (nextDeadline) tick();
     return () => {
@@ -47,6 +49,7 @@ export const createSharedClock = (
       if (listeners.size === 0) {
         stop();
         visibility?.removeEventListener('visibilitychange', tick);
+        focus?.removeEventListener('focus', tick);
       } else if (nextDeadline) schedule();
     };
   };
@@ -55,7 +58,7 @@ export const createSharedClock = (
 };
 
 const visibility = typeof document === 'undefined' ? undefined : document;
-export const secondClock = createSharedClock(1000, visibility);
+export const secondClock = createSharedClock(1000, visibility, typeof window === 'undefined' ? undefined : window);
 export const banClock = createSharedClock(30_000, visibility);
 
 const noopSubscribe = () => () => {};

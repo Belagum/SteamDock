@@ -1,19 +1,21 @@
 import { getGuardTime, guardSlotEndMs } from '@shared/guard-time';
-import type { GuardCodesSnapshot, SteamTimeSyncInfo } from '@shared/types';
-import { useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import type { GuardCodeInfo, GuardCodesSnapshot, SteamTimeSyncInfo } from '@shared/types';
+import { useCallback, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { secondClock } from '../sharedClock';
 
 export interface GuardClockState {
   codes: Record<string, string>;
   timeOffsetSec: number;
   timeSyncedAt: number | null;
   syncingTime: boolean;
-  getCurrentCode: (entryId: string) => string | null;
+  getCurrentCode: (entryId: string) => Pick<GuardCodeInfo, 'code' | 'expiresAt'> | null;
   refreshCodes: () => Promise<void>;
   syncTime: () => Promise<{ ok: boolean; offsetSec: number; error?: string }>;
 }
 
 const EMPTY_CODES: Record<string, string> = {};
 const RETRY_DELAY_MS = 2_000;
+const noopSubscribe = () => () => {};
 
 export const guardIdsKey = (entries: readonly { id: string }[]): string =>
   JSON.stringify([...new Set(entries.map((entry) => entry.id))].sort());
@@ -26,7 +28,10 @@ export const useGuardClock = (entries: readonly { id: string }[]): GuardClockSta
   const offset = useRef(0);
   const live = useRef<typeof snapshot>(null);
   const refresh = useRef<() => Promise<void>>(async () => {});
+  const checkSlot = useRef(() => {});
   const applySync = useRef<(info: SteamTimeSyncInfo) => Promise<void>>(async () => {});
+  const readSlot = () => getGuardTime(secondClock.getSnapshot(), time.offsetSec).epochSlot;
+  const epochSlot = useSyncExternalStore(key === '[]' ? noopSubscribe : secondClock.subscribe, readSlot, readSlot);
 
   useLayoutEffect(() => {
     const active = key !== '[]';
@@ -44,26 +49,26 @@ export const useGuardClock = (entries: readonly { id: string }[]): GuardClockSta
         ? previous : { offsetSec, syncedAt });
     };
 
-    const schedule = (retryMs = Infinity) => {
-      clearTimeout(timer);
-      if (!active || document.visibilityState === 'hidden') return;
-      const now = Date.now();
-      const { epochSlot } = getGuardTime(now, offset.current);
-      const boundary = guardSlotEndMs(epochSlot, offset.current);
-      timer = setTimeout(check, Math.min(boundary - now, retryMs));
-    };
-
     const load = async (force = false) => {
-      if (force) dirty = true;
+      if (disposed) return;
+      if (force) {
+        // A replacement may keep both the entry ID and the current time slot.
+        // Invalidate even while hidden, before an older response can restore the code.
+        sequence++;
+        pendingSlot = null;
+        dirty = true;
+        live.current = null;
+        setSnapshot(null);
+      }
       if (!active || document.visibilityState === 'hidden') return;
       const { epochSlot } = getGuardTime(Date.now(), offset.current);
       if (live.current && live.current.data.epochSlot !== epochSlot) {
         live.current = null;
         setSnapshot(null);
       }
-      schedule();
       if (!force && (pendingSlot === epochSlot || (!dirty && live.current))) return;
 
+      clearTimeout(timer);
       const request = ++sequence;
       pendingSlot = epochSlot;
       dirty = false;
@@ -75,16 +80,15 @@ export const useGuardClock = (entries: readonly { id: string }[]): GuardClockSta
           const value = { key, data };
           live.current = value;
           setSnapshot(value);
-          schedule();
         } else {
           live.current = null;
           setSnapshot(null);
-          schedule(RETRY_DELAY_MS);
+          timer = setTimeout(check, RETRY_DELAY_MS);
         }
       } catch {
         if (!disposed && request === sequence) {
           dirty = true;
-          schedule(RETRY_DELAY_MS);
+          timer = setTimeout(check, RETRY_DELAY_MS);
         }
       } finally {
         if (request === sequence) pendingSlot = null;
@@ -97,12 +101,10 @@ export const useGuardClock = (entries: readonly { id: string }[]): GuardClockSta
     }
 
     refresh.current = () => load(true);
+    checkSlot.current = check;
     applySync.current = async (info) => {
       if (!info.ok) return;
       updateTime(info.offsetSec, info.syncedAt);
-      // A response for the old offset must not override this synchronization.
-      sequence++;
-      pendingSlot = null;
       await load(true);
     };
     const offTimeSynced = window.steamDock.guard.onTimeSynced((info) => { void applySync.current(info); });
@@ -115,6 +117,8 @@ export const useGuardClock = (entries: readonly { id: string }[]): GuardClockSta
       offTimeSynced();
     };
   }, [key]);
+
+  useLayoutEffect(() => { checkSlot.current(); }, [epochSlot]);
 
   const syncTime = useCallback(async () => {
     setSyncingTime(true);
@@ -129,15 +133,15 @@ export const useGuardClock = (entries: readonly { id: string }[]): GuardClockSta
 
   const getCurrentCode = useCallback((entryId: string) => {
     const value = live.current;
-    return value?.key === key &&
-      value.data.epochSlot === getGuardTime(Date.now(), offset.current).epochSlot
-      ? value.data.codes[entryId] ?? null : null;
+    if (value?.key !== key || value.data.epochSlot !== getGuardTime(Date.now(), offset.current).epochSlot) return null;
+    const code = value.data.codes[entryId];
+    return code ? { code, expiresAt: guardSlotEndMs(value.data.epochSlot, offset.current) } : null;
   }, [key]);
 
   const refreshCodes = useCallback(() => refresh.current(), []);
 
   return {
-    codes: snapshot?.key === key && snapshot.data.epochSlot === getGuardTime(Date.now(), time.offsetSec).epochSlot
+    codes: snapshot?.key === key && snapshot.data.epochSlot === epochSlot
       ? snapshot.data.codes : EMPTY_CODES,
     timeOffsetSec: time.offsetSec,
     timeSyncedAt: time.syncedAt,

@@ -9,6 +9,7 @@ interface MafilePickerFieldProps {
   fileName: string | null;
   preview: GuardPreviewInfo | null;
   pickFile: () => ReturnType<Window['steamDock']['guard']['pickFiles']>;
+  onReadingChange: (reading: boolean) => void;
   onChange: (next: string | PickedMafileItem, fileName: string | null) => void;
   existingCapabilities?: GuardCapabilities | null;
   clearExisting?: boolean;
@@ -28,6 +29,7 @@ export const MafilePickerField = ({
   fileName,
   preview,
   pickFile,
+  onReadingChange,
   onChange,
   existingCapabilities = null,
   clearExisting = false,
@@ -45,6 +47,7 @@ export const MafilePickerField = ({
   const handlePick = async () => {
     if (disabled) return;
     setDropError(null);
+    onReadingChange(true);
     try {
       const res = await pickFile();
       if (res.canceled) return;
@@ -58,6 +61,8 @@ export const MafilePickerField = ({
       onChange(first, first.name);
     } catch (err) {
       setDropError(err instanceof Error ? err.message : String(err));
+    } finally {
+      onReadingChange(false);
     }
   };
 
@@ -72,12 +77,15 @@ export const MafilePickerField = ({
       setDropError(l('Файл слишком большой (> 512 КБ)', 'File is too large (> 512 KB)'));
       return;
     }
+    onReadingChange(true);
     try {
       const content = await file.text();
       onClearExisting?.(false);
       onChange(content, file.name);
     } catch {
       setDropError(l('Не удалось прочитать файл', 'Could not read file'));
+    } finally {
+      onReadingChange(false);
     }
   };
 
@@ -93,7 +101,7 @@ export const MafilePickerField = ({
         preview.accountName.toLowerCase() !== cleanExpectedLogin,
     );
 
-  const hasInput = Boolean(stagedId || value.trim());
+  const hasInput = Boolean(fileName !== null || stagedId || value.trim());
   const hasExisting = Boolean(existingCapabilities && !clearExisting && !hasInput);
 
   return (

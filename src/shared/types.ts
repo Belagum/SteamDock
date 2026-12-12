@@ -190,6 +190,8 @@ export type MafileImportRequestItem<Source = MafileSource> = Source & {
   mode?: 'auto' | 'standalone' | 'replace';
 };
 
+export type MafileItemResult = { ok: true } | { ok: false; error: string };
+
 export interface MafileImportResult {
   linked: number;
   addedStandalone: number;
@@ -197,6 +199,7 @@ export interface MafileImportResult {
   skipped: number;
   errors: string[];
   entryIds: string[];
+  mafileResults: MafileItemResult[];
 }
 
 export type ConfirmationKind =
@@ -443,6 +446,13 @@ export interface BulkImportResult {
   linkedMafiles?: number;
   addedStandalone?: number;
   errors: string[];
+  mafileResults: MafileItemResult[];
+  importedLineIndices: number[];
+}
+
+export interface ClipboardWriteOptions {
+  clearAfterMs?: number;
+  expiresAt?: number;
 }
 
 export interface AppSettings {

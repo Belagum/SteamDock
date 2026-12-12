@@ -499,6 +499,8 @@ test('pending status round-trips and an account rename preserves its old guard a
   assert.equal(built.pendingFinalize, true);
   assert.equal(parseGuardInput(formatMafileJson(built, { includeSession: false }))?.pendingFinalize, true);
   assert.equal(buildStoredGuardFromParsed(parseGuardInput(secret)!, { existing: built }).pendingFinalize, true);
+  const replacement = parseGuardInput(Buffer.alloc(20, 107).toString('base64'))!;
+  assert.equal(buildStoredGuardFromParsed(replacement, { existing: built }).pendingFinalize, undefined);
   const enrolled = parseGuardInput(JSON.stringify({ shared_secret: secret, fully_enrolled: true }));
   assert.equal(buildStoredGuardFromParsed(enrolled!, { existing: built }).pendingFinalize, undefined);
 

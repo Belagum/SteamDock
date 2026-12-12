@@ -6,7 +6,6 @@ import type {
   GuardMafileExportResult,
   GuardRefreshProgressEvent,
   MafileImportRequestItem,
-  MafileSource,
   PickedMafileItem,
 } from '@shared/types';
 import { type BrowserWindow, dialog } from 'electron';
@@ -66,7 +65,9 @@ import {
   previewGuardInput,
   syncSteamTimeOffset,
 } from './mafile';
-import { MAX_MAFILE_BYTES, resolveMafileItems, stagedMafiles, stagedMafileUnavailable } from './staged-mafiles';
+import {
+  invalidMafileInput, isMafileContent, isMafileSource, MAX_MAFILE_BYTES, resolveMafileItems, stagedMafiles, stagedMafileUnavailable,
+} from './staged-mafiles';
 
 const BULK_REFRESH_PAUSE_MS = 350;
 
@@ -261,13 +262,15 @@ export const registerGuardIpc = (ctx: GuardIpcContext): void => {
 
   handle('guard:sync-time', () => syncSteamTimeOffset(true));
 
-  handle('guard:preview', (_e, input: string | MafileSource) => {
-    if (input && typeof input === 'object' && typeof input.stagedId === 'string') {
+  handle('guard:preview', (_e, input: unknown) => {
+    if (isMafileContent(input)) return previewGuardInput(input);
+    if (!isMafileSource(input)) throw new Error(invalidMafileInput());
+    if (input.stagedId !== undefined) {
       const preview = stagedMafiles.preview(input.stagedId);
       if (!preview) throw new Error(stagedMafileUnavailable());
       return preview;
     }
-    return previewGuardInput(typeof input === 'string' ? input : input?.content ?? '');
+    return previewGuardInput(input.content);
   });
 
   handle('guard:discard-files', (_e, ids: string[]) => {
@@ -316,19 +319,24 @@ export const registerGuardIpc = (ctx: GuardIpcContext): void => {
   );
 
   handle('guard:import', async (_e, items: MafileImportRequestItem[]) => {
-    const batch = resolveMafileItems(Array.isArray(items) ? items : []);
-    let committed = false;
-    const result = await importMafiles(batch.items).then((result) => {
-      committed = result.entryIds.length > 0;
-      return result;
-    }).finally(() => batch.finish(committed));
-    result.skipped += batch.errors.length;
-    result.errors.unshift(...batch.errors);
-    for (const id of result.entryIds) {
-      clearVolatileMobileToken(id);
-      invalidateGuardSession(id);
+    const batch = resolveMafileItems(items);
+    if (!batch.ok) {
+      return {
+        linked: 0, addedStandalone: 0, replaced: 0, skipped: batch.errors.length,
+        errors: batch.errors.slice(0, 8), entryIds: [], mafileResults: [],
+      };
     }
-    return result;
+    try {
+      const result = await importMafiles(batch.items);
+      batch.finish(result.mafileResults);
+      for (const id of result.entryIds) {
+        clearVolatileMobileToken(id);
+        invalidateGuardSession(id);
+      }
+      return { ...result, mafileResults: batch.resultsForRequest(result.mafileResults) };
+    } finally {
+      batch.finish();
+    }
   });
 
   handle(

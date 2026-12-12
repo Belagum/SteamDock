@@ -57,7 +57,7 @@ Minimalist desktop Steam account switcher with refresh token (JWT) login, live S
 Prebuilt binaries are attached to [GitHub Releases](https://github.com/Belagum/SteamDock/releases):
 
 - **Windows (x64):** `SteamDock-Setup-*.exe` (installer), `SteamDock-Portable-*.exe` (single-file portable), `SteamDock-*-win-x64.zip` (unpacked portable archive)
-- **macOS (arm64 / x64):** `.dmg` and `.zip`
+- **macOS 13 Ventura or later (arm64 / x64):** `.dmg` and `.zip`
 - **Linux (x64):** `.AppImage`, `.deb`, and `.tar.gz`
 
 In packaged builds, **Settings → Updates** checks stable GitHub releases and shows release notes. The Windows installer edition can run a verified update from the app. Other builds can save a matching package after SteamDock verifies its SHA-256 hash. Automatic checks, reminders, and version skips are managed from the same window.
@@ -85,4 +85,5 @@ Run the Electron smoke test after `pnpm run build` in a desktop session. On head
 ## Notes
 
 - Built with Electron 45, React 19, Vite 6, TypeScript, `steam-user`, and `steam-session`.
+- Electron 45 requires macOS 13 Ventura or later.
 - All screenshots use dummy placeholder accounts and fake JWT values.

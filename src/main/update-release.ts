@@ -8,10 +8,16 @@ export const releasePage = 'https://github.com/Belagum/SteamDock/releases';
 export const latestRelease = 'https://api.github.com/repos/Belagum/SteamDock/releases/latest';
 const stableTag = /^v?((?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*))$/;
 const installedTag = /^([^+-]+)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
+const stableVersionDifference = (version: string, previous: string) => {
+  const parts = previous.split('.');
+  return version.split('.').map((part, index) => BigInt(part) - BigInt(parts[index]))
+    .find((part) => part !== 0n) ?? 0n;
+};
 
 interface Target {
   platform: string;
   arch: string;
+  osRelease?: string;
   variant?: 'installed' | 'portable' | 'appimage';
 }
 
@@ -35,11 +41,17 @@ export function parseRelease(raw: unknown, current: string, target: Target) {
   if (!installed || installedPrerelease?.split('.').some((part) => /^0\d+$/.test(part))) {
     return { status: 'no-release' } as const;
   }
-  const previous = installed.split('.');
-  const difference = version.split('.').map((part, index) => BigInt(part) - BigInt(previous[index]))
-    .find((part) => part !== 0n) ?? 0n;
+  const difference = stableVersionDifference(version, installed);
   if (difference < 0n || (difference === 0n && !installedPrerelease)) {
     return { status: 'current' } as const;
+  }
+
+  // SteamDock 1.3.1 switched to Electron 45, which requires macOS 13 (Darwin 22).
+  if (target.platform === 'darwin' && target.osRelease !== undefined) {
+    const kernelMajor = Number(/^(\d+)(?:\.|$)/.exec(target.osRelease)?.[1]);
+    if (kernelMajor < 22 && stableVersionDifference(version, '1.3.1') >= 0n) {
+      return { status: 'no-release' } as const;
+    }
   }
 
   const setup = `SteamDock-Setup-${version}.exe`;

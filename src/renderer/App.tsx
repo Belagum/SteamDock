@@ -1115,39 +1115,49 @@ export const App = () => {
     }
   };
 
-  const handleCopyLogin = (login: string) => {
-    void window.steamDock.copyText(login);
-    showToast('ok', l(`Логин скопирован: ${login}`, `Copied login: ${login}`));
-  };
-
-  const handleCopySteamId = (steamId: string) => {
-    void window.steamDock.copyText(steamId);
-    showToast('ok', l(`SteamID64 скопирован: ${steamId}`, `Copied SteamID64: ${steamId}`));
-  };
-
-  const handleCopyCs2Code = async (code: string): Promise<boolean> => {
+  const copyText = async (text: string, success: string, failure: string, expiresAt?: number): Promise<boolean> => {
     try {
-      await window.steamDock.copyText(code);
-      showToast('ok', l(`Код CS2 скопирован: ${code}`, `Copied CS2 friend code: ${code}`));
+      await window.steamDock.copyText(text, expiresAt === undefined ? undefined : { expiresAt });
+      showToast('ok', success);
       return true;
     } catch {
-      showToast('err', l('Не удалось скопировать код CS2', 'Could not copy CS2 friend code'));
+      showToast('err', failure);
       return false;
     }
   };
 
-  const handleCopyGuardCode = async (account: SteamAccountView) => {
+  const handleCopyLogin = (login: string) => copyText(login,
+    l(`Логин скопирован: ${login}`, `Copied login: ${login}`),
+    l('Не удалось скопировать логин', 'Could not copy login'));
+
+  const handleCopySteamId = (steamId: string) => copyText(steamId,
+    l(`SteamID64 скопирован: ${steamId}`, `Copied SteamID64: ${steamId}`),
+    l('Не удалось скопировать SteamID64', 'Could not copy SteamID64'));
+
+  const handleCopyCs2Code = (code: string) => copyText(code,
+    l(`Код CS2 скопирован: ${code}`, `Copied CS2 friend code: ${code}`),
+    l('Не удалось скопировать код CS2', 'Could not copy CS2 friend code'));
+
+  const copyGuardCode = (info: { code: string; expiresAt: number }) => copyText(info.code, guardCodeCopiedMessage(lang),
+    l('Не удалось скопировать код Steam Guard. Попробуйте ещё раз.', 'Could not copy Steam Guard code. Try again.'),
+    info.expiresAt);
+
+  const copyDisplayedGuardCode = async (entryId: string, displayedCode: string): Promise<boolean> => {
+    const info = guardClock.getCurrentCode(entryId);
+    if (info?.code === displayedCode) return copyGuardCode(info);
+    showToast('err', l('Код Steam Guard обновился. Попробуйте ещё раз.', 'The Steam Guard code changed. Try again.'));
+    return false;
+  };
+
+  const handleCopyGuardCode = async (account: SteamAccountView): Promise<boolean> => {
     try {
       const info = await window.steamDock.accounts.guardCode(account.id);
-      if (info && Date.now() < info.expiresAt) {
-        await window.steamDock.copyText(info.code);
-        showToast('ok', guardCodeCopiedMessage(lang));
-        return;
-      }
+      if (info) return copyGuardCode(info);
     } catch {
-      // Report both clipboard errors and failures to obtain a fresh code.
+      // Report failures to obtain a fresh code below.
     }
     showToast('err', l('Не удалось получить код Guard', 'Could not get Steam Guard code'));
+    return false;
   };
 
   const handleUpdateSettings = async (patch: Partial<AppSettings>) => {
@@ -1303,6 +1313,7 @@ export const App = () => {
               launchBusy={loggingInId !== null}
               onToast={showToast}
               onCopyCs2Code={handleCopyCs2Code}
+              onCopyGuardCode={copyDisplayedGuardCode}
               onSearchChange={() => setContextMenu(null)}
               onPinMenu={(account, x, y) => setContextMenu({
                 seq: ++contextMenuSeq.current, kind: 'guard', source: account.source,
@@ -1566,7 +1577,7 @@ export const App = () => {
                         isChecking={checkingIds.has(acc.id)}
                         guardCode={guardClock.codes[acc.id] ?? null}
                         guardTimeOffsetSec={guardClock.timeOffsetSec}
-                        getCurrentGuardCode={() => guardClock.getCurrentCode(acc.id)}
+                        onCopyGuardCode={(code) => copyDisplayedGuardCode(acc.id, code)}
                         pendingConfirmations={guardPendingById[acc.id] ?? 0}
                         loginStep={loggingInId === acc.id ? loginStep : null}
                         anyBusy={loggingInId !== null}
@@ -1857,10 +1868,16 @@ export const App = () => {
             setAddModal((s) => ({ ...s, open: false, initialLogin: undefined }));
             setEditing(null);
           }}
-          onSaved={(msg) => {
-            setAddModal((s) => ({ ...s, open: false, initialLogin: undefined }));
-            setEditing(null);
-            void refreshAll().then(() => guardClock.refreshCodes());
+          onSaved={(msg, keepOpen) => {
+            if (!keepOpen) {
+              setAddModal((s) => ({ ...s, open: false, initialLogin: undefined }));
+              setEditing(null);
+            }
+            void guardClock.refreshCodes();
+            void refreshAll().catch(() => showToast('err', l(
+              'Изменения сохранены, но не удалось обновить списки',
+              'Changes saved, but the account lists could not be refreshed',
+            )));
             showToast('ok', msg);
           }}
         />
@@ -2078,7 +2095,7 @@ export const App = () => {
               : { ...pin, source: acc.source === 'vault' ? 'vault' : 'guard', id: acc.id, expectedLogin: acc.login };
             return (
               <ContextMenu
-                key={menuSeq}
+                key={`context-menu-${menuSeq}`}
                 x={contextMenu.x}
                 y={contextMenu.y}
                 headerTitle={acc.label}
@@ -2334,7 +2351,7 @@ export const App = () => {
         })()}
 
       {toast && (
-        <div key={toast.id} className={`toast ${toast.kind}`} role="status">
+        <div key={`toast-${toast.id}`} className={`toast ${toast.kind}`} role="status">
           {toast.kind === 'ok' ? (
             <CheckCircle2 size={14.5} style={{ color: 'var(--ok)', flexShrink: 0 }} />
           ) : (

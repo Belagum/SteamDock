@@ -1,18 +1,19 @@
-import { useEffect, useState } from 'react';
-import { type MafilePreview, previewForText } from './mafileInput';
+import type { GuardPreviewInfo } from '@shared/types';
+import { useEffect, useMemo, useState } from 'react';
 
 export const useMafilePreview = (raw: string, onError: (message: string) => void) => {
   const trimmed = raw.trim();
-  const [preview, setPreview] = useState<MafilePreview | null>(null);
-  const info = previewForText(preview, trimmed);
+  const request = useMemo(() => ({}), [trimmed]);
+  const [preview, setPreview] = useState<{ request: object; info: GuardPreviewInfo } | null>(null);
 
   useEffect(() => {
-    if (!trimmed || info) return;
+    setPreview(null);
+    if (!trimmed) return;
 
     let current = true;
     const timer = setTimeout(() => {
       void window.steamDock.guard.preview(trimmed).then((result) => {
-        if (current) setPreview({ raw: trimmed, info: result });
+        if (current) setPreview({ request, info: result });
       }).catch((err) => {
         if (current) onError(err instanceof Error ? err.message : String(err));
       });
@@ -21,7 +22,7 @@ export const useMafilePreview = (raw: string, onError: (message: string) => void
       current = false;
       clearTimeout(timer);
     };
-  }, [trimmed, info, onError]);
+  }, [trimmed, request, onError]);
 
-  return { info };
+  return { info: preview?.request === request ? preview.info : null };
 };

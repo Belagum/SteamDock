@@ -128,12 +128,14 @@ export const GuardLifecycleModal = ({
     }
   };
 
-  const copyRcode = async (code: string) => {
+  const copyRcode = async (code: string): Promise<boolean> => {
     try {
       await window.steamDock.copyText(code, 30_000);
       onToast('ok', l('R-код скопирован', 'R-code copied'));
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      return true;
+    } catch {
+      onToast('err', l('Не удалось скопировать R-код', 'Could not copy the R-code'));
+      return false;
     }
   };
 

@@ -1,17 +1,32 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { access, mkdtemp, readFile, rm } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
-import { basename, isAbsolute, join } from 'node:path';
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const main = new URL('../out/main/index.js', import.meta.url);
 const renderer = new URL('../out/renderer/index.html', import.meta.url);
 const profilePrefix = 'steamdock-smoke-';
 const success = '[electron-smoke] passed';
+
+async function terminateTree(child) {
+  if (!child.pid) return;
+  if (process.platform === 'win32') {
+    await new Promise((done) => {
+      execFile('taskkill', ['/T', '/F', '/PID', String(child.pid)], { timeout: 3_000, windowsHide: true }, (error) => {
+        if (error) child.kill('SIGKILL');
+        done();
+      });
+    });
+  } else {
+    try { process.kill(-child.pid, 'SIGKILL'); }
+    catch (error) { if (error.code !== 'ESRCH') child.kill('SIGKILL'); }
+  }
+}
 
 async function launch() {
   for (const file of [main, renderer, new URL('../out/preload/index.cjs', import.meta.url)]) {
@@ -24,14 +39,30 @@ async function launch() {
   }
 
   const executable = process.env.ELECTRON_EXEC_PATH || createRequire(import.meta.url)('electron');
-  const profile = await mkdtemp(join(tmpdir(), profilePrefix));
+  const profileRoot = resolve(tmpdir());
+  let profile;
+  let timer;
+  let stopped;
+  let interrupt;
+  const interruption = new Promise((resolve) => { interrupt = resolve; });
+  const stop = (reason) => {
+    stopped ??= reason;
+    interrupt(stopped);
+  };
+  const onInterrupt = () => stop('SIGINT');
+  const onTerminate = () => stop('SIGTERM');
+  process.on('SIGINT', onInterrupt);
+  process.on('SIGTERM', onTerminate);
   try {
+    profile = await mkdtemp(join(profileRoot, profilePrefix));
+    if (stopped) return;
     const env = { ...process.env, STEAMDOCK_SMOKE_PROFILE: profile };
     delete env.ELECTRON_RUN_AS_NODE;
     delete env.ELECTRON_NO_SANDBOX;
     delete env.ELECTRON_RENDERER_URL;
     const child = spawn(executable, [fileURLToPath(import.meta.url), `--user-data-dir=${profile}`], {
       env,
+      detached: process.platform !== 'win32',
       stdio: ['ignore', 'pipe', 'inherit'],
     });
     let output = '';
@@ -41,22 +72,35 @@ async function launch() {
       process.stdout.write(chunk);
     });
 
-    let timedOut = false;
-    const timer = setTimeout(() => {
-      timedOut = true;
-      child.kill('SIGKILL');
-    }, 30_000);
-    try {
-      const [code, signal] = await once(child, 'close');
-      assert(!timedOut, 'Electron smoke exceeded 30 seconds');
-      assert.equal(code, 0, `Electron exited with ${signal ?? code}`);
-      assert(output.split(/\r?\n/).includes(success), 'Electron exited before smoke checks completed');
-    } finally {
-      clearTimeout(timer);
+    let closed = false;
+    const close = once(child, 'close').then((result) => {
+      closed = true;
+      return result;
+    });
+    timer = setTimeout(() => stop('timeout'), 30_000);
+    const result = await Promise.race([close, interruption]);
+    if (typeof result === 'string') {
+      await terminateTree(child);
+      if (!closed) await once(child, 'close', { signal: AbortSignal.timeout(3_000) }).catch(() => {});
+      child.stdout.destroy();
+      child.unref();
+      assert(result !== 'timeout', 'Electron smoke exceeded 30 seconds');
+      return;
     }
+    const [code, signal] = result;
+    assert.equal(code, 0, `Electron exited with ${signal ?? code}`);
+    assert(output.split(/\r?\n/).includes(success), 'Electron exited before smoke checks completed');
   } finally {
-    // mkdtemp created this directory exclusively for this run.
-    await rm(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    clearTimeout(timer);
+    try {
+      if (profile && dirname(profile) === profileRoot && basename(profile).startsWith(profilePrefix)) {
+        await rm(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+      }
+    } finally {
+      process.off('SIGINT', onInterrupt);
+      process.off('SIGTERM', onTerminate);
+      if (stopped === 'SIGINT' || stopped === 'SIGTERM') process.exitCode = stopped === 'SIGINT' ? 130 : 143;
+    }
   }
 }
 

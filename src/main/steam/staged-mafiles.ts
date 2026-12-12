@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import type { MafileSource, PickedMafileItem } from '@shared/types';
+import type { MafileImportRequestItem, MafileItemResult, MafileSource, PickedMafileItem } from '@shared/types';
 import { m } from '../i18n';
 import { previewGuardInput } from './mafile';
 
@@ -19,6 +19,18 @@ interface StagedEntry {
 export const stagedMafileUnavailable = () =>
   m('Выбранный .maFile недоступен. Выберите файл снова.', 'The selected .maFile is unavailable. Select it again.');
 
+export const invalidMafileInput = () => m('Некорректные данные .maFile', 'Invalid .maFile input');
+
+export const isMafileContent = (value: unknown): value is string =>
+  typeof value === 'string' && Buffer.byteLength(value) <= MAX_MAFILE_BYTES;
+
+export const isMafileSource = (input: unknown): input is MafileSource => {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) return false;
+  const { stagedId, content } = input as Partial<MafileSource>;
+  return stagedId === undefined ? isMafileContent(content)
+    : typeof stagedId === 'string' && stagedId.trim().length > 0 && content === undefined;
+};
+
 class StagedMafiles {
   private readonly entries = new Map<string, StagedEntry>();
   generation = 0;
@@ -35,6 +47,12 @@ class StagedMafiles {
     for (const id of this.entries.keys()) this.discard(id);
   }
 
+  private expirationTimer(id: string) {
+    const timer = setTimeout(() => this.discard(id), TTL_MS);
+    timer.unref();
+    return timer;
+  }
+
   stage(name: string, content: string, scope?: number): PickedMafileItem {
     if (Buffer.byteLength(content) > MAX_MAFILE_BYTES) {
       throw new Error(m('Файл слишком большой (> 512 КБ)', 'File is too large (> 512 KB)'));
@@ -43,8 +61,11 @@ class StagedMafiles {
     for (const [id, entry] of this.entries) {
       if (now >= entry.expiresAt) {
         this.discard(id);
-      } else if (scope !== undefined && entry.scope === scope &&
+      } else if (entry.scope === scope &&
                  name === entry.file.name && content === entry.content) {
+        clearTimeout(entry.timer);
+        entry.expiresAt = now + TTL_MS;
+        entry.timer = this.expirationTimer(id);
         return entry.file;
       }
     }
@@ -53,8 +74,7 @@ class StagedMafiles {
     }
     const stagedId = randomUUID();
     const file = { name, stagedId, preview: previewGuardInput(content) };
-    const timer = setTimeout(() => this.discard(stagedId), TTL_MS);
-    timer.unref();
+    const timer = this.expirationTimer(stagedId);
     this.entries.set(stagedId, { file, content, scope, expiresAt: Date.now() + TTL_MS, timer, busy: false });
     return file;
   }
@@ -89,28 +109,83 @@ class StagedMafiles {
 
 export const stagedMafiles = new StagedMafiles();
 
-export const resolveMafileItems = <T extends MafileSource & { name?: string }>(items: T[]) => {
-  const resolved: (Omit<T, 'stagedId' | 'content'> & { content: string })[] = [];
-  const acquired: ((committed: boolean) => void)[] = [];
+const validMetadata = (item: MafileImportRequestItem, kind: 'guard' | 'bulk') => {
+  if (item.name !== undefined && typeof item.name !== 'string') return false;
+  const target = [item.targetAccountId, item.targetLogin, item.targetSteamId, item.targetLabel];
+  if (kind === 'bulk') {
+    // Native selections supply their own file name. Dropped files must supply it for matching.
+    return (item.stagedId !== undefined || Boolean(item.name?.trim())) &&
+      item.mode === undefined && target.every((value) => value === undefined);
+  }
+  return target.every((value) => value === undefined || typeof value === 'string') &&
+    (item.targetAccountId === undefined || item.targetAccountId.trim().length > 0) &&
+    (item.mode === undefined || ['auto', 'standalone', 'replace'].includes(item.mode));
+};
+
+export const resolveMafileItems = <T extends MafileImportRequestItem>(items: T[], kind: 'guard' | 'bulk' = 'guard') => {
+  const failure = (errors: string[]) => ({ ok: false as const, errors });
+  if (!Array.isArray(items)) return failure([invalidMafileInput()]);
+
   const errors: string[] = [];
-  for (const item of items) {
-    if (!item || typeof item !== 'object') continue;
-    const { stagedId, content, ...metadata } = item;
-    if (stagedId === undefined) {
-      resolved.push({ ...metadata, content: typeof content === 'string' ? content : '' });
-      continue;
+  for (const [index, item] of items.entries()) {
+    const label = typeof item?.name === 'string' && item.name ? item.name : m('Запись ', 'Item ') + (index + 1);
+    const hasStagedId = item?.stagedId !== undefined;
+    if (!isMafileSource(item)) {
+      errors.push(`${label}. ${hasStagedId ? stagedMafileUnavailable() : invalidMafileInput()}`);
+    } else if (!validMetadata(item, kind)) {
+      errors.push(`${label}. ${invalidMafileInput()}`);
     }
-    const file = typeof stagedId === 'string' ? stagedMafiles.acquire(stagedId) : undefined;
-    if (!file) {
-      errors.push(item.name ? item.name + '. ' + stagedMafileUnavailable() : stagedMafileUnavailable());
-      continue;
+  }
+  if (errors.length) return failure(errors);
+
+  const resolved: (Omit<T, 'stagedId' | 'content'> & { content: string })[] = [];
+  const acquired = new Map<string, {
+    file: NonNullable<ReturnType<StagedMafiles['acquire']>>;
+    indices: Set<number>;
+  }>();
+  const seen = new Map<string, number>();
+  const originalIndices: number[] = [];
+  const finish = (results: readonly MafileItemResult[] = []) => {
+    for (const { file, indices } of acquired.values()) {
+      file.finish([...indices].some((index) => results[index]?.ok));
     }
-    acquired.push(file.finish);
-    resolved.push({ ...metadata, name: file.name, content: file.content });
+    acquired.clear();
+  };
+
+  try {
+    for (const { stagedId, content, ...metadata } of items) {
+      let lease = stagedId === undefined ? undefined : acquired.get(stagedId);
+      if (stagedId !== undefined && !lease) {
+        const file = stagedMafiles.acquire(stagedId);
+        if (!file) {
+          finish();
+          return failure([metadata.name ? `${metadata.name}. ${stagedMafileUnavailable()}` : stagedMafileUnavailable()]);
+        }
+        lease = { file, indices: new Set() };
+        acquired.set(stagedId, lease);
+      }
+      const name = lease?.file.name ?? metadata.name;
+      // File.text() strips the UTF-8 BOM, while Buffer.toString() preserves it.
+      const source = (lease?.file.content ?? content!).replace(/^\uFEFF/, '');
+      const key = JSON.stringify([name, source, metadata.targetAccountId, metadata.targetLogin,
+        metadata.targetSteamId, metadata.targetLabel, metadata.mode ?? 'auto']);
+      let index = seen.get(key);
+      if (index === undefined) {
+        index = resolved.length;
+        seen.set(key, index);
+        resolved.push({ ...metadata, name, content: source });
+      }
+      originalIndices.push(index);
+      lease?.indices.add(index);
+    }
+  } catch (err) {
+    finish();
+    throw err;
   }
   return {
+    ok: true as const,
     items: resolved,
-    errors,
-    finish: (committed: boolean) => { for (const finish of acquired) finish(committed); },
+    finish,
+    resultsForRequest: (results: readonly MafileItemResult[]) => originalIndices.map((index) => results[index]!),
   };
 };

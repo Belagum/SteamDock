@@ -2,6 +2,7 @@ import { execFile, spawn, type ChildProcess, type SpawnOptions } from 'node:chil
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { chmod, lstat, mkdir, mkdtemp, open, readFile, readdir, realpath, rename, rm, writeFile } from 'node:fs/promises';
+import { release as osRelease } from 'node:os';
 import { dirname, isAbsolute, join, relative, sep } from 'node:path';
 import { promisify } from 'node:util';
 import { app, dialog, shell, type BrowserWindow } from 'electron';
@@ -154,7 +155,7 @@ export function registerUpdates(
         }
         const result = response.status === 404 ? { status: 'no-release' } as const
           : parseRelease(await response.json(), currentVersion, {
-              platform: process.platform, arch: process.arch,
+              platform: process.platform, arch: process.arch, osRelease: osRelease(),
               variant: await scope ? 'installed' : process.env.PORTABLE_EXECUTABLE_FILE ? 'portable'
                 : process.env.APPIMAGE ? 'appimage' : undefined,
             });

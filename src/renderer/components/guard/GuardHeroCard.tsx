@@ -10,11 +10,12 @@ import {
   QrCode,
   RefreshCw,
 } from 'lucide-react';
-import { useMemo, useState } from 'react';
+import { useMemo } from 'react';
 import { useI18n } from '../../i18n';
 import { Cs2FriendCodeButton } from '../Cs2FriendCodeButton';
 import { Tooltip } from '../Tooltip';
 import { guardAvatarStyleFor, guardInitialsFor } from './guardAvatar';
+import { useGuardCopy } from './useGuardCopy';
 import { useGuardRemainingSeconds } from './useGuardRemainingSeconds';
 
 interface GuardHeroCardProps {
@@ -24,7 +25,7 @@ interface GuardHeroCardProps {
   timeSyncedAt: number | null;
   syncingTime: boolean;
   onSyncTime: () => void;
-  onCopyCode: (code: string) => boolean;
+  onCopyCode: (code: string) => Promise<boolean>;
   onCopyCs2Code: (code: string) => Promise<boolean>;
   onOpenQr: () => void;
   onOpenConnectSession: () => void;
@@ -39,20 +40,13 @@ const GuardTotpCard = ({
 }: Pick<GuardHeroCardProps, 'code' | 'timeOffsetSec' | 'timeSyncedAt' | 'syncingTime' |
   'onSyncTime' | 'onCopyCode' | 'onOpenQr'>) => {
   const { l } = useI18n();
-  const [copied, setCopied] = useState(false);
+  const { copied, copy: handleCopy } = useGuardCopy(code, onCopyCode);
   const remainingSeconds = useGuardRemainingSeconds(timeOffsetSec);
   const radius = 11;
   const circumference = 2 * Math.PI * radius;
   const pct = Math.max(0, Math.min(1, remainingSeconds / 30));
   const dashOffset = circumference * (1 - pct);
   const low = Boolean(code) && remainingSeconds <= 6;
-
-  const handleCopy = () => {
-    if (!code) return;
-    if (!onCopyCode(code)) return;
-    setCopied(true);
-    setTimeout(() => setCopied(false), 1400);
-  };
 
   const formattedOffset =
     timeSyncedAt === null
@@ -308,6 +302,7 @@ export const GuardHeroCard = ({
       )}
 
       <GuardTotpCard
+        key={entry.id}
         code={code}
         timeOffsetSec={timeOffsetSec}
         timeSyncedAt={timeSyncedAt}

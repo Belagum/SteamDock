@@ -59,7 +59,8 @@ test('Chromium renders the 780×460 layout and handles pinning, refresh, and con
     readFile(join(directory, 'fixture.js'), 'utf8'),
   ]);
   const fixture = `<!doctype html><meta charset="utf-8"><style>${css}</style><div id="root"></div>` +
-    "<script>addEventListener('error', event => parent.postMessage(event.message, '*'));</script>" +
+    "<script>addEventListener('error', event => parent.postMessage(event.message, '*'));" +
+    "addEventListener('unhandledrejection', event => parent.postMessage(String(event.reason), '*'));</script>" +
     `<script>${script.replace(/<\/script/gi, '<\\/script')}</script>`;
   // An iframe fixes the CSS viewport independently of the browser's native window decorations.
   await writeFile(html, `<!doctype html><meta charset="utf-8"><output id="result">PENDING</output>
@@ -67,7 +68,10 @@ test('Chromium renders the 780×460 layout and handles pinning, refresh, and con
     <script>
       const frame = document.querySelector('iframe');
       addEventListener('message', event => {
-        if (event.source === frame.contentWindow) document.querySelector('#result').textContent = event.data;
+        const output = document.querySelector('#result');
+        if (event.source === frame.contentWindow && (output.textContent === 'PENDING' || output.textContent === 'PASS')) {
+          output.textContent = event.data;
+        }
       });
       frame.srcdoc = ${JSON.stringify(fixture).replace(/</g, '\\u003c')};
     </script>`);

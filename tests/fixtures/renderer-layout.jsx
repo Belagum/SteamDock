@@ -4,12 +4,15 @@ import { flushSync } from 'react-dom';
 import { createRoot } from 'react-dom/client';
 import { App } from '../../src/renderer/App';
 import { AccountRow } from '../../src/renderer/components/AccountRow';
+import { AddAccountModal } from '../../src/renderer/components/AddAccountModal';
 import { ContextMenu } from '../../src/renderer/components/ContextMenu';
 import { PcAccountRow } from '../../src/renderer/components/PcAccountRow';
 import { GuardHeroCard } from '../../src/renderer/components/guard/GuardHeroCard';
+import { GuardImportModal } from '../../src/renderer/components/guard/GuardImportModal';
 import { GuardKeysPane } from '../../src/renderer/components/guard/GuardKeysPane';
 import { useGuardClock } from '../../src/renderer/components/guard/useGuardClock';
 import { useGuardRemainingSeconds } from '../../src/renderer/components/guard/useGuardRemainingSeconds';
+import { useMafilePreview } from '../../src/renderer/components/useMafilePreview';
 import { I18nProvider } from '../../src/renderer/i18n';
 import { getGuardTime } from '../../src/shared/guard-time';
 import '../../src/renderer/styles/global.css';
@@ -67,7 +70,7 @@ const action = (label) => [...document.querySelectorAll('.context-menu-item')]
 const switchTab = (index) => click(document.querySelectorAll('.mode-rail-btn')[index]);
 const changeInput = (input, value) => flushSync(() => {
   input.focus();
-  Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, value);
+  Object.getOwnPropertyDescriptor(Object.getPrototypeOf(input), 'value').set.call(input, value);
   input.dispatchEvent(new Event('input', { bubbles: true }));
 });
 
@@ -225,6 +228,21 @@ const testAppPins = async (lang) => {
   let firstWrite = true;
   let launched;
   let copied;
+  let copyOptions;
+  let copyGate;
+  const toast = () => find('.toast')?.textContent;
+  const guardCopyError = isRu ? 'Не удалось скопировать код Steam Guard. Попробуйте ещё раз.'
+    : 'Could not copy Steam Guard code. Try again.';
+  const rejectCopy = async (button, value, message, copiedSelector) => {
+    copied = undefined;
+    const pending = copyGate = deferred();
+    click(button);
+    await waitFor(() => copied === value, 'Copy did not reach the clipboard');
+    check(!find('.toast.ok') && (!copiedSelector || !find(copiedSelector)), 'Pending clipboard write appeared successful');
+    pending.reject(new Error('Sensitive clipboard failure details'));
+    await waitFor(() => toast() === message, 'Clipboard rejection did not show a safe localized error');
+    check(!copiedSelector || !find(copiedSelector), 'Failed clipboard write set the copied state');
+  };
   window.steamDock = {
     accounts: {
       list: () => learning ? learnedVault.promise : stallVault ? (stallVault = false, staleVault.promise) : Promise.resolve(vaultRows),
@@ -271,7 +289,13 @@ const testAppPins = async (lang) => {
     },
     updates: { onState: subscribe, get: async () => undefined },
     window: { onMaximizedChanged: subscribe, isMaximized: async () => false },
-    copyText: async (value) => { copied = value; return true; },
+    copyText: async (value, options) => {
+      copied = value;
+      copyOptions = options;
+      const pending = copyGate;
+      copyGate = undefined;
+      await pending?.promise;
+    },
   };
 
   render(<App />);
@@ -353,6 +377,17 @@ const testAppPins = async (lang) => {
   changeInput(vaultSearch, '');
   vaultSearch.blur();
 
+  const vaultRow = find('.account-row');
+  flushSync(() => rightClick(vaultRow));
+  await rejectCopy(action(isRu ? 'Скопировать логин' : 'Copy login'), linked.login,
+    isRu ? 'Не удалось скопировать логин' : 'Could not copy login');
+  flushSync(() => rightClick(vaultRow));
+  await rejectCopy(action(isRu ? 'Скопировать SteamID64' : 'Copy SteamID64'), steamId,
+    isRu ? 'Не удалось скопировать SteamID64' : 'Could not copy SteamID64');
+  await waitFor(() => !find('.context-menu'), 'Copy context menu did not close');
+  await rejectCopy(vaultRow.querySelector('.guard-pill'), 'ABCDE', guardCopyError, '.guard-pill.copied');
+  check(Number.isFinite(copyOptions?.expiresAt), 'Vault Guard copy did not pass its deadline');
+
   switchTab(1);
   await waitFor(() => find('.account-row .acc-label')?.textContent === linked.label, 'PC did not show the shared pin');
   assertNoRowPinButton();
@@ -400,21 +435,30 @@ const testAppPins = async (lang) => {
   check(guardCode && linkedItem.querySelector('.guard-pin-badge').getBoundingClientRect().right <= guardCode.getBoundingClientRect().left,
     'Guard pin badge overlaps or hides the code');
   const otherCode = [...document.querySelectorAll('.guard-item-code')].find((button) => button !== guardCode);
+  await rejectCopy(otherCode, 'FGHIJ', guardCopyError, '.guard-item-code.copied');
+  await rejectCopy(find('.guard-totp-copy-area'), 'ABCDE', guardCopyError, '.guard-totp-stage.is-copied');
   click(otherCode);
-  check(copied === 'FGHIJ' && linkedItem.classList.contains('active'), 'Copying a Guard code changed the current selection');
   const copiedMessage = lang === 'ru' ? 'Код Guard скопирован' : 'Guard code copied';
-  check(find('.toast')?.textContent === copiedMessage, 'Guard sidebar toast exposed the copied code');
+  await waitFor(() => copied === 'FGHIJ' && otherCode.classList.contains('copied') && toast() === copiedMessage,
+    'Guard sidebar did not confirm the async clipboard write safely');
+  check(linkedItem.classList.contains('active'), 'Copying a Guard code changed the current selection');
   click(find('.guard-totp-copy-area'));
-  check(copied === 'ABCDE' && find('.toast')?.textContent === copiedMessage, 'Guard detail toast exposed the copied code');
+  await waitFor(() => copied === 'ABCDE' && find('.guard-totp-stage.is-copied') && toast() === copiedMessage,
+    'Guard detail did not confirm the async clipboard write safely');
   const standaloneItem = otherCode.closest('.guard-list-item');
   flushSync(() => rightClick(standaloneItem));
   click(action(unpin));
   assertRequest({ source: 'guard', id: secondGuard.id, expectedKey: secondGuard.pinKey, expectedLogin: secondGuard.login, pinned: false }, 4);
   await waitFor(() => !standaloneItem.querySelector('.guard-pin-badge'), 'Standalone Guard did not unpin');
+  // The menu and toast sequence numbers coincide here. Both siblings must survive reconciliation independently.
+  const pinToast = find('.toast');
   flushSync(() => rightClick(standaloneItem));
+  check(pinToast && find('.toast') === pinToast && action(pin), 'Guard menu replaced the pin notification');
   const guardSearch = find('.guard-sidebar-search input');
   changeInput(guardSearch, 'example');
-  check(!find('.context-menu') && document.activeElement === guardSearch, 'Guard search left the menu open or stole input focus');
+  check(!find('.context-menu') && document.activeElement === guardSearch,
+    `Guard search left the menu open (${!!find('.context-menu')}) or stole input focus (${document.activeElement?.className})`);
+  check(find('.toast') === pinToast && !standaloneItem.isConnected, 'Guard search lost the toast or failed to filter the menu target');
   changeInput(guardSearch, '');
   guardSearch.blur();
   const unlinked = [...document.querySelectorAll('.guard-list-item.muted')]
@@ -617,7 +661,7 @@ const testGuardTiming = async () => {
       const next = [...timers].filter(([, timer]) => timer.at <= stop).sort((a, b) => a[1].at - b[1].at)[0];
       if (!next) break;
       const [id, timer] = next;
-      now = timer.at;
+      now = Math.max(now, timer.at);
       timers.delete(id);
       timer.run();
     }
@@ -678,6 +722,50 @@ const testGuardTiming = async () => {
     await waitFor(() => clock.codes.second === 'ABCDE', 'New Guard slot did not load at the offset boundary');
     check(requests === 5 && countdown() === '30', 'Guard codes did not follow the offset slot boundary');
 
+    const beforeJump = clock.getCurrentCode('second').expiresAt;
+    now += 60_000;
+    check(clock.getCurrentCode('second') === null, 'Copy returned a code from before the wall-clock jump');
+    advance(0);
+    await waitFor(() => clock.getCurrentCode('second')?.expiresAt === beforeJump + 60_000,
+      'Guard slot did not refresh on the next visible tick after the wall-clock jump');
+    check(requests === 6 && clock.codes.second === 'ABCDE', 'Visible clock jump did not update displayed Guard codes');
+    now += 60_000;
+    flushSync(() => window.dispatchEvent(new Event('focus')));
+    await waitFor(() => clock.getCurrentCode('second')?.expiresAt === beforeJump + 120_000,
+      'Window focus did not refresh the Guard slot before another tick');
+    check(requests === 7 && visibility === 'visible', 'Focus refresh depended on a visibility transition');
+
+    const snapshot = window.steamDock.guard.codesSnapshot;
+    const oldSnapshot = deferred();
+    window.steamDock.guard.codesSnapshot = () => oldSnapshot.promise;
+    let refreshing;
+    flushSync(() => { refreshing = clock.refreshCodes(); });
+    check(!clock.codes.second && !clock.getCurrentCode('second'), 'Replacing a Guard retained the old code during reload');
+    setVisibility('hidden');
+    await clock.refreshCodes();
+    oldSnapshot.resolve(await snapshot());
+    await refreshing;
+    check(!clock.getCurrentCode('second'), 'An older request restored a replaced code while hidden');
+    window.steamDock.guard.codesSnapshot = async () => ({ ...await snapshot(), codes: { second: 'FGHIJ' } });
+    setVisibility('visible');
+    await waitFor(() => clock.codes.second === 'FGHIJ', 'Same-ID replacement did not load when visible again');
+
+    const pendingCopy = deferred();
+    const hero = (id, code) => <GuardHeroCard
+      entry={{ id, label: id, login: id, source: 'standalone', capabilities: {} }}
+      code={code} timeOffsetSec={0} timeSyncedAt={null} onCopyCode={() => pendingCopy.promise}
+    />;
+    render(hero('first', 'ABCDE'));
+    click(find('.guard-totp-copy-area'));
+    render(hero('second', 'ABCDE'));
+    pendingCopy.resolve(true);
+    await delay(16);
+    check(!find('.guard-totp-stage.is-copied'), 'A delayed copy marked a different account as copied');
+    click(find('.guard-totp-copy-area'));
+    await waitFor(() => find('.guard-totp-stage.is-copied'), 'The current account did not show copy feedback');
+    render(hero('second', 'FGHIJ'));
+    check(!find('.guard-totp-stage.is-copied'), 'A new code inherited feedback for the previous time slot');
+
     const rcode = 'R12345';
     const uri = 'otpauth://totp/Steam:example';
     const slow = deferred();
@@ -688,11 +776,12 @@ const testGuardTiming = async () => {
       rcodeReads++;
       return rcode;
     };
+    const messages = [];
     const pane = (id) => (
       <GuardKeysPane entry={{
         id, source: 'standalone', label: id, login: id, note: '', hasUri: true,
         capabilities: { hasRevocationCode: true, hasTotp: true },
-      }} totalGuardCount={2} onToast={noop} />
+      }} totalGuardCount={2} onToast={(kind, message) => messages.push([kind, message])} />
     );
     const rcodeText = () => find('.guard-rcode-val')?.textContent;
     const uriText = () => find('.guard-uri-box code')?.textContent;
@@ -700,6 +789,17 @@ const testGuardTiming = async () => {
     click(find('[aria-label="Reveal R-code"]'));
     click(find('.guard-uri-row button'));
     await waitFor(() => rcodeText() === rcode && uriText() === uri, 'Guard secrets did not reveal');
+    for (const [label, expected] of [['R-code', rcode], ['otpauth URI', uri]]) {
+      const write = deferred();
+      let args;
+      window.steamDock.copyText = (...values) => { args = values; return write.promise; };
+      click(find(`[aria-label="Copy ${label}"]`));
+      check(args?.[0] === expected && args[1] === 30_000 && !messages.length, 'Secret copy bypassed the timer or confirmed too early');
+      write.reject(new Error(expected));
+      await waitFor(() => messages.length === 1, 'Secret clipboard failure was not reported');
+      const [kind, message] = messages.pop();
+      check(kind === 'err' && !message.includes(expected), 'Secret clipboard failure leaked the value or reported success');
+    }
     advance(29_999);
     check(rcodeText() === rcode && uriText() === uri, 'Guard secrets hid before 30 seconds');
     advance(1);
@@ -759,6 +859,126 @@ const testGuardTiming = async () => {
   }
 };
 
+const testMafilePreviewReset = async () => {
+  const pending = deferred();
+  const reads = [];
+  window.steamDock = {
+    guard: { preview: async (text) => {
+      reads.push(text);
+      return text === 'slow' ? pending.promise : { accountName: text };
+    } },
+  };
+  const Probe = ({ text, picked }) => {
+    const { info } = useMafilePreview(picked ? '' : text, noop);
+    return <output>{(picked ?? info)?.accountName}</output>;
+  };
+  const output = () => find('output').textContent;
+  render(<Probe text="  pasted  " />);
+  await waitFor(() => output() === 'pasted', 'Mafile preview did not load');
+  render(<Probe text="" />);
+  check(output() === '', 'Clearing the field retained the preview');
+  render(<Probe text="pasted" />);
+  check(output() === '', 'Reentering the same text reused its old preview');
+  await waitFor(() => output() === 'pasted', 'Reentered input was not previewed');
+  render(<Probe text="slow" />);
+  await waitFor(() => reads.includes('slow'), 'The pending pasted preview never started');
+  render(<Probe text="slow" picked={{ accountName: 'picked' }} />);
+  pending.resolve({ accountName: 'wrong' });
+  await delay(16);
+  check(output() === 'picked', 'A delayed pasted preview overrode the native selection');
+  render(<Probe text="" />);
+  check(output() === '', 'Clearing the native selection restored the pasted preview');
+  check(reads.filter((value) => value === 'pasted').length === 2, 'The hook retained a pasted preview after clearing');
+  render(null);
+};
+
+const testPartialMafileImport = async () => {
+  const files = ['accepted', 'rejected'].map((name) => ({
+    name: `${name}.maFile`, stagedId: name, preview: { valid: true, accountName: name },
+  }));
+  const conflict = 'The rejected file belongs to a different Steam account';
+  const firstResults = [{ ok: true }, { ok: false, error: conflict }];
+  const pendingPicker = deferred();
+  let bulkCalls = 0;
+  let guardCalls = 0;
+  const checkRetry = (items) => check(items.length === 1 && items[0].stagedId === 'rejected', 'Retry included an imported file');
+  window.steamDock = {
+    accounts: { bulkImport: async (input, { mafiles }) => {
+      if (++bulkCalls === 1) {
+        check(mafiles.length === 2, 'Bulk import did not receive both files');
+        return { added: 1, addedStandalone: 1, skipped: 2, errors: [conflict], mafileResults: firstResults, importedLineIndices: [0] };
+      }
+      if (bulkCalls === 2) {
+        checkRetry(mafiles);
+        check(input === 'invalid line', 'Bulk retry included an imported account or lost an invalid line');
+        return { added: 0, addedStandalone: 1, skipped: 1, errors: ['Invalid line'], mafileResults: [{ ok: true }], importedLineIndices: [] };
+      }
+      check(!mafiles && input === 'fixed:password', 'Corrected retry resubmitted a file or lost the corrected line');
+      return { added: 1, skipped: 0, errors: [], mafileResults: [], importedLineIndices: [0] };
+    } },
+    guard: {
+      pickFiles: () => pendingPicker.promise,
+      discardFiles: async () => {},
+      import: async (items) => {
+        if (++guardCalls === 1) {
+          check(items.length === 2, 'Guard import did not receive both files');
+          return { linked: 0, replaced: 0, addedStandalone: 1, skipped: 1, errors: [conflict], mafileResults: firstResults, entryIds: ['first'] };
+        }
+        checkRetry(items);
+        return { linked: 0, replaced: 1, addedStandalone: 0, skipped: 0, errors: [], mafileResults: [{ ok: true }], entryIds: ['second'] };
+      },
+    },
+  };
+  const modal = (child) => <I18nProvider lang="en">{child}</I18nProvider>;
+  const submit = () => find('.modal button[type="submit"]');
+  const confirmPartial = async (rows) => await waitFor(() => {
+    const remaining = [...document.querySelectorAll(rows)];
+    return remaining.length === 1 && remaining[0].textContent.includes('rejected') &&
+      find('.form-error')?.textContent === conflict && !submit().disabled;
+  }, 'Partial import did not keep only the rejected file and show its reason');
+
+  let keepOpen;
+  render(modal(<AddAccountModal initialTab="bulk" onClose={noop} onSaved={(_message, keep) => { keepOpen = keep; }} />));
+  changeInput(find('#bulk-input'), 'new-account:password\ninvalid line');
+  click(find('label[for="bulk-input"] button'));
+  click(submit());
+  check(submit().disabled && !bulkCalls, 'Bulk import ran before the picker returned its staged files');
+  pendingPicker.resolve({ canceled: false, files, errors: [] });
+  await waitFor(() => document.querySelectorAll('.guard-bulk-chips .guard-cap-chip').length === 2, 'Bulk files did not load');
+  click(submit());
+  await confirmPartial('.guard-bulk-chips .guard-cap-chip');
+  check(keepOpen === true, 'Bulk import requested modal close after partial success');
+  click(submit());
+  await waitFor(() => keepOpen && !submit().disabled && !find('.guard-bulk-chips') &&
+    find('#bulk-input').value === 'invalid line' && find('.form-error')?.textContent === 'Invalid line',
+  'Bulk import lost the rejected account after all files succeeded');
+  changeInput(find('#bulk-input'), 'fixed:password');
+  click(submit());
+  await waitFor(() => keepOpen === false, 'Bulk import did not complete on retry');
+
+  keepOpen = undefined;
+  render(modal(<GuardImportModal accounts={[]} entries={[]} initialFiles={files} onClose={noop}
+    onImported={(_message, _id, keep) => { keepOpen = keep; }} />));
+  click(submit());
+  await confirmPartial('.guard-import-row');
+  check(keepOpen === true, 'Guard import requested modal close after partial success');
+  click(submit());
+  await waitFor(() => keepOpen === false, 'Guard import did not complete on retry');
+  render(null);
+
+  const preview = deferred();
+  window.steamDock.guard.preview = () => preview.promise;
+  render(modal(<GuardImportModal accounts={[]} entries={[]} onClose={noop} onImported={noop} />));
+  const dataTransfer = new DataTransfer();
+  dataTransfer.items.add(new File(['dropped'], 'dropped.maFile'));
+  flushSync(() => find('.guard-dropzone').dispatchEvent(new DragEvent('drop', { bubbles: true, dataTransfer })));
+  check(submit().disabled, 'Guard import remained enabled while reading a drop');
+  preview.resolve({ valid: true, accountName: 'dropped' });
+  await waitFor(() => !submit().disabled && find('.guard-import-row')?.textContent.includes('dropped'),
+    'Guard import did not unlock after reading a drop');
+  render(null);
+};
+
 const run = async () => {
   check(window.innerWidth === 780, `Expected 780px viewport, got ${window.innerWidth}px`);
   check(window.innerHeight === 460, `Expected 460px viewport, got ${window.innerHeight}px`);
@@ -769,7 +989,7 @@ const run = async () => {
       <div style={{ width: 676, marginLeft: 104 }}>
         <AccountRow account={account} index={0} isActiveSteamUser isSelected
           isDeleting={false} isChecking={false} guardCode="WWWWW" guardTimeOffsetSec={0}
-          getCurrentGuardCode={() => 'WWWWW'} pendingConfirmations={0} loginStep={null}
+          onCopyGuardCode={async () => true} pendingConfirmations={0} loginStep={null}
           anyBusy={false} onSelect={noop} onLogin={noop} onCancelLogin={noop}
           onCheck={noop} onOpenGuard={noop} onEdit={noop} onDelete={noop} onCopyLogin={noop}
           onContextMenu={noop}
@@ -848,6 +1068,8 @@ const run = async () => {
   await testAppRaces();
   await testPcRefreshAndRemoval();
   await testGuardTiming();
+  await testMafilePreviewReset();
+  await testPartialMafileImport();
 };
 
 run().then(
