@@ -57,6 +57,7 @@ import {
   getAllStoredAccounts,
   getPcChecks,
   getPcPinViews,
+  getLoginSettings,
   getSettings,
   getStoredAccount,
   listAccounts,
@@ -559,7 +560,7 @@ const registerIpc = () => {
           }
         };
         try {
-          const settings = await getSettings();
+          const settings = await getLoginSettings();
           return await switchToPcSteamAccount({
             steamId: req.steamId,
             login: req.login,
@@ -745,7 +746,7 @@ const registerIpc = () => {
       try {
         const acc = await getStoredAccount(accountId);
         if (!acc) return { ok: false, error: m('Аккаунт не найден', 'Account not found') };
-        const settings = await getSettings();
+        const settings = await getLoginSettings();
         const result = await loginSteamAccount({
           account: acc,
           customSteamPath: settings.steamPath,

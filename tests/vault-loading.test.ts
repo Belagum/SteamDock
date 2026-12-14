@@ -3,7 +3,7 @@ import { promises as fs } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
 import type { StoredSteamAccount } from '../src/main/steam/index';
-import { getStoredAccount, listAccounts, upsertAccount } from '../src/main/store';
+import { getSettings, getStoredAccount, listAccounts, upsertAccount } from '../src/main/store';
 import { app, BrowserWindow, handlers } from './fixtures/electron';
 import { steamProcessCalls } from './fixtures/steam-login';
 
@@ -23,7 +23,7 @@ const steamPath = await fs.mkdtemp(join(root, 'steam-'));
 const vaultPath = join(root, 'steamdock-vault.dat');
 await fs.writeFile(vaultPath, 'SDJ1' + JSON.stringify({
   version: 1,
-  settings: { language: 'en', steamPath },
+  settings: { language: 'en', steamPath, steamInvisible: 'true' },
   accounts: [
     account('inconsistent-token', { authKind: 'token', secret: token, steamId: guardSteamId }),
     account('legacy-guard', {
@@ -49,6 +49,10 @@ await fs.writeFile(vaultPath, 'SDJ1' + JSON.stringify({
   ],
 }));
 await import('../src/main/index');
+
+test('a persisted non-boolean Invisible setting defaults to false', async () => {
+  assert.equal((await getSettings()).steamInvisible, false);
+});
 
 test('a persisted token account with a conflicting JWT subject cannot touch Steam', async () => {
   const persisted = await getStoredAccount('inconsistent-token');

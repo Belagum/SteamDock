@@ -23,7 +23,7 @@ Minimalist desktop Steam account switcher with refresh token (JWT) login, live S
   - Permanent CS2 VAC / Game bans (separated from bans in other games)
   - Global communication mute, CS2 trade bans, Prime status, level, and invalid/expired tokens
   - Local PC accounts are checked the same way by reading their cached refresh token from `local.vdf`
-- **Invisible mode** — optional sign-in directly into Invisible status in Steam Friends.
+- **Invisible mode** — Steam signs in to Friends as Invisible during SteamDock-managed launches and account switches when enabled. When disabled, Steam keeps Friends signed out.
 - **Encrypted local storage** — vault (`steamdock-vault.dat`) is encrypted with Electron `safeStorage` (Windows DPAPI).
 - **English & Russian UI** — auto-detected from OS locale on first launch, switchable anytime in Settings.
 

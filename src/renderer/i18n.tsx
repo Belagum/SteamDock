@@ -31,6 +31,17 @@ export const I18nProvider = ({
 
 export const useI18n = () => useContext(I18nContext);
 
+export const steamInvisibleDescription = (invisible: boolean, lang: AppLanguage): string => {
+  if (lang === 'ru') {
+    return invisible
+      ? 'При следующем входе Steam подключится к сети друзей в режиме «Невидимка».'
+      : 'При следующем входе Steam не будет автоматически подключаться к сети друзей.';
+  }
+  return invisible
+    ? 'On your next sign-in, Steam will connect to Friends as Invisible.'
+    : 'On your next sign-in, Steam will keep Friends signed out.';
+};
+
 export const guardCodeCopiedMessage = (lang: AppLanguage): string =>
   lang === 'ru' ? 'Код Guard скопирован' : 'Guard code copied';
 

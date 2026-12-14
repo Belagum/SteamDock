@@ -4,10 +4,10 @@ import { connectCacheKeys } from './connect-cache';
 import { m } from '../i18n';
 import { shutdownSteam } from './control';
 import { userConfigDir } from './layout';
-import { commitSteamLogin } from './login-transaction';
+import { canceledLogin, commitSteamLogin } from './login-transaction';
 import { findSteamInstall } from './paths';
 import { clearAutoLoginUser, readAutoLoginUser } from './registry';
-import { steam64ToSteam32 } from './steamid';
+import { invalidSteamAccountIdMessage, isDecimalSteamId64, isValidSteamId32, steam64ToSteam32 } from './steamid';
 import { mergeLoginUsersVdf, readExisting, writeLocalConfigVdf, writeVdfFile } from './vdf';
 import { type VdfObject, getObj, writeVdfString } from './vdf-parse';
 
@@ -20,8 +20,6 @@ export interface ScannedPcAccount {
   hasSavedSession: boolean;
   lastUsedAt: number | null;
 }
-
-const STEAMID64_RE = /^\d{17}$/;
 
 const strField = (obj: VdfObject, key: string): string => {
   const direct = obj[key];
@@ -80,7 +78,7 @@ export const scanPcSteamAccounts = async (
   const usersNode = loginUsersRoot?.users;
   if (usersNode && typeof usersNode === 'object') {
     for (const [steamId, raw] of Object.entries(usersNode as VdfObject)) {
-      if (!STEAMID64_RE.test(steamId) || !raw || typeof raw !== 'object') continue;
+      if (!isDecimalSteamId64(steamId) || !raw || typeof raw !== 'object') continue;
       const obj = raw as VdfObject;
       const login = strField(obj, 'AccountName');
       if (!login) continue;
@@ -113,7 +111,7 @@ export const scanPcSteamAccounts = async (
       for (const [login, raw] of Object.entries(accounts as VdfObject)) {
         if (!raw || typeof raw !== 'object') continue;
         const steamId = strField(raw as VdfObject, 'SteamID');
-        if (!STEAMID64_RE.test(steamId) || bySteamId.has(steamId)) continue;
+        if (!isDecimalSteamId64(steamId) || bySteamId.has(steamId)) continue;
         bySteamId.set(steamId, {
           steamId,
           login,
@@ -146,6 +144,12 @@ export const switchToPcSteamAccount = async (opts: {
   signal: AbortSignal;
 }): Promise<LoginResult> => {
   const { steamId, login, customSteamPath, invisible, onProgress, signal } = opts;
+  if (signal.aborted) return canceledLogin();
+  if (!isDecimalSteamId64(steamId)) return { ok: false, error: invalidSteamAccountIdMessage() };
+  const steamId32 = steam64ToSteam32(steamId);
+  if (!isValidSteamId32(steamId32)) {
+    return { ok: false, error: invalidSteamAccountIdMessage() };
+  }
   const install = await findSteamInstall(customSteamPath);
   if (!install) {
     return {
@@ -172,10 +176,10 @@ export const switchToPcSteamAccount = async (opts: {
   }
 
   onProgress({ accountId: steamId, step: 'writing-vdf' });
-  const localConfig = join(userConfigDir(layout, steam64ToSteam32(steamId)), 'localconfig.vdf');
+  const localConfig = join(userConfigDir(layout, steamId32), 'localconfig.vdf');
   const loginUsers = join(layout.configDir, 'loginusers.vdf');
   const result = await commitSteamLogin(install, login, [
-    { path: localConfig, write: () => writeLocalConfigVdf(localConfig, invisible) },
+    { path: localConfig, write: () => writeLocalConfigVdf(localConfig, steamId32, invisible) },
     { path: loginUsers, write: () => mergeLoginUsersVdf(loginUsers, login, steamId, layout.flavor) },
   ], signal, () => onProgress({ accountId: steamId, step: 'launching-steam' }));
   if (result.ok) onProgress({ accountId: steamId, step: 'done' });

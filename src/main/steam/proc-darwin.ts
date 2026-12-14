@@ -28,12 +28,8 @@ export const parseDarwinPs = (stdout: string): DarwinProcess[] => {
 };
 
 export const listDarwinProcesses = async (): Promise<DarwinProcess[]> => {
-  try {
-    const { stdout } = await execFileAsync('ps', ['-axo', 'pid=,args=']);
-    return parseDarwinPs(stdout);
-  } catch {
-    return [];
-  }
+  const { stdout } = await execFileAsync('ps', ['-axo', 'pid=,args=']);
+  return parseDarwinPs(stdout);
 };
 
 export const findDarwinPids = async (

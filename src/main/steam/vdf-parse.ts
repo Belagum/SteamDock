@@ -1,3 +1,5 @@
+import { m } from '../i18n';
+
 export type VdfValue = string | VdfObject;
 export interface VdfObject {
   [key: string]: VdfValue;
@@ -95,7 +97,7 @@ export const parseVdf = (src: string, strict = false): VdfObject => {
 export const findVdfKey = (obj: VdfObject, name: string): string | undefined => {
   const lower = name.toLowerCase();
   const keys = Object.keys(obj).filter((key) => key.toLowerCase() === lower);
-  if (keys.length > 1) throw new Error('Ambiguous VDF key: ' + name);
+  if (keys.length > 1) throw new Error(m('Неоднозначный ключ VDF: ', 'Ambiguous VDF key: ') + name);
   return keys[0];
 };
 
@@ -106,7 +108,7 @@ export const findVdfObject = (root: VdfObject | null, ...path: string[]): VdfObj
     const key = findVdfKey(obj, name);
     if (key === undefined) return null;
     const child: VdfValue = obj[key]!;
-    if (typeof child !== 'object') throw new Error('Expected a VDF section: ' + name);
+    if (typeof child !== 'object') throw new Error(m('Ожидался раздел VDF: ', 'Expected a VDF section: ') + name);
     obj = child;
   }
   return obj;

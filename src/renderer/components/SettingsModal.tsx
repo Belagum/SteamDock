@@ -1,12 +1,14 @@
 import type { AppLanguage, AppSettings, SteamStatus } from '@shared/types';
 import { ArrowUpRight, FolderOpen, LogOut, RotateCcw, X } from 'lucide-react';
 import { useEffect, useState } from 'react';
-import { useI18n } from '../i18n';
+import { steamInvisibleDescription, useI18n } from '../i18n';
 import { Tooltip } from './Tooltip';
 
 interface SettingsModalProps {
   settings: AppSettings;
   steamStatus: SteamStatus | null;
+  savingInvisible: boolean;
+  onToggleInvisible: () => Promise<void>;
   onUpdate: (patch: Partial<AppSettings>) => Promise<boolean>;
   onPickFolder: () => Promise<void>;
   onClearSession: () => Promise<void>;
@@ -18,6 +20,8 @@ interface SettingsModalProps {
 export const SettingsModal = ({
   settings,
   steamStatus,
+  savingInvisible,
+  onToggleInvisible,
   onUpdate,
   onPickFolder,
   onClearSession,
@@ -166,18 +170,17 @@ export const SettingsModal = ({
                 {l('Входить в режиме «Невидимка»', 'Sign in as Invisible')}
               </span>
               <span className="setting-desc">
-                {l(
-                  'Подключает чат друзей со статусом «Невидимый»',
-                  'Appear offline in Friends chat on sign-in',
-                )}
+                {steamInvisibleDescription(settings.steamInvisible, settings.language)}
               </span>
             </div>
             <button
               type="button"
               role="switch"
+              aria-label={l('Входить в режиме «Невидимка»', 'Sign in as Invisible')}
               aria-checked={settings.steamInvisible}
               className={`toggle ${settings.steamInvisible ? 'on' : ''}`}
-              onClick={() => void onUpdate({ steamInvisible: !settings.steamInvisible })}
+              disabled={savingInvisible}
+              onClick={() => void onToggleInvisible()}
             />
           </div>
 

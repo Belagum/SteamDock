@@ -6,14 +6,24 @@ export const findSteamInstall = async (directory: string | null): Promise<SteamI
   directory ? { layout: darwinLayout(directory), launcher: { command: 'steam-test', args: [] } } : null;
 
 export const steamProcessCalls: string[] = [];
-export const steamProcessHooks = { afterShutdown: async () => {} };
+export const steamLaunches: { target: string | null; args: readonly string[] }[] = [];
+export const steamProcessHooks = {
+  afterShutdown: async () => true,
+  beforeLaunch: async () => {},
+};
 
 export const shutdownSteam = async (): Promise<boolean> => {
   steamProcessCalls.push('shutdown');
-  await steamProcessHooks.afterShutdown();
-  return true;
+  return steamProcessHooks.afterShutdown();
 };
 
-export const launchSteam = async (): Promise<void> => {
+export const launchSteam = async (
+  _install: SteamInstall,
+  target: string | null,
+  _log = console,
+  args: readonly string[] = [],
+): Promise<void> => {
   steamProcessCalls.push('launch');
+  steamLaunches.push({ target, args });
+  await steamProcessHooks.beforeLaunch();
 };

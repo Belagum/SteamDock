@@ -434,6 +434,7 @@ const decodeVault = (raw: Buffer): { data: PersistedData; legacy: boolean } => {
       settings: {
         ...defaults,
         ...parsed.settings,
+        steamInvisible: parsed.settings.steamInvisible === true,
         language: normalizeLanguage(parsed.settings.language) ?? defaults.language,
       },
       guards,
@@ -1871,8 +1872,19 @@ export const getSettings = async (): Promise<AppSettings> => {
   return data.settings;
 };
 
+export const getLoginSettings = withVaultWrite(async (): Promise<AppSettings> => {
+  const data = await loadData();
+  return { ...data.settings };
+});
+
 export const updateSettings = withVaultWrite(
   async (patch: Partial<AppSettings>): Promise<AppSettings> => {
+    if (Object.hasOwn(patch, 'steamInvisible') && typeof patch.steamInvisible !== 'boolean') {
+      throw new Error(m(
+        'Настройка «Невидимка» должна иметь логическое значение',
+        'The Invisible setting must be a boolean',
+      ));
+    }
     const data = await loadData();
     const currentPaths = Array.isArray(data.settings.steamPaths) ? data.settings.steamPaths : [];
     let steamPaths = patch.steamPaths !== undefined ? [...patch.steamPaths] : [...currentPaths];

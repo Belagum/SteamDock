@@ -1,6 +1,8 @@
 import { promises as fs } from 'node:fs';
 import { basename, dirname } from 'node:path';
+import { m } from '../i18n';
 import type { SteamFlavor } from './layout';
+import { invalidSteamAccountIdMessage, isValidSteamId32 } from './steamid';
 import { type VdfObject, emptyVdf, findVdfKey, findVdfObject, getObj, parseVdf, writeVdfString } from './vdf-parse';
 
 let tmpSeq = 0;
@@ -34,40 +36,95 @@ export const readExisting = async (path: string, strict = false): Promise<VdfObj
       : await fs.readFile(path, 'utf8');
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code === 'ENOENT') return null;
-    throw new Error(`failed to read ${basename(path)}: ${(err as Error).message}`);
+    throw new Error(m(
+      `не удалось прочитать ${basename(path)}: ${(err as Error).message}`,
+      `failed to read ${basename(path)}: ${(err as Error).message}`,
+    ));
   }
   if (!strict && text.trim() === '') return null;
   try {
     const parsed = parseVdf(text, strict);
     if (Object.keys(parsed).length !== 0) return parsed;
   } catch (err) {
-    throw new Error('Could not safely parse ' + basename(path), { cause: err });
+    throw new Error(m('Не удалось безопасно разобрать ', 'Could not safely parse ') + basename(path), { cause: err });
   }
-  throw new Error(
+  throw new Error(m(
+    `не удалось разобрать ${basename(path)} — запись отменена, чтобы сохранить аккаунты в файле`,
     `could not parse ${basename(path)} — rewrite aborted to avoid losing the accounts saved in it`,
-  );
+  ));
 };
 
-// Steam persona states: 0 = offline, 1 = online, 7 = invisible. To show as
-// invisible the client must sign into friends, so we flip SignIntoFriends on
-// and set the persona state; otherwise we keep friends sign-in off as before.
-const PERSONA_INVISIBLE = '7';
+export const writeLocalConfigVdf = async (
+  path: string,
+  steamId32: string,
+  invisible: boolean,
+): Promise<void> => {
+  if (!isValidSteamId32(steamId32)) throw new Error(invalidSteamAccountIdMessage());
 
-export const writeLocalConfigVdf = async (path: string, invisible = false): Promise<void> => {
   const existing = await readExisting(path, true);
   const doc = existing ?? emptyVdf();
   const rootName = 'UserLocalConfigStore';
-  if (existing && !findVdfObject(existing, rootName)) {
-    throw new Error('Missing UserLocalConfigStore in localconfig.vdf');
+  const root = existing ? findVdfObject(existing, rootName) : getObj(doc, rootName);
+  if (!root) {
+    throw new Error(m(
+      'В localconfig.vdf отсутствует раздел UserLocalConfigStore',
+      'Missing UserLocalConfigStore in localconfig.vdf',
+    ));
   }
-  const root = findVdfObject(doc, rootName) ?? getObj(doc, rootName);
   const streaming = findVdfObject(root, 'streaming_v2') ?? getObj(root, 'streaming_v2');
   const friends = findVdfObject(root, 'friends') ?? getObj(root, 'friends');
 
-  streaming[findVdfKey(streaming, 'EnableStreaming') ?? 'EnableStreaming'] = '0';
-  friends[findVdfKey(friends, 'SignIntoFriends') ?? 'SignIntoFriends'] = invisible ? '1' : '0';
+  const signInKey = findVdfKey(friends, 'SignIntoFriends') ?? 'SignIntoFriends';
+  const signIn = friends[signInKey];
+  if (signIn !== undefined && typeof signIn !== 'string') {
+    throw new Error(m(
+      'Значение SignIntoFriends в localconfig.vdf должно быть строкой',
+      'SignIntoFriends in localconfig.vdf must be a string',
+    ));
+  }
+  const enableStreamingKey = findVdfKey(streaming, 'EnableStreaming') ?? 'EnableStreaming';
+  const enableStreaming = streaming[enableStreamingKey];
+  if (enableStreaming !== undefined && typeof enableStreaming !== 'string') {
+    throw new Error(m(
+      'Значение EnableStreaming в localconfig.vdf должно быть строкой',
+      'EnableStreaming in localconfig.vdf must be a string',
+    ));
+  }
+  streaming[enableStreamingKey] = '0';
+  friends[signInKey] = invisible ? '1' : '0';
+
   if (invisible) {
-    friends[findVdfKey(friends, 'ePersonaState') ?? 'ePersonaState'] = PERSONA_INVISIBLE;
+    const storage = findVdfObject(root, 'WebStorage') ?? getObj(root, 'WebStorage');
+    const expectedKey = `FriendStoreLocalPrefs_${steamId32}`;
+    const key = findVdfKey(storage, expectedKey) ?? expectedKey;
+    const raw = storage[key];
+    let prefs: Record<string, unknown> = { ePersonaState: 7, strNonFriendsAllowedToMsg: '' };
+    if (raw !== undefined) {
+      if (typeof raw !== 'string') {
+        throw new Error(m(
+          `Значение ${key} в localconfig.vdf должно быть строкой`,
+          `${key} in localconfig.vdf must be a string`,
+        ));
+      }
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(raw);
+      } catch {
+        throw new Error(m(
+          `Некорректный JSON в ${key} в localconfig.vdf`,
+          `Invalid JSON in ${key} in localconfig.vdf`,
+        ));
+      }
+      if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        throw new Error(m(
+          `Значение ${key} в localconfig.vdf должно содержать объект JSON`,
+          `${key} in localconfig.vdf must contain a JSON object`,
+        ));
+      }
+      prefs = parsed as Record<string, unknown>;
+    }
+    prefs.ePersonaState = 7;
+    storage[key] = JSON.stringify(prefs);
   }
   await writeFile(path, writeVdfString(doc));
 };

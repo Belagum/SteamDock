@@ -181,6 +181,184 @@ const testAppRaces = async () => {
   render(null);
 };
 
+const testInvisibleSettings = async () => {
+  const enable = deferred();
+  const disable = deferred();
+  const rejectedSave = deferred();
+  const staleSettings = deferred();
+  const subscribe = () => noop;
+  const savedValues = [];
+  const launches = [];
+  let invisible = false;
+  let vaultRequests = 0;
+  let settingsRequests = 0;
+  const snapshot = () => ({ language: 'en', steamPaths: [], steamInvisible: invisible });
+  window.steamDock = {
+    accounts: { list: async () => { vaultRequests++; return [account]; } },
+    pc: {
+      list: async () => [pcAccount],
+      login: async (id) => { launches.push(id); return { ok: false }; },
+    },
+    guard: {
+      list: async () => [], onTimeSynced: subscribe, onRefreshProgress: subscribe,
+      codesSnapshot: async () => ({ codes: {}, timeOffsetSec: 0, epochSlot: Math.floor(Date.now() / 30_000) }),
+    },
+    settings: {
+      get: () => (++settingsRequests === 2 ? staleSettings.promise : Promise.resolve(snapshot())),
+      update: async ({ steamInvisible }) => {
+        savedValues.push(steamInvisible);
+        await [enable, disable, rejectedSave][savedValues.length - 1].promise;
+        invisible = steamInvisible;
+        return snapshot();
+      },
+    },
+    steam: {
+      status: async () => ({ found: true, detectedPaths: [] }),
+      login: async (id) => {
+        launches.push(id);
+        return { ok: launches.length > 1 };
+      },
+      onLoginProgress: subscribe, onGuardPrompt: subscribe, onGuardPromptDismiss: subscribe,
+      onCheckProgress: subscribe,
+    },
+    updates: { onState: subscribe, get: async () => undefined },
+    window: { onMaximizedChanged: subscribe, isMaximized: async () => false },
+  };
+  const chip = () => find('.status-chip[aria-pressed]');
+  render(<App />);
+  await waitFor(() => find('.account-row .login-btn'), 'Invisible fixture did not load the Vault row');
+  click(find('.settings-gear-btn'));
+  const toggle = find('.modal [role="switch"]');
+  check(toggle.closest('.setting-row').textContent.includes('On your next sign-in, Steam will keep Friends signed out.'),
+    'Settings showed the wrong disabled description');
+  flushSync(() => {
+    toggle.click();
+    toggle.click();
+    chip().click();
+  });
+  check(toggle.disabled && chip().disabled && savedValues.join() === 'true',
+    'The Invisible controls submitted more than one save or stayed enabled');
+  click(find('.modal-footer button'));
+  await waitFor(() => !find('.modal'), 'Settings did not close');
+  click(find('.account-row .login-btn'));
+  check(launches.length === 0, 'Vault login started before the settings save completed');
+  enable.resolve();
+  await waitFor(() => launches[0] === account.id && chip().getAttribute('aria-pressed') === 'true' && !chip().disabled,
+    'Vault login did not resume after the Invisible save');
+  check(vaultRequests === 1, 'An Invisible-only save reloaded accounts');
+  click(find('.settings-gear-btn'));
+  check(find('.modal [role="switch"]').closest('.setting-row').textContent.includes('On your next sign-in, Steam will connect to Friends as Invisible.'),
+    'Settings showed the wrong enabled description');
+  click(find('.modal-footer button'));
+  await waitFor(() => !find('.modal'), 'Settings did not close after checking the enabled description');
+
+  click(find('.account-row .login-btn'));
+  await waitFor(() => settingsRequests === 2, 'The fixture did not start a refresh with old settings');
+  const oldSnapshot = snapshot();
+  click(chip());
+  check(chip().disabled && savedValues.join() === 'true,false', 'The status chip did not save the reversed value');
+  disable.resolve();
+  await waitFor(() => chip().getAttribute('aria-pressed') === 'false' && !chip().disabled,
+    'The second Invisible save did not update the status chip');
+  staleSettings.resolve(oldSnapshot);
+  await waitFor(() => find('.account-row .login-btn:not(.busy)'),
+    'The account refresh did not finish');
+  check(chip().getAttribute('aria-pressed') === 'false' && vaultRequests === 2, 'An old refresh overwrote Invisible');
+
+  switchTab(1);
+  await waitFor(() => find('.account-row .login-btn'), 'Invisible fixture did not load the On PC row');
+  click(chip());
+  document.activeElement?.blur();
+  press('Enter', document.body);
+  check(launches.length === 2, 'On PC keyboard login started before the settings save completed');
+  rejectedSave.reject(new Error('test Invisible save failed'));
+  await waitFor(() => !chip().disabled, 'Rejected settings save did not release the Invisible controls');
+  check(launches.length === 2 && chip().getAttribute('aria-pressed') === 'false',
+    'A failed Invisible save changed settings or allowed the queued On PC login');
+  press('Enter', document.body);
+  check(launches[2] === steamId, 'The failed save blocked a later explicit On PC login');
+  render(null);
+};
+
+const testPcLoginAfterPathChange = async (operation) => {
+  const firstPath = 'Steam A';
+  const secondPath = 'Steam B';
+  const secondId = '76561197960287930';
+  const freshAccount = { ...pcAccount, steamId: secondId, login: 'other', personaName: 'Steam B account', pinKey: `steam:${secondId}` };
+  const save = deferred();
+  const scan = deferred();
+  const subscribe = () => noop;
+  const launches = [];
+  let settings = { language: 'en', steamPath: firstPath, steamPaths: [firstPath, secondPath] };
+  let savingPath = false;
+  let scanningNewPath = false;
+  const loginButton = () => find('.account-row .login-btn');
+  window.steamDock = {
+    accounts: { list: async () => [] },
+    pc: {
+      list: async () => {
+        if (settings.steamPath === firstPath) return [pcAccount];
+        scanningNewPath = true;
+        return scan.promise;
+      },
+      login: async (id, login) => {
+        launches.push([id, login, settings.steamPath ?? secondPath]);
+        return { ok: false };
+      },
+    },
+    guard: { list: async () => [], onTimeSynced: subscribe, onRefreshProgress: subscribe },
+    settings: {
+      get: async () => settings,
+      update: async ({ steamPath }) => {
+        savingPath = true;
+        await save.promise;
+        settings = { ...settings, steamPath };
+        return settings;
+      },
+    },
+    steam: {
+      status: async () => ({
+        found: true, path: settings.steamPath ?? secondPath, detectedPaths: [secondPath],
+      }),
+      removeSavedDir: async (path) => {
+        savingPath = true;
+        await save.promise;
+        settings = { ...settings, steamPath: null, steamPaths: settings.steamPaths.filter((saved) => saved !== path) };
+        return settings;
+      },
+      onLoginProgress: subscribe, onGuardPrompt: subscribe, onGuardPromptDismiss: subscribe, onCheckProgress: subscribe,
+    },
+    updates: { onState: subscribe, get: async () => undefined },
+    window: { onMaximizedChanged: subscribe, isMaximized: async () => false },
+  };
+  render(<App />);
+  switchTab(1);
+  await waitFor(() => loginButton() && find('.status-path')?.textContent === firstPath, 'Steam A accounts did not load');
+  click(find('.steam-trigger'));
+  click(operation === 'select'
+    ? find(`.popover-path[title="${secondPath}"]`).closest('button')
+    : find(`button[aria-label="Remove path ${firstPath}"]`));
+  check(savingPath, `${operation} did not start saving the Steam path`);
+  click(loginButton());
+  check(launches.length === 0, `${operation} let the stale account launch before the save`);
+
+  save.resolve();
+  await waitFor(() => scanningNewPath, `${operation} did not start scanning Steam B`);
+  await delay(16);
+  check(launches.length === 0, `${operation} let the queued stale account launch after the save`);
+  check(loginButton(), 'The fixture lost the old row before the new scan completed');
+  click(loginButton());
+  await delay(16);
+  check(launches.length === 0, `${operation} let the old row launch before the new scan completed`);
+
+  scan.resolve([freshAccount]);
+  await waitFor(() => find('main').textContent.includes(freshAccount.personaName), 'Steam B account did not load');
+  click(loginButton());
+  check(launches.length === 1 && launches[0].join() === [secondId, freshAccount.login, secondPath].join(),
+    `${operation} did not allow the refreshed account to launch on Steam B`);
+  render(null);
+};
+
 const testAppPins = async (lang) => {
   const isRu = lang === 'ru';
   const pin = isRu ? 'Закрепить аккаунт' : 'Pin account';
@@ -1096,6 +1274,9 @@ const run = async () => {
     await testAppPins(lang);
   }
   await testAppRaces();
+  await testInvisibleSettings();
+  await testPcLoginAfterPathChange('select');
+  await testPcLoginAfterPathChange('remove');
   await testPcRefreshAndRemoval();
   await testGuardTiming();
   await testMafilePreviewReset();

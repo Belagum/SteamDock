@@ -11,18 +11,15 @@ const readProcess = async (pid: number): Promise<LinuxProcess | null> => {
   try {
     const exe = await readlink(`/proc/${pid}/exe`);
     return { pid, exe: exe.replace(/ \(deleted\)$/, '') };
-  } catch {
-    return null;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT' || code === 'ESRCH' || code === 'EACCES' || code === 'EPERM') return null;
+    throw err;
   }
 };
 
 const listLinuxProcesses = async (): Promise<LinuxProcess[]> => {
-  let entries: string[];
-  try {
-    entries = await readdir('/proc');
-  } catch {
-    return [];
-  }
+  const entries = await readdir('/proc');
   const pids = entries.map(Number).filter((pid) => Number.isInteger(pid) && pid > 0);
   const found = await Promise.all(pids.map(readProcess));
   return found.filter((proc): proc is LinuxProcess => proc !== null);

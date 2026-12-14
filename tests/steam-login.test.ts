@@ -10,8 +10,9 @@ import { parseGuardInput } from '../src/main/steam/mafile';
 import { connectCacheKeys } from '../src/main/steam/connect-cache';
 import { cancelPendingAuthenticator, unlinkGuardLocally } from '../src/main/steam/guard-lifecycle';
 import { mergeLoginUsersVdf, writeVdfFile } from '../src/main/steam/vdf';
-import { writeVdfString } from '../src/main/steam/vdf-parse';
-import type { AccountCheckResult, AccountPinRequest, AccountPinResult, CheckProgressEvent, GuardEntryView, PcSteamAccountView } from '../src/shared/types';
+import { findVdfObject, parseVdf, writeVdfString } from '../src/main/steam/vdf-parse';
+import { steam64ToSteam32 } from '../src/main/steam/steamid';
+import type { AccountCheckResult, AccountPinRequest, AccountPinResult, AppSettings, CheckProgressEvent, GuardEntryView, LoginResult, PcSteamAccountView } from '../src/shared/types';
 import {
   buildStoredGuardFromParsed,
   bulkImportAccounts,
@@ -34,7 +35,7 @@ import {
   upsertAccount,
 } from '../src/main/store';
 import { app, BrowserWindow, handlers } from './fixtures/electron';
-import { steamProcessCalls, steamProcessHooks } from './fixtures/steam-login';
+import { steamLaunches, steamProcessCalls, steamProcessHooks } from './fixtures/steam-login';
 
 const steamId = '76561199222784677';
 const otherSteamId = '76561197960287930';
@@ -85,8 +86,9 @@ const setUpSteam = async () => {
   const root = app.getPath();
   await fs.mkdir(root, { recursive: true });
   const steamPath = await fs.mkdtemp(join(root, 'steam-'));
-  await updateSettings({ steamPath, language: 'en' });
+  await updateSettings({ steamPath, language: 'en', steamInvisible: false });
   steamProcessCalls.length = 0;
+  steamLaunches.length = 0;
   return steamPath;
 };
 
@@ -108,6 +110,49 @@ const pinViaIpc = async (request: AccountPinRequest) => {
 const pcRows = async () => await ipc('pc:list') as PcSteamAccountView[];
 const writePcRow = (steamPath: string, login: string, id: string) =>
   mergeLoginUsersVdf(join(steamPath, 'config', 'loginusers.vdf'), login, id);
+
+const onlinePrefs = '{ "ePersonaState": 1, "strNonFriendsAllowedToMsg": "keep", "extra": [1] }';
+const localConfigPath = (steamPath: string, id = steamId) =>
+  join(steamPath, 'userdata', steam64ToSteam32(id), 'config', 'localconfig.vdf');
+const prefsKey = (id: string) => 'FriendStoreLocalPrefs_' + steam64ToSteam32(id);
+const writeLocalConfig = async (steamPath: string, raw: string, id = steamId) => {
+  const path = localConfigPath(steamPath, id);
+  await writeVdfFile(path, writeVdfString({
+    UserLocalConfigStore: {
+      friends: { SignIntoFriends: '0' },
+      WebStorage: { [prefsKey(id)]: raw },
+    },
+  }));
+  return path;
+};
+const readFriendsAtLaunch = async (steamPath: string, id = steamId) => {
+  const doc = parseVdf(await fs.readFile(localConfigPath(steamPath, id), 'utf8'), true);
+  const friends = findVdfObject(doc, 'UserLocalConfigStore', 'friends')!;
+  const storage = findVdfObject(doc, 'UserLocalConfigStore', 'WebStorage');
+  return { friends, raw: storage?.[prefsKey(id)] as string | undefined };
+};
+const assertSingleLaunch = async () => {
+  await setImmediate();
+  assert.deepEqual(steamProcessCalls, ['shutdown', 'launch']);
+  assert.deepEqual(steamLaunches, [{ target: 'steam://open/games', args: [] }]);
+};
+
+const startLogin = async (mode: 'token' | 'password' | 'pc', steamPath: string, t: TestContext) => {
+  const login = 'friends-' + mode;
+  if (mode === 'pc') {
+    await writePcRow(steamPath, login, steamId);
+    return () => ipc('pc:login', { steamId, login }) as Promise<LoginResult>;
+  }
+  if (mode === 'password') {
+    const account = await createAccount(login);
+    assert.equal(account.steamId, null);
+    mockPasswordSignIn(t);
+    return () => ipc('steam:login', account.id) as Promise<LoginResult>;
+  }
+  const result = await upsertAccount({ login, secret: token(steamId, 'client') });
+  assert.ok(result.ok);
+  return () => ipc('steam:login', result.account.id) as Promise<LoginResult>;
+};
 
 test('IPC tests start without an inherited renderer URL and the fixture supports dev startup', async () => {
   assert.equal(process.env.ELECTRON_RENDERER_URL, undefined);
@@ -381,6 +426,9 @@ test('canceling before launch rolls back Steam files and leaves the Vault accoun
   const steamPath = await setUpSteam();
   const account = await createAccount('canceled-before-launch');
   mockPasswordSignIn(t);
+  await updateSettings({ steamInvisible: true });
+  const localConfig = await writeLocalConfig(steamPath, onlinePrefs);
+  const localOriginal = await fs.readFile(localConfig);
   const registry = join(steamPath, 'registry.vdf');
   const original = '"Registry"\n{\n}\n';
   await fs.writeFile(registry, original);
@@ -391,6 +439,7 @@ test('canceling before launch rolls back Steam files and leaves the Vault accoun
   assert.deepEqual(await ipc('steam:login', account.id), { ok: false, error: 'Sign-in canceled' });
   assert.deepEqual(await getStoredAccount(account.id), account);
   assert.deepEqual(steamProcessCalls, ['shutdown']);
+  assert.deepEqual(await fs.readFile(localConfig), localOriginal);
   assert.equal(await fs.readFile(registry, 'utf8'), original);
   await assert.rejects(fs.access(join(steamPath, 'config', 'loginusers.vdf')), { code: 'ENOENT' });
 });
@@ -496,6 +545,7 @@ test('pre-launch verification waits for a pending vault write before rolling bac
   t.mock.method(steamProcessHooks, 'afterShutdown', async () => {
     edit = upsertAccount({ id: account.id, login: account.login, secret: 'new-password' });
     await writing.promise;
+    return true;
   });
   const login = ipc('steam:login', account.id) as Promise<{ error?: string }>;
   try {
@@ -807,4 +857,219 @@ test('verified login and check migrate Vault record pins and retain newer PC pin
     assert.deepEqual(await ipc('pc:remove', { steamId: sid, login: account.login }), { ok: true });
     assert.equal((await getPcPinViews())(sid).pinnedAt, null);
   }
+});
+
+for (const mode of ['token', 'password', 'pc'] as const) {
+  for (const scenario of ['existing', 'missing', 'disabled'] as const) {
+    test(`${mode} login applies Invisible preferences before launch with ${scenario} settings`, async (t) => {
+      const steamPath = await setUpSteam();
+      const login = await startLogin(mode, steamPath, t);
+      if (scenario !== 'missing') await writeLocalConfig(steamPath, onlinePrefs);
+      const invisible = scenario !== 'disabled';
+      await updateSettings({ steamInvisible: invisible });
+      t.mock.method(steamProcessHooks, 'beforeLaunch', async () => {
+        const { friends, raw } = await readFriendsAtLaunch(steamPath);
+        assert.equal(friends.SignIntoFriends, invisible ? '1' : '0');
+        assert.equal(friends.ePersonaState, undefined);
+        if (invisible) {
+          assert.deepEqual(JSON.parse(raw!), scenario === 'missing'
+            ? { ePersonaState: 7, strNonFriendsAllowedToMsg: '' }
+            : { ePersonaState: 7, strNonFriendsAllowedToMsg: 'keep', extra: [1] });
+        } else {
+          assert.equal(raw, onlinePrefs);
+        }
+      });
+
+      assert.deepEqual(await login(), { ok: true });
+      await assertSingleLaunch();
+    });
+  }
+
+  test(`${mode} login returns a structured error when Steam shutdown cannot be confirmed`, async (t) => {
+    const steamPath = await setUpSteam();
+    const login = await startLogin(mode, steamPath, t);
+    await updateSettings({ steamInvisible: true });
+    const path = await writeLocalConfig(steamPath, onlinePrefs);
+    const original = await fs.readFile(path);
+    t.mock.method(steamProcessHooks, 'afterShutdown', async () => false);
+
+    assert.deepEqual(await login(), {
+      ok: false,
+      error: 'Failed to close Steam — click Exit Steam manually and try again',
+    });
+    assert.deepEqual(await fs.readFile(path), original);
+    assert.deepEqual(steamProcessCalls, ['shutdown']);
+    assert.deepEqual(steamLaunches, []);
+  });
+}
+
+test('switching from account A to B keeps A\'s localconfig untouched', async (t) => {
+  const steamPath = await setUpSteam();
+  const loginA = await startLogin('pc', steamPath, t);
+  await updateSettings({ steamInvisible: true });
+  assert.deepEqual(await loginA(), { ok: true });
+  const originalA = await fs.readFile(localConfigPath(steamPath));
+  await writePcRow(steamPath, 'friends-other', otherSteamId);
+  await writeLocalConfig(steamPath, onlinePrefs, otherSteamId);
+  steamProcessCalls.length = 0;
+  steamLaunches.length = 0;
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+
+  assert.deepEqual(await ipc('pc:login', { steamId: otherSteamId, login: 'friends-other' }), { ok: true });
+  t.mock.timers.tick(60_000);
+  assert.deepEqual(await fs.readFile(localConfigPath(steamPath)), originalA);
+  assert.equal(JSON.parse((await readFriendsAtLaunch(steamPath, otherSteamId)).raw!).ePersonaState, 7);
+  await assertSingleLaunch();
+});
+
+test('the merge uses the localconfig Steam flushes during shutdown', async (t) => {
+  const steamPath = await setUpSteam();
+  const login = await startLogin('pc', steamPath, t);
+  await updateSettings({ steamInvisible: true });
+  await writeLocalConfig(steamPath, '{"ePersonaState":1,"old":true}');
+  t.mock.method(steamProcessHooks, 'afterShutdown', async () => {
+    await writeLocalConfig(steamPath, '{"ePersonaState":1,"fromShutdown":true}');
+    return true;
+  });
+  t.mock.method(steamProcessHooks, 'beforeLaunch', async () => {
+    const { raw } = await readFriendsAtLaunch(steamPath);
+    assert.deepEqual(JSON.parse(raw!), { ePersonaState: 7, fromShutdown: true });
+  });
+  assert.deepEqual(await login(), { ok: true });
+  await assertSingleLaunch();
+});
+
+test('malformed target preferences abort the transaction before launch', async (t) => {
+  const steamPath = await setUpSteam();
+  const login = await startLogin('token', steamPath, t);
+  await updateSettings({ steamInvisible: true });
+  const path = await writeLocalConfig(steamPath, '{invalid');
+  const original = await fs.readFile(path);
+  const result = await login();
+  assert.equal(result.ok, false);
+  assert.match(result.error ?? '', /Invalid JSON in FriendStoreLocalPrefs/);
+  assert.deepEqual(await fs.readFile(path), original);
+  assert.deepEqual(steamProcessCalls, ['shutdown']);
+  assert.deepEqual(steamLaunches, []);
+});
+
+test('failure writing a later VDF restores the original localconfig', async (t) => {
+  const steamPath = await setUpSteam();
+  const login = await startLogin('token', steamPath, t);
+  await updateSettings({ steamInvisible: true });
+  const path = await writeLocalConfig(steamPath, onlinePrefs);
+  const original = await fs.readFile(path);
+  const rename = fs.rename;
+  const configPath = join(steamPath, 'config', 'config.vdf');
+  t.mock.method(fs, 'rename', async (from: string, to: string) => {
+    if (to === configPath) {
+      assert.equal(JSON.parse((await readFriendsAtLaunch(steamPath)).raw!).ePersonaState, 7);
+      throw new Error('test config.vdf write failure');
+    }
+    await rename(from, to);
+  });
+
+  const result = await login();
+  assert.equal(result.ok, false);
+  assert.match(result.error ?? '', /test config.vdf write failure/);
+  assert.deepEqual(await fs.readFile(path), original);
+  assert.deepEqual(steamProcessCalls, ['shutdown']);
+});
+
+for (const existing of [true, false]) {
+  test(`launch failure ${existing ? 'restores an existing' : 'removes a newly created'} localconfig`, async (t) => {
+    const steamPath = await setUpSteam();
+    const login = await startLogin('token', steamPath, t);
+    await updateSettings({ steamInvisible: true });
+    const path = localConfigPath(steamPath);
+    const original = existing ? await fs.readFile(await writeLocalConfig(steamPath, onlinePrefs)) : null;
+    t.mock.method(steamProcessHooks, 'beforeLaunch', async () => {
+      assert.equal(JSON.parse((await readFriendsAtLaunch(steamPath)).raw!).ePersonaState, 7);
+      throw new Error('test launch failure');
+    });
+
+    const result = await login();
+    assert.equal(result.ok, false);
+    assert.match(result.error ?? '', /test launch failure/);
+    if (original) assert.deepEqual(await fs.readFile(path), original);
+    else await assert.rejects(fs.access(path), { code: 'ENOENT' });
+    await assertSingleLaunch();
+  });
+}
+
+test('invalid Steam accounts are rejected before shutdown in the Vault and On PC', async () => {
+  const steamPath = await setUpSteam();
+  for (const id of ['76561197960265728', '76561202255233024']) {
+    const added = await upsertAccount({ login: 'invalid-' + id, secret: token(id, 'client') });
+    assert.ok(added.ok);
+    assert.deepEqual(await ipc('steam:login', added.account.id), { ok: false, error: 'Invalid Steam account ID' });
+    assert.deepEqual(await ipc('pc:login', { steamId: id, login: 'invalid' }), {
+      ok: false, error: 'Invalid Steam account ID',
+    });
+  }
+  assert.deepEqual(await ipc('pc:login', { steamId: 'abc', login: 'invalid' }), {
+    ok: false, error: 'Invalid Steam account ID',
+  });
+  assert.deepEqual(steamProcessCalls, []);
+  assert.deepEqual(await fs.readdir(steamPath), []);
+});
+
+for (const mode of ['token', 'pc'] as const) {
+  for (const invisible of [true, false]) {
+    test(`${mode} login waits for a pending Invisible save to ${invisible}`, async (t) => {
+      const steamPath = await setUpSteam();
+      const login = await startLogin(mode, steamPath, t);
+      await updateSettings({ steamInvisible: !invisible });
+      await writeLocalConfig(steamPath, onlinePrefs);
+      const writing = signal();
+      const release = signal();
+      const vaultPath = join(app.getPath(), 'steamdock-vault.dat');
+      const rename = fs.rename;
+      t.mock.method(fs, 'rename', async (from: string, to: string) => {
+        if (to === vaultPath) {
+          writing.resolve();
+          await release.promise;
+        }
+        await rename(from, to);
+      });
+      const save = ipc('settings:update', { steamInvisible: invisible });
+      await writing.promise;
+      const signingIn = login();
+      try {
+        await setImmediate();
+        assert.deepEqual(steamProcessCalls, []);
+      } finally {
+        release.resolve();
+        await save;
+        await signingIn;
+      }
+
+      assert.deepEqual(await signingIn, { ok: true });
+      const { friends, raw } = await readFriendsAtLaunch(steamPath);
+      assert.equal(friends.SignIntoFriends, invisible ? '1' : '0');
+      assert.equal(JSON.parse(raw!).ePersonaState, invisible ? 7 : 1);
+      await assertSingleLaunch();
+    });
+  }
+}
+
+test('settings IPC rejects non-boolean Invisible values and retains settings after a failed write', async (t) => {
+  await setUpSteam();
+  const vaultPath = join(app.getPath(), 'steamdock-vault.dat');
+  const original = await fs.readFile(vaultPath);
+  const save = (steamInvisible: unknown) =>
+    ipc('settings:update', { steamInvisible }) as Promise<AppSettings>;
+  for (const value of ['false', 0, null, undefined, {}, []]) {
+    await assert.rejects(save(value), /Invisible setting must be a boolean/);
+  }
+  const rename = fs.rename;
+  const failure = t.mock.method(fs, 'rename', async (from: string, to: string) => {
+    if (to === vaultPath) throw new Error('test settings rename failure');
+    await rename(from, to);
+  });
+  await assert.rejects(save(true), /test settings rename failure/);
+  assert.deepEqual(await fs.readFile(vaultPath), original);
+  assert.equal((await ipc('settings:get') as AppSettings).steamInvisible, false);
+  failure.mock.restore();
+  assert.equal((await save(true)).steamInvisible, true);
 });

@@ -52,12 +52,8 @@ const darwinClientPids = (steamDir: string, appBundle: string | null): Promise<n
   });
 
 const flatpakRunning = async (): Promise<boolean> => {
-  try {
-    const { stdout } = await execFileAsync('flatpak', ['ps', '--columns=application']);
-    return stdout.split('\n').some((line) => line.trim() === FLATPAK_APP);
-  } catch {
-    return false;
-  }
+  const { stdout } = await execFileAsync('flatpak', ['ps', '--columns=application']);
+  return stdout.split('\n').some((line) => line.trim() === FLATPAK_APP);
 };
 
 const flatpakKill = async (): Promise<void> => {
@@ -143,18 +139,29 @@ const requestWin32ExitUri = async (install: SteamInstall, log: Logger): Promise<
   requestShellExit(log);
 };
 
-const finishWin32WebHelpers = async (signal?: AbortSignal): Promise<boolean> => {
+const finishWin32WebHelpers = async (
+  log: Logger,
+  graceMs: number,
+  signal?: AbortSignal,
+): Promise<boolean> => {
   const helpersRunning = await isProcessRunning(STEAM_WEBHELPER_IMAGE);
-  if (helpersRunning) {
-    const gone = await waitForSteamWebHelpersExit(3000, signal);
+  if (helpersRunning !== false) {
+    const gone = await waitForSteamWebHelpersExit(graceMs, signal);
     if (signal?.aborted) return false;
     if (!gone) {
       await killSteamWebHelpers();
-      await waitForSteamWebHelpersExit(1500, signal);
+      const exited = await waitForSteamWebHelpersExit(1500, signal);
+      if (signal?.aborted) return false;
+      if (!exited) {
+        log.warn(m(
+          'Не удалось подтвердить, что процессы steamwebhelper.exe завершились',
+          'Could not confirm that steamwebhelper.exe processes exited',
+        ));
+        return false;
+      }
     }
   }
-  if (signal?.aborted) return false;
-  return sleepAbortable(WIN32_POST_EXIT_SETTLE_MS, signal);
+  return !signal?.aborted;
 };
 
 const shutdownWin32 = async (
@@ -167,16 +174,7 @@ const shutdownWin32 = async (
   const initialPids = await listSteamPids();
   if (initialPids !== null && initialPids.length === 0) {
     // Steam is already closed; wait for/clean any lingering webhelpers without launching steam.exe.
-    const helpers = await isProcessRunning(STEAM_WEBHELPER_IMAGE);
-    if (helpers) {
-      const gone = await waitForSteamWebHelpersExit(1500, signal);
-      if (signal?.aborted) return false;
-      if (!gone) {
-        await killSteamWebHelpers();
-        await waitForSteamWebHelpersExit(1500, signal);
-      }
-    }
-    return !signal?.aborted;
+    return finishWin32WebHelpers(log, 1500, signal);
   }
 
   // Graceful exit identical to "Exit Steam" in the tray (LogOff -> flush VDF -> Shutdown).
@@ -195,7 +193,8 @@ const shutdownWin32 = async (
 
     const pids = await listSteamPids();
     if (pids !== null && pids.length === 0) {
-      return finishWin32WebHelpers(signal);
+      return await finishWin32WebHelpers(log, 3000, signal) &&
+        sleepAbortable(WIN32_POST_EXIT_SETTLE_MS, signal);
     }
 
     const now = Date.now();
@@ -227,7 +226,8 @@ const shutdownWin32 = async (
   const exited = await waitForSteamExit(5000, signal);
   if (!exited) return false;
 
-  return finishWin32WebHelpers(signal);
+  return await finishWin32WebHelpers(log, 3000, signal) &&
+    sleepAbortable(WIN32_POST_EXIT_SETTLE_MS, signal);
 };
 
 const shutdownPosix = async (
@@ -273,10 +273,14 @@ export const shutdownSteam = async (
   timeoutMs = 15_000,
   signal?: AbortSignal,
 ): Promise<boolean> => {
-  if (install.layout.flavor === 'win32') {
-    return shutdownWin32(install, log, timeoutMs, signal);
+  try {
+    return await (install.layout.flavor === 'win32'
+      ? shutdownWin32(install, log, timeoutMs, signal)
+      : shutdownPosix(install, log, timeoutMs, signal));
+  } catch (err) {
+    log.warn('[steam] could not inspect Steam processes', err);
+    return false;
   }
-  return shutdownPosix(install, log, timeoutMs, signal);
 };
 
 export const launchSteam = async (

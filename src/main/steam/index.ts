@@ -8,7 +8,7 @@ import { userConfigDir } from './layout';
 import { findSteamInstall } from './paths';
 import { canceledLogin, commitSteamLogin } from './login-transaction';
 import { acquireRefreshToken } from './session';
-import { steam64ToSteam32 } from './steamid';
+import { invalidSteamAccountIdMessage, isDecimalSteamId64, isValidSteamId32, steam64ToSteam32 } from './steamid';
 import { parseSteamTokenInput } from './token';
 import { mergeConfigVdf, mergeLocalVdf, mergeLoginUsersVdf, writeLocalConfigVdf } from './vdf';
 
@@ -133,6 +133,11 @@ export const loginSteamAccount = async (opts: LoginSteamOptions): Promise<SteamL
   if (accountSteamIdMismatch(account, steamId)) {
     return { ok: false, error: steamIdMismatchMessage() };
   }
+  if (!isDecimalSteamId64(steamId)) return { ok: false, error: invalidSteamAccountIdMessage() };
+  const steamId32 = steam64ToSteam32(steamId);
+  if (!isValidSteamId32(steamId32)) {
+    return { ok: false, error: invalidSteamAccountIdMessage() };
+  }
 
   const accountChanged = () => ({
     ok: false as const,
@@ -155,8 +160,6 @@ export const loginSteamAccount = async (opts: LoginSteamOptions): Promise<SteamL
   }
   if (signal.aborted) return canceledLogin();
 
-  const steamId32 = steam64ToSteam32(steamId);
-
   onProgress({ accountId: account.id, step: 'killing-steam' });
   if (verifyAccount && !await verifyAccount(steamId)) return accountChanged();
   if (signal.aborted) return canceledLogin();
@@ -177,7 +180,7 @@ export const loginSteamAccount = async (opts: LoginSteamOptions): Promise<SteamL
   const config = join(layout.configDir, 'config.vdf');
   const loginUsers = join(layout.configDir, 'loginusers.vdf');
   const result = await commitSteamLogin(install, login, [
-    { path: localConfig, write: () => writeLocalConfigVdf(localConfig, invisible) },
+    { path: localConfig, write: () => writeLocalConfigVdf(localConfig, steamId32, invisible) },
     { path: config, write: () => mergeConfigVdf(config, login, steamId) },
     { path: loginUsers, write: () => mergeLoginUsersVdf(loginUsers, login, steamId, layout.flavor) },
     { path: layout.localVdfPath, write: () => mergeLocalVdf(layout.localVdfPath, computeConnectCacheHdr(login), encryptedHex) },

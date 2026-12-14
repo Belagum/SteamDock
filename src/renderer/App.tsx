@@ -61,7 +61,7 @@ import { UpdateDialog, useUpdates } from './components/UpdateDialog';
 import { SteamPathPopover } from './components/SteamPathPopover';
 import { TitleBar } from './components/TitleBar';
 import { Tooltip } from './components/Tooltip';
-import { guardCodeCopiedMessage, I18nProvider, pluralAccounts, pluralConfirmations, pluralGuards } from './i18n';
+import { guardCodeCopiedMessage, I18nProvider, pluralAccounts, pluralConfirmations, pluralGuards, steamInvisibleDescription } from './i18n';
 import { beginLatestRequest } from './latest-request';
 
 type FilterKind = 'all' | 'token' | 'password';
@@ -90,6 +90,7 @@ export const App = () => {
   const [mode, setMode] = useState<AppMode>('vault');
   const [accounts, setAccounts] = useState<SteamAccountView[]>([]);
   const [pcAccounts, setPcAccounts] = useState<PcSteamAccountView[]>([]);
+  const [pcAccountsPathRevision, setPcAccountsPathRevision] = useState(0);
   const [guardEntries, setGuardEntries] = useState<GuardEntryView[]>([]);
   const [guardResults, setGuardResults] = useState<Record<string, GuardEntryConfirmationsResult>>(
     {},
@@ -120,6 +121,13 @@ export const App = () => {
     minimizeToTray: false,
     language: detectLanguageFromLocale(typeof navigator !== 'undefined' ? navigator.language : 'en'),
   }));
+  const [savingInvisible, setSavingInvisible] = useState(false);
+  const invisibleSavePending = useRef(false);
+  const invisibleRevision = useRef(0);
+  const pendingSettingsSaves = useRef(new Set<Promise<boolean>>());
+  const pendingSteamPathSaves = useRef(0);
+  const steamPathRevision = useRef(0);
+  const loginPending = useRef(false);
   const lang = settings.language;
   const l = useCallback((ruText: string, enText: string) => (lang === 'ru' ? ruText : enText), [lang]);
 
@@ -229,6 +237,42 @@ export const App = () => {
     toastTimer.current = setTimeout(() => setToast(null), 3400);
   }, []);
 
+  const applySettingsSnapshot = useCallback((snapshot: AppSettings, revision: number) => {
+    if (revision === invisibleRevision.current) setSettings(snapshot);
+    else setSettings((current) => ({ ...snapshot, steamInvisible: current.steamInvisible }));
+  }, []);
+
+  const trackSettingsSave = (save: () => Promise<void>, mayChangeSteamPath = false) => {
+    if (mayChangeSteamPath) pendingSteamPathSaves.current++;
+    const pending = (async () => {
+      try {
+        await save();
+        if (mayChangeSteamPath) {
+          steamPathRevision.current++;
+          pcRefreshSeq.current++;
+          pcChecksDuringRefresh.current = null;
+        }
+        return true;
+      } catch (err) {
+        showToast('err', err instanceof Error ? err.message : l('Не удалось обновить настройки', 'Could not update settings'));
+        return false;
+      } finally {
+        if (mayChangeSteamPath) pendingSteamPathSaves.current--;
+      }
+    })();
+    pendingSettingsSaves.current.add(pending);
+    void pending.then(() => pendingSettingsSaves.current.delete(pending));
+    return pending;
+  };
+
+  const waitForSettingsSaves = useCallback(async () => {
+    while (pendingSettingsSaves.current.size > 0) {
+      const results = await Promise.all(pendingSettingsSaves.current);
+      if (results.includes(false)) return false;
+    }
+    return true;
+  }, []);
+
   const applyGuardRefreshResult = useCallback((result: GuardEntryConfirmationsResult) => {
     const run = guardRefreshRun.current;
     const id = result.entryId;
@@ -240,6 +284,7 @@ export const App = () => {
 
   const refreshPcList = useCallback(async () => {
     const isCurrentPc = beginLatestRequest(pcRefreshSeq);
+    const pathRevision = steamPathRevision.current;
     const progressChecks = new Set<AccountCheckResult>();
     pcChecksDuringRefresh.current = progressChecks;
     try {
@@ -257,6 +302,7 @@ export const App = () => {
           return check ? { ...item, lastCheck: check } : item;
         });
       });
+      setPcAccountsPathRevision(pathRevision);
       setSteamStatus(status);
       setPcLoadError(null);
       return list;
@@ -271,6 +317,7 @@ export const App = () => {
 
   const refreshAll = useCallback(async (reportLoadError = false) => {
     const isCurrent = beginLatestRequest(refreshSeq);
+    const settingsRevision = invisibleRevision.current;
     const progressChecks = new Set<AccountCheckResult>();
     checksDuringRefresh.current = progressChecks;
     const pcRequest = refreshPcList().catch(() => undefined);
@@ -302,7 +349,7 @@ export const App = () => {
         });
       });
       setGuardEntries(gList);
-      setSettings(cfg);
+      applySettingsSnapshot(cfg, settingsRevision);
       setLoadError(null);
 
       const pcList = await pcRequest;
@@ -318,7 +365,7 @@ export const App = () => {
     } finally {
       if (isCurrent()) checksDuringRefresh.current = null;
     }
-  }, [refreshPcList]);
+  }, [applySettingsSnapshot, refreshPcList]);
 
   const handleSetPin = async (request: AccountPinRequest) => {
     const key = request.expectedKey;
@@ -722,11 +769,12 @@ export const App = () => {
 
   const handleLoginVault = useCallback(
     async (account: SteamAccountView) => {
-      if (loggingInId) return;
-      setLoggingInId(account.id);
-      setLoginStep(account.authKind === 'token' ? 'killing-steam' : 'acquiring-token');
-
+      if (loginPending.current) return;
+      loginPending.current = true;
       try {
+        if (pendingSettingsSaves.current.size > 0 && !(await waitForSettingsSaves())) return;
+        setLoggingInId(account.id);
+        setLoginStep(account.authKind === 'token' ? 'killing-steam' : 'acquiring-token');
         const res = await window.steamDock.steam.login(account.id);
         if (res.ok) {
           showToast('ok', l(`Steam запущен для ${account.login}`, `Started Steam for ${account.login}`));
@@ -737,19 +785,24 @@ export const App = () => {
       } catch (err) {
         showToast('err', err instanceof Error ? err.message : l('Ошибка входа', 'Sign-in error'));
       } finally {
+        loginPending.current = false;
         setLoggingInId(null);
         setLoginStep(null);
       }
     },
-    [l, loggingInId, refreshAll, showToast],
+    [l, refreshAll, showToast, waitForSettingsSaves],
   );
 
   const handleLoginPc = useCallback(
     async (account: PcSteamAccountView) => {
-      if (loggingInId) return;
-      setLoggingInId(account.steamId);
-      setLoginStep('killing-steam');
+      if (loginPending.current) return;
+      loginPending.current = true;
       try {
+        if (pendingSettingsSaves.current.size > 0 && !(await waitForSettingsSaves())) return;
+        // The clicked row belongs to the revision captured by this render.
+        if (pcAccountsPathRevision !== steamPathRevision.current || pendingSteamPathSaves.current > 0) return;
+        setLoggingInId(account.steamId);
+        setLoginStep('killing-steam');
         const res = await window.steamDock.pc.login(account.steamId, account.login);
         if (res.ok) {
           showToast(
@@ -765,11 +818,12 @@ export const App = () => {
       } catch (err) {
         showToast('err', err instanceof Error ? err.message : l('Ошибка переключения', 'Switch error'));
       } finally {
+        loginPending.current = false;
         setLoggingInId(null);
         setLoginStep(null);
       }
     },
-    [l, loggingInId, refreshAll, showToast],
+    [l, pcAccountsPathRevision, refreshAll, showToast, waitForSettingsSaves],
   );
 
   // Global keyboard shortcuts (layout-independent via KeyboardEvent.code)
@@ -1161,19 +1215,39 @@ export const App = () => {
   };
 
   const handleUpdateSettings = async (patch: Partial<AppSettings>) => {
-    try {
+    const settingsRevision = invisibleRevision.current;
+    const saved = await trackSettingsSave(async () => {
       const next = await window.steamDock.settings.update(patch);
       if (next.language !== lang) {
         guardLanguageVersion.current++;
         setGuardResults({});
         setGuardSkippedIds(new Set());
       }
-      setSettings(next);
+      applySettingsSnapshot(next, settingsRevision);
+    }, patch.steamPath !== undefined);
+    if (!saved) return false;
+    try {
       await refreshAll();
       return true;
     } catch (err) {
       showToast('err', err instanceof Error ? err.message : l('Не удалось обновить настройки', 'Could not update settings'));
       return false;
+    }
+  };
+
+  const handleToggleInvisible = async () => {
+    if (invisibleSavePending.current) return;
+    invisibleSavePending.current = true;
+    setSavingInvisible(true);
+    try {
+      await trackSettingsSave(async () => {
+        const next = await window.steamDock.settings.update({ steamInvisible: !settings.steamInvisible });
+        invisibleRevision.current++;
+        setSettings((current) => ({ ...current, steamInvisible: next.steamInvisible }));
+      });
+    } finally {
+      invisibleSavePending.current = false;
+      setSavingInvisible(false);
     }
   };
 
@@ -1199,9 +1273,13 @@ export const App = () => {
   };
 
   const handleRemoveSavedSteamPath = async (dir: string) => {
-    try {
+    const settingsRevision = invisibleRevision.current;
+    const saved = await trackSettingsSave(async () => {
       const next = await window.steamDock.steam.removeSavedDir(dir);
-      setSettings(next);
+      applySettingsSnapshot(next, settingsRevision);
+    }, true);
+    if (!saved) return;
+    try {
       await refreshAll();
     } catch (err) {
       showToast('err', err instanceof Error ? err.message : l('Не удалось обновить папки Steam', 'Could not refresh Steam folders'));
@@ -1817,26 +1895,15 @@ export const App = () => {
                 ? l('Невидимка: включена', 'Invisible: on')
                 : l('Невидимка: выключена', 'Invisible: off')
             }
-            description={
-              settings.steamInvisible
-                ? l(
-                    'При входе Steam подключит чат друзей со статусом «Невидимый» — для друзей вы не в сети, но видите кто онлайн.',
-                    'Steam signs into Friends chat as Invisible — you appear offline while still seeing who is online.',
-                  )
-                : l(
-                    'При входе Steam не подключается к сети друзей. Нажмите, чтобы сразу входить в статусе «Невидимый».',
-                    'Steam will not change your Friends status on sign-in. Click to start Invisible automatically.',
-                  )
-            }
+            description={steamInvisibleDescription(settings.steamInvisible, lang)}
             placement="top"
             align="right"
           >
             <button
               type="button"
               className={`status-chip ${settings.steamInvisible ? 'on' : ''}`}
-              onClick={() =>
-                void handleUpdateSettings({ steamInvisible: !settings.steamInvisible })
-              }
+              disabled={savingInvisible}
+              onClick={() => void handleToggleInvisible()}
               aria-pressed={settings.steamInvisible}
             >
               <EyeOff size={12.5} />
@@ -2044,6 +2111,8 @@ export const App = () => {
           }}
           settings={settings}
           steamStatus={steamStatus}
+          savingInvisible={savingInvisible}
+          onToggleInvisible={handleToggleInvisible}
           onUpdate={handleUpdateSettings}
           onPickFolder={handlePickSteamFolder}
           onClearSession={handleClearSession}
