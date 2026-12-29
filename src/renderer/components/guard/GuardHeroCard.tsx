@@ -32,6 +32,7 @@ interface GuardHeroCardProps {
   onOpenPromote: () => void;
   onOpenFinalize: () => void;
   onLaunchSteam?: (skipWorkshop: boolean) => void;
+  launchLabel?: string;
   launchDisabled?: boolean;
 }
 
@@ -177,6 +178,7 @@ export const GuardHeroCard = ({
   onOpenPromote,
   onOpenFinalize,
   onLaunchSteam,
+  launchLabel,
   launchDisabled,
 }: GuardHeroCardProps) => {
   const { l } = useI18n();
@@ -248,40 +250,28 @@ export const GuardHeroCard = ({
         </div>
 
         <div className="guard-hero-actions">
-          {entry.source === 'standalone' ? (
-            <>
-              {onLaunchSteam && (
-                <button
-                  type="button"
-                  className="btn btn-secondary guard-btn-sm"
-                  onClick={(event) => onLaunchSteam(event.shiftKey)}
-                  disabled={launchDisabled}
-                >
-                  <LogIn size={12.5} />
-                  <span>{l('Войти', 'Sign in')}</span>
-                </button>
-              )}
-              <button
-                type="button"
-                className={`btn ${onLaunchSteam ? 'btn-ghost' : 'btn-secondary'} guard-btn-sm`}
-                onClick={onOpenPromote}
-              >
-                <KeyRound size={12.5} />
-                <span>{onLaunchSteam ? l('В базу', 'Save') : l('Добавить вход', 'Add sign-in')}</span>
-              </button>
-            </>
-          ) : (
-            onLaunchSteam && (
-              <button
-                type="button"
-                className="btn btn-secondary guard-btn-sm"
-                onClick={(event) => onLaunchSteam(event.shiftKey)}
-                disabled={launchDisabled}
-              >
-                <LogIn size={12.5} />
-                <span>{l('Войти', 'Sign in')}</span>
-              </button>
-            )
+          {onLaunchSteam && (
+            <button
+              type="button"
+              className="btn btn-secondary guard-btn-sm"
+              aria-label={launchLabel}
+              title={launchLabel}
+              onClick={(event) => onLaunchSteam(event.shiftKey)}
+              disabled={launchDisabled}
+            >
+              <LogIn size={12.5} />
+              <span>{l('Войти', 'Sign in')}</span>
+            </button>
+          )}
+          {entry.source === 'standalone' && (
+            <button
+              type="button"
+              className={`btn ${onLaunchSteam ? 'btn-ghost' : 'btn-secondary'} guard-btn-sm`}
+              onClick={onOpenPromote}
+            >
+              <KeyRound size={12.5} />
+              <span>{onLaunchSteam ? l('В базу', 'Save') : l('Добавить вход', 'Add sign-in')}</span>
+            </button>
           )}
         </div>
       </div>

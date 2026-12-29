@@ -288,6 +288,7 @@ const testWorkshopSettings = async (language) => {
   const pc = deferred();
   const launches = [];
   const patches = [];
+  let cancelCalls = 0;
   const results = [
     { status: 'incomplete', removed: 7, remaining: 3 },
     { status: 'no-session', removed: 0 },
@@ -318,7 +319,10 @@ const testWorkshopSettings = async (language) => {
     },
     steam: {
       login, status: async () => ({ found: true, detectedPaths: [] }),
-      cancelLogin: () => pc.resolve({ ok: true, workshop: { status: 'canceled', removed: 5 } }),
+      cancelLogin: () => {
+        cancelCalls++;
+        pc.resolve({ ok: true, workshop: { status: 'canceled', removed: 0 } });
+      },
       onLoginProgress: (listener) => { onProgress = listener; return noop; },
       onGuardPrompt: subscribe, onGuardPromptDismiss: subscribe, onCheckProgress: subscribe,
     },
@@ -335,7 +339,8 @@ const testWorkshopSettings = async (language) => {
   check(toggle?.getAttribute('aria-checked') === 'false' &&
     toggle.getAttribute('aria-label').includes(ru ? 'Мастерской' : 'Workshop'), 'Workshop must be opt-in');
   check(warning.textContent.includes(ru ? 'во всех играх' : 'across all games') &&
-    warning.textContent.includes(ru ? 'нельзя' : 'can’t be undone') &&
+    warning.textContent.includes(ru ? 'сразу во всех играх' : 'bulk removal') &&
+    warning.textContent.includes(ru ? 'После отправки отменить отписку нельзя' : 'Once sent, it can’t be canceled') &&
     warning.scrollWidth <= warning.clientWidth + 1 && warning.scrollHeight <= warning.clientHeight + 1,
     `${language} Workshop warning is missing or clipped`);
   flushSync(() => { toggle.click(); toggle.click(); });
@@ -346,17 +351,39 @@ const testWorkshopSettings = async (language) => {
   click(button());
   check(!launches.length, 'Login ignored a pending Workshop save');
   save.resolve();
-  await waitFor(() => find('.login-btn.busy')?.textContent.includes(ru ? 'Мастерская' : 'Workshop'),
+  const preparing = ru ? 'Поиск подписок…' : 'Loading items…';
+  await waitFor(() => find('.login-btn.busy')?.textContent.includes(preparing),
     'Workshop progress did not start after saving');
-  flushSync(() => onProgress({ accountId: account.id, step: 'workshop', message: '9999/10000' }));
   const stop = ru ? 'Остановить отписку' : 'Stop unsubscribing';
-  check(find('.workshop-chip')?.getAttribute('aria-label') === stop && find('.workshop-chip').textContent.includes('9999/10000'),
+  check(find('.workshop-chip')?.getAttribute('aria-label') === stop && find('.workshop-chip').textContent.includes(preparing),
     'Workshop progress should remain accessible across tabs');
   const stopButton = () => find(`.account-row button[aria-label="${stop}"]`);
-  check(launches[0] === account.id && find('.login-btn.busy')?.textContent.includes('9999/10000') &&
+  check(launches[0] === account.id && find('.login-btn.busy')?.textContent.includes(preparing) &&
     stopButton() && !stopButton().disabled, 'Vault Workshop progress or cancellation is unavailable');
   check(find('.login-btn.busy').scrollWidth <= find('.login-btn.busy').clientWidth + 1 &&
     stopButton().getBoundingClientRect().right <= innerWidth, 'Workshop progress or cancel button is clipped');
+  flushSync(() => rightClick(find('.account-row')));
+  check(action(stop), 'The Workshop request should still be cancelable while preparing');
+  for (const [message, status] of [
+    ['bulk', ru ? 'Отписка от всего…' : 'Unsubscribing…'],
+    ['verify', ru ? 'Проверка…' : 'Verifying…'],
+  ]) {
+    flushSync(() => onProgress({ accountId: account.id, step: 'workshop', message }));
+    const chip = find('.workshop-chip');
+    const busy = find('.login-btn.busy');
+    check(busy.textContent === status && chip.textContent === status &&
+      busy.scrollWidth <= busy.clientWidth + 1 && chip.scrollWidth <= chip.clientWidth + 1,
+      `${language} Workshop ${message} status missing or clipped`);
+    check(!stopButton() && !action(stop) && action(status)?.disabled && chip.disabled &&
+      chip.getAttribute('aria-label').includes(ru ? 'Отменить отписку уже нельзя' : 'can no longer be canceled'),
+      'A submitted Workshop request still offered cancellation');
+    click(chip);
+    click(action(status));
+  }
+  press('Escape');
+  await waitFor(() => !find('.context-menu'), 'Submitted Workshop status menu did not close');
+  press('Escape', document.body);
+  check(cancelCalls === 0 && !find('.modal'), 'Submitted Workshop request accepted a cancellation or opened settings');
   vault.resolve({ ok: true, workshop: { status: 'done', removed: 10000 } });
   await waitFor(() => button() && find('.toast.ok')?.textContent.includes(ru ? 'сняты все подписки (10000)' : '10000 Workshop items'),
     'Workshop success was not reported');
@@ -368,13 +395,14 @@ const testWorkshopSettings = async (language) => {
   await waitFor(button, 'Workshop On PC account did not load');
   click(button());
   await waitFor(stopButton, 'On PC Workshop stop button is missing');
+  check(!find('.toast.ok'), 'A previous Workshop result remained visible during the next sign-in');
   flushSync(() => rightClick(find('.account-row')));
   check(action(stop), 'Context menu would incorrectly offer to cancel the completed login');
   click(action(stop));
   await waitFor(() => button() && find('.toast.err')?.textContent.includes(ru ? 'остановлена' : 'Stopped unsubscribing'),
     'Workshop cancellation was not reported');
-  check(launches[1] === steamId && find('.toast.err').textContent.includes(pcAccount.login) &&
-    find('.toast.err').textContent.includes('5'), 'Canceling Workshop hid the account switch or removal count');
+  check(cancelCalls === 1 && launches[1] === steamId && find('.toast.err').textContent.includes(pcAccount.login),
+    'Canceling Workshop preparation hid the account switch');
   for (const [kind, message] of [
     ['err', ru ? 'снято 7, осталось 3' : '7 removed, 3 remaining'],
     ['err', ru ? 'Нет сессии Steam' : 'no Steam session'],
@@ -397,10 +425,18 @@ const testWorkshopSettings = async (language) => {
 // Continue with auto-unsubscribe enabled on the On PC tab.
 const testWorkshopExceptions = async (ru, button) => {
   const dock = window.steamDock;
+  const all = ru ? 'Войти и отписаться от всего' : 'Sign in and unsubscribe from all';
   const once = ru ? 'Войти без отписки' : 'Sign in, keep subscriptions';
   const always = ru ? 'Всегда без отписки' : 'Always keep subscriptions';
   const undo = ru ? 'Убрать из исключений' : 'Remove Workshop exception';
   const openMenu = () => flushSync(() => rightClick(find('.account-row')));
+  const checkBulkLogin = () => {
+    const label = action(all)?.querySelector('.context-menu-label');
+    check(label && label.scrollWidth <= label.clientWidth + 1 &&
+      action(all).querySelector('.context-menu-hint')?.textContent === 'Enter' &&
+      button().getAttribute('aria-label') === all && button().title === all,
+      'Missing or clipped Workshop unsubscribe-all sign-in label');
+  };
   const shiftClick = (node) => flushSync(() =>
     node.dispatchEvent(new MouseEvent('click', { bubbles: true, shiftKey: true })));
   const badge = () => find('.acc-workshop-badge');
@@ -442,10 +478,13 @@ const testWorkshopExceptions = async (ru, button) => {
     'Shift+Enter should confirm Workshop subscriptions were kept');
   document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, repeat: true }));
   check(launches.length === 1, 'Releasing Shift while still holding Enter triggered ordinary cleanup');
-  await expectLogin(() => click(button()), [steamId, pcAccount.login]);
+  openMenu();
+  checkBulkLogin();
+  await expectLogin(() => click(action(all)), [steamId, pcAccount.login]);
   switchTab(0);
   await expectLogin(() => shiftClick(button()), [account.id, skip]);
   openMenu();
+  checkBulkLogin();
   const label = action(once)?.querySelector('.context-menu-label');
   check(label && label.scrollWidth <= label.clientWidth + 1 &&
     action(once).querySelector('.context-menu-hint')?.textContent === 'Shift+Enter', 'Missing or clipped one-time sign-in');
@@ -472,7 +511,8 @@ const testWorkshopExceptions = async (ru, button) => {
   switchTab(1);
   check(badge(), 'Saved exception was not shared with the On PC row');
   openMenu();
-  check(action(once)?.querySelector('.context-menu-hint')?.textContent === 'Enter', 'Protected login was not the default');
+  check(action(once)?.querySelector('.context-menu-hint')?.textContent === 'Enter' &&
+    !action(all) && button().getAttribute('aria-label') === once, 'Protected login was not the default');
   click(action(undo));
   click(button());
   failed.resolve({ ok: false, error: 'Workshop save failed' });
@@ -502,6 +542,7 @@ const testWorkshopExceptions = async (ru, button) => {
   switchTab(2);
   const guardLaunch = () => find('.guard-hero-actions .guard-btn-sm');
   await waitFor(guardLaunch, 'Guard launch shortcut missing');
+  check(guardLaunch().getAttribute('aria-label') === all, 'Guard shortcut hid the unsubscribe-all action');
   await expectLogin(() => shiftClick(guardLaunch()), [steamId, account.login, skip]);
   await waitFor(() => !guardLaunch()?.disabled, 'Guard launch did not finish');
 };

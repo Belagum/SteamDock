@@ -1,131 +1,216 @@
+import { once } from 'node:events';
+import { setTimeout as delay } from 'node:timers/promises';
 import type { WorkshopResult } from '@shared/types';
 import SteamUser from 'steam-user';
 import schema from 'steam-user/protobufs/generated/_load.js';
 import { resolveGuardTarget, withCmClient } from './guard-session';
+import { extractSteamIdFromJwt } from './token';
 
-const PAGE_SIZE = 50;
 const REQUEST_TIMEOUT_MS = 12_000;
-const SUBSCRIPTIONS = 1; // EUCMListType.Subscribed
-const LIST = 'PublishedFile.GetUserFiles#1';
-const UNSUBSCRIBE = 'PublishedFile.Unsubscribe#1';
+const CLEANUP_TIMEOUT_MS = 60_000;
+const COMMUNITY = 'https://steamcommunity.com';
+const WORKSHOP_ITEMS = '18'; // k_PFI_MatchingFileType_Items_ReadyToUse
+const ALL_GAMES = 0;
+type Progress = (phase: 'bulk' | 'verify') => void;
 
 class WorkshopError extends Error {
-  constructor(readonly status: 'no-session' | 'rate-limited' | 'incomplete') {
+  constructor(readonly status: 'no-session' | 'rate-limited' | 'incomplete' | 'canceled') {
     super(status);
   }
 }
 
-// steam-user 5.3 ships these schemas but does not register either method in _sendUnified.
-// Its raw job callback receives the undecoded ByteBuffer and the protobuf response header.
-const request = (
-  client: SteamUser,
-  steamId: string,
-  signal: AbortSignal,
-  method: typeof LIST | typeof UNSUBSCRIBE,
-  data: Buffer,
-) => new Promise<{ ok: boolean; bytes: Buffer }>((resolve, reject) => {
+const ensureAccount = (client: SteamUser, steamId: string, signal: AbortSignal) => {
   signal.throwIfAborted();
   if (client.steamID?.getSteamID64() !== steamId) throw new WorkshopError('no-session');
+};
 
-  const finish = () => {
-    clearTimeout(timer);
-    signal.removeEventListener('abort', fail);
-    client.off('disconnected', fail);
-    client.off('error', fail);
-  };
-  const fail = () => {
-    finish();
-    reject(new WorkshopError('incomplete'));
-  };
-  const timer = setTimeout(fail, REQUEST_TIMEOUT_MS);
-  signal.addEventListener('abort', fail, { once: true });
-  client.once('disconnected', fail);
-  client.once('error', fail);
-  try {
-    client._send({
-      msg: SteamUser.EMsg.ServiceMethodCallFromClient,
-      proto: { target_job_name: method },
-    }, data, (body, header) => {
-      finish();
-      const code = header?.proto?.eresult ?? header?.eresult;
-      const result = SteamUser.EResult;
-      if (code === result.RateLimitExceeded || code === result.LimitExceeded || code === result.AccountLoginDeniedThrottle) {
-        return reject(new WorkshopError('rate-limited'));
-      }
-      if (client.steamID?.getSteamID64() !== steamId || code === result.NotLoggedOn || code === result.LogonSessionReplaced) {
-        return reject(new WorkshopError('no-session'));
-      }
-      if (!code || (method === LIST && code !== result.OK)) return reject(new WorkshopError('incomplete'));
-      try {
-        resolve({ ok: code === result.OK, bytes: Buffer.isBuffer(body) ? body : body.toBuffer() });
-      } catch {
-        reject(new WorkshopError('incomplete'));
-      }
-    });
-  } catch {
-    fail();
+const checkResult = (code: number | undefined) => {
+  const result = SteamUser.EResult;
+  if (code === result.RateLimitExceeded || code === result.LimitExceeded || code === result.AccountLoginDeniedThrottle) {
+    throw new WorkshopError('rate-limited');
   }
-});
+  if (code === result.NotLoggedOn || code === result.LogonSessionReplaced || code === result.Expired || code === result.AccessDenied) {
+    throw new WorkshopError('no-session');
+  }
+  if (code !== result.OK) throw new WorkshopError('incomplete');
+};
 
-export async function unsubscribeWorkshopItems(
-  client: SteamUser,
-  steamId: string,
-  signal: AbortSignal,
-  onProgress: (done: number, total: number) => void,
-  isCurrent?: () => Promise<boolean>,
-): Promise<WorkshopResult> {
-  const getPage = async (page: number) => {
-    // Omit appid and filetype to include subscriptions across all games.
+// steam-user ships the schema but does not register GetUserFiles in _sendUnified.
+// Request the account-wide total and app list, without downloading every page of items.
+const subscriptions = (client: SteamUser, steamId: string, signal: AbortSignal) =>
+  new Promise<{ total: number; apps: number[]; scope: number }>((resolve, reject) => {
+    ensureAccount(client, steamId, signal);
     const data = schema.CPublishedFile_GetUserFiles_Request.encode({
       steamid: steamId,
       type: 'mysubscriptions',
       sortmethod: 'subscriptiondate',
-      page,
-      numperpage: PAGE_SIZE,
+      page: 1,
+      numperpage: 1,
+      return_apps: true,
       cache_max_age_seconds: 0,
       return_vote_data: false,
       return_kv_tags: false,
     }).finish();
-    const { bytes } = await request(client, steamId, signal, LIST, data);
-    const files = schema.CPublishedFile_GetUserFiles_Response;
-    const { total, publishedfiledetails = [] } = files.toObject(files.decode(bytes), { longs: String });
-    if (total === undefined || total < publishedfiledetails.length) throw new WorkshopError('incomplete');
-    return { total, details: publishedfiledetails };
-  };
+    const finish = () => {
+      clearTimeout(timer);
+      signal.removeEventListener('abort', fail);
+    };
+    const fail = () => {
+      finish();
+      reject(new WorkshopError('incomplete'));
+    };
+    const timer = setTimeout(fail, REQUEST_TIMEOUT_MS);
+    signal.addEventListener('abort', fail, { once: true });
+    try {
+      client._send({
+        msg: SteamUser.EMsg.ServiceMethodCallFromClient,
+        proto: { target_job_name: 'PublishedFile.GetUserFiles#1' },
+      }, data, (body, header) => {
+        finish();
+        try {
+          ensureAccount(client, steamId, signal);
+          checkResult(header?.proto?.eresult ?? header?.eresult);
+          const files = schema.CPublishedFile_GetUserFiles_Response;
+          const bytes = Buffer.isBuffer(body) ? body : body.toBuffer();
+          const { total, apps = [], publishedfiledetails = [] } = files.toObject(files.decode(bytes), { longs: String });
+          if (total === undefined || total < publishedfiledetails.length) throw new WorkshopError('incomplete');
+          const ids = new Set<number>();
+          for (const { appid } of apps) if (appid) ids.add(appid);
+          const hasAppList = ids.size > 0;
+          for (const { consumer_appid } of publishedfiledetails) if (consumer_appid) ids.add(consumer_appid);
+          // A single visible item's appid alone cannot identify the scope of a larger list.
+          const games = [...ids];
+          const scope = games.length === 1 && (hasAppList || total === 1) ? games[0] : ALL_GAMES;
+          resolve({ total, apps: games, scope });
+        } catch (error) {
+          reject(error);
+        }
+      });
+    } catch {
+      fail();
+    }
+  });
 
+// Only forward this fresh CM connection's two required cookies to Steam Community.
+// Check the account in both the cookie and its Steam access token before any mutation.
+function communitySession(event: unknown[] | null, steamId: string) {
+  const [sessionId, cookies] = event ?? [];
+  if (typeof sessionId !== 'string' || !/^[a-zA-Z0-9]+$/.test(sessionId) || !Array.isArray(cookies)) {
+    throw new WorkshopError('no-session');
+  }
+  const login = cookies.filter((c): c is string => typeof c === 'string' && c.startsWith('steamLoginSecure='));
+  const secure = login.length === 1 ? login[0].split(';')[0] : '';
+  const [id, token] = secure.slice('steamLoginSecure='.length).split(/%7c%7c|\|\|/i);
+  if (id !== steamId || !token || extractSteamIdFromJwt(token) !== steamId ||
+      !cookies.some((c) => typeof c === 'string' && c.split(';')[0] === `sessionid=${sessionId}`)) {
+    throw new WorkshopError('no-session');
+  }
+  return { sessionId, cookie: `${secure}; sessionid=${sessionId}` };
+}
+
+async function unsubscribeAll(
+  session: ReturnType<typeof communitySession>, steamId: string, appId: number, signal: AbortSignal,
+) {
+  const appid = String(appId);
+  const response = await fetch(`${COMMUNITY}/sharedfiles/unsubscribeall/`, {
+    method: 'POST',
+    redirect: 'manual',
+    signal: AbortSignal.any([signal, AbortSignal.timeout(30_000)]),
+    headers: {
+      Cookie: session.cookie,
+      Origin: COMMUNITY,
+      Referer: `${COMMUNITY}/profiles/${steamId}/myworkshopfiles/?appid=${appid}&browsefilter=mysubscriptions`,
+      Accept: 'application/json',
+      'X-Requested-With': 'XMLHttpRequest',
+      'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+    },
+    body: new URLSearchParams({ sessionid: session.sessionId, appid, filetype: WORKSHOP_ITEMS }).toString(),
+  });
+  if (response.status === 429) throw new WorkshopError('rate-limited');
+  if (response.status === 401 || response.status === 403 || (response.status >= 300 && response.status < 400)) {
+    throw new WorkshopError('no-session');
+  }
+  if (!response.ok) throw new WorkshopError('incomplete');
+  const data = await response.json() as { success?: unknown };
+  const code = typeof data?.success === 'string' && /^\d+$/.test(data.success) ? Number(data.success) : data?.success;
+  // An explicit rejection of one scope doesn't imply the others are unavailable.
+  if (code === 0 || code === SteamUser.EResult.InvalidParam || code === SteamUser.EResult.Fail) return false;
+  checkResult(typeof code === 'number' ? code : undefined);
+  return true;
+}
+
+/** Called immediately after loggedOn, before steam-user emits its automatic webSession. */
+export async function unsubscribeWorkshopItems(
+  client: SteamUser,
+  steamId: string,
+  signal: AbortSignal,
+  onProgress: Progress,
+  isCurrent?: () => Promise<boolean>,
+): Promise<WorkshopResult> {
+  const lifetime = new AbortController();
+  const stop = () => lifetime.abort();
+  // Bound the entire post-login operation even if Steam requires one request per game.
+  const active = AbortSignal.any([signal, lifetime.signal, AbortSignal.timeout(CLEANUP_TIMEOUT_MS)]);
+  client.once('disconnected', stop);
+  client.once('error', stop);
+  let submitted = false;
   let removed = 0;
   try {
-    // Removing an item shifts subsequent pages. Take one snapshot before changing the list.
-    const first = await getPage(1);
-    if (first.total === 0) return { status: 'done', removed: 0, remaining: 0 };
-    const items = new Map<string, number | undefined>();
-    // A whole page may be unavailable or duplicated. Its position still counts.
-    const pages = Math.ceil(first.total / PAGE_SIZE);
-    for (let page = 1; page <= pages; page++) {
-      const response = page === 1 ? first : await getPage(page);
-      for (const { publishedfileid, consumer_appid } of response.details) {
-        if (!publishedfileid || publishedfileid === '0') continue;
-        // A removed/private item can still have a subscription ID but no game metadata.
-        if (!items.has(publishedfileid) || consumer_appid) items.set(publishedfileid, consumer_appid);
+    // Listen before the first read so a fast web session cannot race the CM response.
+    const web = once(client, 'webSession', {
+      signal: AbortSignal.any([active, AbortSignal.timeout(REQUEST_TIMEOUT_MS)]),
+    }).catch(() => null);
+    const first = await subscriptions(client, steamId, active);
+    if (!first.total) return { status: 'done', removed: 0, remaining: 0 };
+    const event = await web;
+    ensureAccount(client, steamId, active);
+    const session = communitySession(event, steamId);
+    const submit = async (appid: number) => {
+      ensureAccount(client, steamId, active);
+      if (isCurrent && !await isCurrent()) throw new WorkshopError(submitted ? 'incomplete' : 'canceled');
+      ensureAccount(client, steamId, active);
+      onProgress('bulk');
+      ensureAccount(client, steamId, active);
+      submitted = true;
+      return unsubscribeAll(session, steamId, appid, active);
+    };
+    const readCount = async () => {
+      const snapshot = await subscriptions(client, steamId, active);
+      removed = Math.max(0, first.total - snapshot.total);
+      return snapshot;
+    };
+    const verify = async () => {
+      onProgress('verify');
+      // The CM count may trail a successful web request by a moment. Retry only the read.
+      const snapshot = await readCount();
+      if (!snapshot.total) return snapshot;
+      await delay(600, undefined, { signal: active });
+      return readCount();
+    };
+
+    const accepted = await submit(first.scope);
+    let remaining = accepted ? await verify() : first;
+    // If Steam requires a game filter or omits apps from the initial list, use each
+    // remaining game's bulk action at most once. Never enqueue individual files.
+    const attempted = new Set([first.scope]);
+    while (remaining.total) {
+      const games = remaining.apps.filter((id) => !attempted.has(id));
+      if (!games.length) break;
+      for (const appid of games) {
+        await submit(appid);
+        attempted.add(appid);
       }
+      remaining = await verify();
     }
-
-    let done = 0;
-    for (const [publishedfileid, appid] of items) {
-      if (isCurrent && done % PAGE_SIZE === 0 && !await isCurrent()) return { status: 'canceled', removed };
-      const data = schema.CPublishedFile_Unsubscribe_Request.encode({
-        publishedfileid, appid, list_type: SUBSCRIPTIONS, notify_client: true,
-      }).finish();
-      const result = await request(client, steamId, signal, UNSUBSCRIBE, data);
-      if (result.ok) removed++;
-      onProgress(++done, items.size);
-    }
-
-    const { total: remaining } = await getPage(1);
-    return { status: remaining === 0 ? 'done' : 'incomplete', removed, remaining };
+    return { status: remaining.total === 0 ? 'done' : 'incomplete', removed, remaining: remaining.total };
   } catch (error) {
-    const status = signal.aborted ? 'canceled' : error instanceof WorkshopError ? error.status : 'incomplete';
+    // Stopping the wait cannot undo a request Steam has already received.
+    const status = signal.aborted && !submitted ? 'canceled' : error instanceof WorkshopError ? error.status : 'incomplete';
     return { status, removed };
+  } finally {
+    stop();
+    client.off('disconnected', stop);
+    client.off('error', stop);
   }
 }
 
@@ -134,7 +219,7 @@ export async function unsubscribeWorkshopOnLogin(
   { steamId, login }: { steamId: string; login: string },
   signal: AbortSignal,
   isCurrent: () => Promise<boolean>,
-  onProgress: (done: number, total: number) => void,
+  onProgress: Progress,
 ): Promise<WorkshopResult> {
   const canceled: WorkshopResult = { status: 'canceled', removed: 0 };
   const noSession: WorkshopResult = { status: 'no-session', removed: 0 };

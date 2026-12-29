@@ -54,7 +54,7 @@ Minimalist desktop Steam account switcher with refresh token (JWT) login, live S
 
 - **Session injection:** closes Steam, updates `loginusers.vdf`, `config.vdf`, `localconfig.vdf`, sets `AutoLoginUser`, and writes the encrypted refresh token into `local.vdf` (`ConnectCache`) using Windows DPAPI (`CurrentUser` scope, account login as entropy) or Valve's AES-256 `SymmetricEncrypt` on Linux/macOS.
 - **CS2 checks:** connects over `steam-user` with the refresh token (without setting Online persona), queries CS2 GC protobuf messages and GCPD matchmaking data, and surfaces only active CS2 flags on account badges.
-- **Workshop subscriptions** — after Steam launches, SteamDock verifies the session’s SteamID, lists subscriptions across all pages, unsubscribes each item and checks the remaining count. The amber **Auto-unsubscribe** button opens Settings between sign-ins. During cleanup, it shows progress and lets you stop from any tab without closing Steam. Completed removals cannot be undone in SteamDock. Favorites, published items and followed creators are unaffected.
+- **Workshop subscriptions** — with auto-unsubscribe enabled, choose **Sign in and unsubscribe from all** in the account menu or click **Sign in**. After Steam launches, SteamDock verifies the account, sends a bulk request to Steam Community and checks the remaining subscription count. If Steam requires a game filter, SteamDock uses one bulk action per game. You can stop from any tab while SteamDock looks up subscriptions. Once the request is sent, it cannot be undone. The amber **Auto-unsubscribe** button opens Settings between sign-ins. Favorites, published items and followed creators are unaffected.
 
 ## Download
 

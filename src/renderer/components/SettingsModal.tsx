@@ -192,8 +192,8 @@ export const SettingsModal = ({
               <span className="setting-name">{workshopTitle}</span>
               <span className="setting-desc workshop-desc" id="workshop-description">
                 {l(
-                  'При входе снимает подписки выбранного аккаунта во всех играх. Отменить это нельзя. Для исключения нажмите на аккаунт правой кнопкой.',
-                  'Removes the selected account’s subscriptions across all games on sign-in. This can’t be undone. Right-click an account to add an exception.',
+                  'При входе снимает подписки выбранного аккаунта сразу во всех играх. После отправки отменить отписку нельзя. Исключения задаются в меню аккаунта.',
+                  'On sign-in, SteamDock requests bulk removal of subscriptions across all games. Once sent, it can’t be canceled. Right-click an account to add an exception.',
                 )}
               </span>
             </div>

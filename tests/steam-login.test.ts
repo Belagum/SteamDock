@@ -38,6 +38,7 @@ import {
 } from '../src/main/store';
 import { app, BrowserWindow, handlers } from './fixtures/electron';
 import { steamLaunches, steamProcessCalls, steamProcessHooks } from './fixtures/steam-login';
+import { emitWebSession } from './fixtures/workshop';
 
 const steamId = '76561199222784677';
 const otherSteamId = '76561197960287930';
@@ -1092,28 +1093,29 @@ const mockWorkshopLogin = (t: TestContext, signedInId = steamId) => {
   const logOn = t.mock.method(SteamUser.prototype, 'logOn', function (this: SteamUser) {
     this.steamID = { accountid: Number(steam64ToSteam32(signedInId)), getSteamID64: () => signedInId, toString: () => signedInId };
     this.emit('loggedOn');
+    void setImmediate().then(() => emitWebSession(this, signedInId));
   });
   const logOff = t.mock.method(SteamUser.prototype, 'logOff', () => {});
   const items = [{ publishedfileid: '456', consumer_appid: 4000 }];
+  const post = t.mock.method(globalThis, 'fetch', async () => {
+    items.length = 0;
+    return Response.json({ success: 1 });
+  });
   const reply: SteamUser['_send'] = (header, _, callback) => {
-    if (header.proto.target_job_name === 'PublishedFile.Unsubscribe#1') {
-      items.pop();
-      callback(Buffer.alloc(0), { proto: { eresult: 1 } });
-      return;
-    }
+    assert.equal(header.proto.target_job_name, 'PublishedFile.GetUserFiles#1');
     const body = schema.CPublishedFile_GetUserFiles_Response.encode({
       total: items.length, publishedfiledetails: items,
     }).finish();
     callback(body, { proto: { eresult: 1 } });
   };
   const send = t.mock.method(SteamUser.prototype, '_send', reply);
-  return { logOn, logOff, send };
+  return { logOn, logOff, send, post };
 };
 
 for (const mode of ['token', 'password', 'pc'] as const) {
   test(`${mode} cleans only on an opted-in login and only after a successful launch`, async (t) => {
     const steamPath = await setUpSteam();
-    const { logOn, logOff, send } = mockWorkshopLogin(t);
+    const { logOn, logOff, send, post } = mockWorkshopLogin(t);
     const first = await startLogin(mode === 'pc' ? 'token' : mode, steamPath, t);
     // Populate the test Steam install with a saved session, including for the On PC switch.
     assert.deepEqual(await first(), { ok: true });
@@ -1129,9 +1131,11 @@ for (const mode of ['token', 'password', 'pc'] as const) {
     assert.equal(logOn.mock.callCount(), 1);
     assert.equal(logOn.mock.calls[0]?.arguments[0]?.logonID, process.pid);
     assert.equal(logOff.mock.callCount(), 1);
-    assert.equal(send.mock.callCount(), 3);
-    assert.deepEqual(progress.slice(-4).map(({ step }) => step), ['launching-steam', 'workshop', 'workshop', 'done']);
-    assert.equal(progress.at(-2)?.message, '1/1');
+    assert.equal(send.mock.callCount(), 2);
+    assert.equal(post.mock.callCount(), 1);
+    assert.deepEqual(progress.slice(-5).map(({ step, message }) => [step, message]), [
+      ['launching-steam', undefined], ['workshop', undefined], ['workshop', 'bulk'], ['workshop', 'verify'], ['done', undefined],
+    ]);
   });
 }
 
@@ -1222,6 +1226,7 @@ test('a saved Workshop exception follows the first password sign-in into On PC a
   assert.deepEqual(await ipc('workshop:set-preference', preference), { ok: true, key, keep: true });
   await updateSettings({ unsubscribeWorkshopOnLogin: true });
   // A last-login write failure must not discard the provisional exception.
+  const target = { steamId, login: account.login };
   const rename = fs.rename;
   const failSave = t.mock.method(fs, 'rename', async (from: string, to: string) => {
     if (to === join(app.getPath(), 'steamdock-vault.dat')) throw new Error('test last-login write failure');
@@ -1230,10 +1235,15 @@ test('a saved Workshop exception follows the first password sign-in into On PC a
   t.mock.method(console, 'warn', () => {});
   assert.deepEqual(await ipc('steam:login', account.id), keptSubscriptions);
   assert.equal((await getStoredAccount(account.id))?.steamId, null);
+  assert.equal((await pcRows()).find((row) => row.steamId === steamId)?.keepWorkshopSubscriptions, true);
+  assert.deepEqual(await ipc('pc:login', target), keptSubscriptions);
+  assert.equal((await getStoredAccount(account.id))?.steamId, null);
+  assert.equal(logOn.mock.callCount(), 0);
   failSave.mock.restore();
+  assert.deepEqual(await ipc('pc:login', target), keptSubscriptions);
+  assert.equal((await getStoredAccount(account.id))?.steamId, steamId);
   assert.deepEqual(await ipc('steam:login', account.id), keptSubscriptions);
   assert.equal((await getStoredAccount(account.id))?.steamId, steamId);
-  const target = { steamId, login: account.login };
   assert.equal((await pcRows()).find((row) => row.steamId === steamId)?.keepWorkshopSubscriptions, true);
   assert.deepEqual(await ipc('pc:login', target, { skipWorkshop: false }), keptSubscriptions);
   assert.equal(logOn.mock.callCount(), 0);

@@ -118,6 +118,17 @@ let loading: Promise<PersistedData> | null = null;
 let pendingWrite = Promise.resolve();
 let lastPinnedAt = 0;
 
+// A protected first sign-in can finish in Steam even when the vault rename fails.
+// Keep only the verified ID pair until the provisional key is saved or removed.
+const pendingWorkshopIds = new Map<AccountPinKey, string>();
+const workshopKeys = (data: PersistedData) => {
+  const keys = new Set(data.workshopExclusions);
+  for (const [provisional, steamId] of pendingWorkshopIds) {
+    if (keys.has(provisional)) keys.add(pcPinKey(steamId));
+  }
+  return keys;
+};
+
 const dataFilePath = () => join(app.getPath('userData'), 'steamdock-vault.dat');
 
 const withVaultWrite = <Args extends unknown[], Result>(
@@ -200,6 +211,9 @@ const saveData = async (
     return false;
   }
   cache = data;
+  for (const key of pendingWorkshopIds.keys()) {
+    if (!data.workshopExclusions?.includes(key)) pendingWorkshopIds.delete(key);
+  }
   return true;
 };
 
@@ -640,7 +654,7 @@ export const toGuardEntryViewFromStandalone = (g: StoredStandaloneGuard, pins?: 
 
 export const listAccounts = async (): Promise<SteamAccountView[]> => {
   const data = await loadData();
-  const exclusions = new Set(data.workshopExclusions);
+  const exclusions = workshopKeys(data);
   return data.accounts.map((account) => toAccountView(account, data.pins, exclusions));
 };
 
@@ -654,8 +668,9 @@ export const listGuardEntries = async (): Promise<GuardEntryView[]> => {
 };
 
 export const getPcPinViews = async () => {
-  const { pins, workshopExclusions } = await loadData();
-  const exclusions = new Set(workshopExclusions);
+  const data = await loadData();
+  const { pins } = data;
+  const exclusions = workshopKeys(data);
   return (steamId: string) => accountPreferences(pcPinKey(steamId), pins, exclusions);
 };
 
@@ -678,9 +693,14 @@ export const setWorkshopPreference = withVaultWrite(async (
   }
 
   const keys = new Set(data.workshopExclusions);
-  if (keys.has(key) !== request.keep) {
+  if (workshopKeys(data).has(key) !== request.keep) {
     if (request.keep) keys.add(key);
-    else keys.delete(key);
+    else {
+      keys.delete(key);
+      for (const [provisional, steamId] of pendingWorkshopIds) {
+        if (pcPinKey(steamId) === key) keys.delete(provisional);
+      }
+    }
     await saveData({ ...data, workshopExclusions: [...keys] });
   }
   return { ok: true, key, keep: request.keep };
@@ -1850,7 +1870,13 @@ export const markLastLogin = withVaultWrite(async (signedIn: StoredSteamAccount,
   const next = data.accounts.map((account) =>
     account.id === current.id ? withVerifiedSteamId({ ...account, lastLoginAt: Date.now() }, steamId) : account,
   );
-  await saveRecordChanges(data, { accounts: next });
+  try {
+    await saveRecordChanges(data, { accounts: next });
+  } catch (error) {
+    const key = resolvePinKey(current);
+    if (key.startsWith('vault:') && data.workshopExclusions?.includes(key)) pendingWorkshopIds.set(key, steamId);
+    throw error;
+  }
 });
 
 const preserveCheckNickname = (result: AccountCheckResult, previous?: AccountCheckResult | null) =>
@@ -1931,8 +1957,16 @@ export const getSettings = async (): Promise<AppSettings> => {
 };
 
 export const getLoginSettings = withVaultWrite(async () => {
-  const data = await loadData();
-  return { ...data.settings, workshopExclusions: new Set(data.workshopExclusions) };
+  let data = await loadData();
+  if (pendingWorkshopIds.size) {
+    const accounts = data.accounts.map((account) => {
+      const steamId = pendingWorkshopIds.get(resolvePinKey(account));
+      return steamId && !accountSteamIdMismatch(account, steamId) ? withVerifiedSteamId(account, steamId) : account;
+    });
+    // Retry on the next sign-in. If the disk is still unavailable, protect both rows in memory.
+    data = await saveRecordChanges(data, { accounts }).catch(() => data);
+  }
+  return { ...data.settings, workshopExclusions: workshopKeys(data) };
 });
 
 export const updateSettings = withVaultWrite(

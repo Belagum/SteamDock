@@ -2050,8 +2050,14 @@ button.ban-badge:active:not(:disabled) {
   font-variant-numeric: tabular-nums;
 }
 
-.workshop-chip:hover {
+.workshop-chip:hover:not(:disabled) {
   background: var(--amber-dim);
+}
+
+.workshop-chip:disabled {
+  opacity: 0.85;
+  background: transparent;
+  transform: none;
 }
 
 .status-count {

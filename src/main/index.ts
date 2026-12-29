@@ -602,7 +602,7 @@ const registerIpc = () => {
           const current = await getLoginSettings();
           return !!mainWindow && current.unsubscribeWorkshopOnLogin && !isExcluded(current) && current.steamPath === settings.steamPath &&
             (!account || await verifyLoginSnapshot(account, target.steamId));
-        }, (done, total) => sendLoginProgress({ accountId, step: 'workshop', message: `${done}/${total}` }));
+        }, (message) => sendLoginProgress({ accountId, step: 'workshop', message }));
       } finally {
         activeWorkshopAbort = null;
       }

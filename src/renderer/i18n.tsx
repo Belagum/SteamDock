@@ -1,4 +1,4 @@
-import type { AppLanguage, LoginStep, WorkshopResult } from '@shared/types';
+import type { AppLanguage, LoginProgressEvent, LoginStep, WorkshopResult } from '@shared/types';
 import { createContext, useContext } from 'react';
 
 interface I18nContextValue {
@@ -78,6 +78,11 @@ export const pluralConfirmations = (count: number, lang: AppLanguage): string =>
   return `${count} ожидают`;
 };
 
+export const getWorkshopLoginLabel = (keep: boolean | undefined, lang: AppLanguage): string => {
+  if (keep) return lang === 'ru' ? 'Войти без отписки' : 'Sign in, keep subscriptions';
+  return lang === 'ru' ? 'Войти и отписаться от всего' : 'Sign in and unsubscribe from all';
+};
+
 export const getLoginStepLabel = (
   step: LoginStep,
   lang: AppLanguage,
@@ -102,15 +107,19 @@ export const getLoginStepLabel = (
     case 'launching-steam':
       return ru ? 'Запуск Steam…' : 'Starting Steam…';
     case 'workshop':
-      if (progress) return ru ? `Отписка ${progress}` : `Workshop ${progress}`;
-      return ru ? 'Мастерская…' : 'Workshop…';
+      if (progress === 'bulk') return ru ? 'Отписка от всего…' : 'Unsubscribing…';
+      if (progress === 'verify') return ru ? 'Проверка…' : 'Verifying…';
+      return ru ? 'Поиск подписок…' : 'Loading items…';
     case 'done':
       return ru ? 'Готово' : 'Done';
   }
 };
 
-export const getCancelLoginLabel = (step: LoginStep | undefined, lang: AppLanguage): string => {
-  if (step === 'workshop') return lang === 'ru' ? 'Остановить отписку' : 'Stop unsubscribing';
+export const getCancelLoginLabel = (progress: LoginProgressEvent | null, lang: AppLanguage): string | null => {
+  if (progress?.step === 'workshop') {
+    if (progress.message === 'bulk' || progress.message === 'verify') return null;
+    return lang === 'ru' ? 'Остановить отписку' : 'Stop unsubscribing';
+  }
   return lang === 'ru' ? 'Отменить вход' : 'Cancel sign-in';
 };
 

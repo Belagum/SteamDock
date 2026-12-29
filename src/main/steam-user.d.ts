@@ -74,6 +74,7 @@ declare module 'steam-user/protobufs/generated/_load.js' {
   interface UserFiles {
     total?: number;
     startindex?: number;
+    apps?: Array<{ appid?: number }>;
     publishedfiledetails?: Array<{ publishedfileid?: string; consumer_appid?: number; result?: number }>;
   }
 
@@ -94,17 +95,11 @@ declare module 'steam-user/protobufs/generated/_load.js' {
       numperpage: number;
       sortmethod?: string;
       cache_max_age_seconds: number;
+      return_apps?: boolean;
       return_vote_data: boolean;
       return_kv_tags: boolean;
     }>;
     CPublishedFile_GetUserFiles_Response: Message<UserFiles>;
-    CPublishedFile_Unsubscribe_Request: Message<{
-      publishedfileid: string;
-      appid?: number;
-      list_type: number;
-      notify_client: boolean;
-    }>;
-    CPublishedFile_Unsubscribe_Response: Message<Record<string, never>>;
   };
   export default schema;
 }

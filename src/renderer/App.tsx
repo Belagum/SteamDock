@@ -66,8 +66,8 @@ import { SteamPathPopover } from './components/SteamPathPopover';
 import { TitleBar } from './components/TitleBar';
 import { Tooltip } from './components/Tooltip';
 import {
-  getCancelLoginLabel, guardCodeCopiedMessage, I18nProvider, pluralAccounts, pluralConfirmations, pluralGuards,
-  steamInvisibleDescription, workshopResultMessage,
+  getCancelLoginLabel, getLoginStepLabel, getWorkshopLoginLabel, guardCodeCopiedMessage, I18nProvider,
+  pluralAccounts, pluralConfirmations, pluralGuards, steamInvisibleDescription, workshopResultMessage,
 } from './i18n';
 import { beginLatestRequest } from './latest-request';
 
@@ -172,8 +172,15 @@ export const App = () => {
   const [loginProgress, setLoginProgress] = useState<LoginProgressEvent | null>(null);
   const loggingInId = loginProgress?.accountId ?? null;
   const unsubscribing = loginProgress?.step === 'workshop';
+  const cancelLabel = getCancelLoginLabel(loginProgress, lang);
+  const workshopStatus = unsubscribing
+    ? getLoginStepLabel('workshop', lang, 'vault', loginProgress.message)
+    : l('Автоотписка', 'Auto-unsubscribe');
   const workshopAction = unsubscribing
-    ? getCancelLoginLabel('workshop', lang)
+    ? cancelLabel ?? l(
+        'Запрос отправлен в Steam. Отменить отписку уже нельзя.',
+        'The request has been sent to Steam and can no longer be canceled.',
+      )
     : l('Автоотписка от Мастерской включена. Открыть настройки', 'Workshop auto-unsubscribe is on. Open Settings');
   const [checkingIds, setCheckingIds] = useState<ReadonlySet<string>>(() => new Set());
   const [bulkCheck, setBulkCheck] = useState<{
@@ -821,6 +828,7 @@ export const App = () => {
       loginPending.current = true;
       try {
         if (pendingSettingsSaves.current.size > 0 && !(await waitForSettingsSaves())) return;
+        setToast(null);
         setLoginProgress({ accountId: account.id, step: account.authKind === 'token' ? 'killing-steam' : 'acquiring-token' });
         const res = skipWorkshop
           ? await window.steamDock.steam.login(account.id, { skipWorkshop: true })
@@ -849,6 +857,7 @@ export const App = () => {
         if (pendingSettingsSaves.current.size > 0 && !(await waitForSettingsSaves())) return;
         // The clicked row belongs to the revision captured by this render.
         if (pcAccountsPathRevision !== steamPathRevision.current || pendingSteamPathSaves.current > 0) return;
+        setToast(null);
         setLoginProgress({ accountId: account.steamId, step: 'killing-steam' });
         const res = skipWorkshop
           ? await window.steamDock.pc.login(account.steamId, account.login, { skipWorkshop: true })
@@ -984,6 +993,7 @@ export const App = () => {
   ]);
 
   const handleCancelLogin = () => {
+    if (!cancelLabel) return;
     void window.steamDock.steam.cancelLogin();
   };
 
@@ -1441,6 +1451,7 @@ export const App = () => {
               onReloadVault={async () => { await refreshAll(); }}
               onLaunchAccount={handleLoginVault}
               onLaunchPcAccount={handleLoginPc}
+              workshopEnabled={settings.unsubscribeWorkshopOnLogin}
               launchBusy={loggingInId !== null}
               onToast={showToast}
               onCopyCs2Code={handleCopyCs2Code}
@@ -1957,14 +1968,12 @@ export const App = () => {
               <button
                 type="button"
                 className="status-chip workshop-chip"
-                disabled={modalOpen}
+                disabled={modalOpen || !cancelLabel}
                 aria-label={workshopAction}
                 onClick={unsubscribing ? handleCancelLogin : () => setSettingsOpen(true)}
               >
-                {unsubscribing ? <X size={13} /> : <ListMinus size={13} />}
-                <span>{unsubscribing
-                  ? loginProgress.message ?? l('Отписка…', 'Unsubscribing…')
-                  : l('Автоотписка', 'Auto-unsubscribe')}</span>
+                {unsubscribing && cancelLabel ? <X size={13} /> : <ListMinus size={13} />}
+                <span aria-live="polite">{workshopStatus}</span>
               </button>
             </Tooltip>
           )}
@@ -2263,17 +2272,19 @@ export const App = () => {
             if (contextMenu.kind === 'vault') void handleLoginVault(contextMenu.account, skipWorkshop);
             else void handleLoginPc(contextMenu.account, skipWorkshop);
           };
-          const safeLoginLabel = l('Войти без отписки', 'Sign in, keep subscriptions');
           const loginItems: ContextMenuEntry[] = isLogging ? [{
             kind: 'item',
             id: 'cancel-login',
-            label: getCancelLoginLabel(loginProgress?.step, lang),
-            icon: <X size={14} />,
+            label: cancelLabel ?? workshopStatus,
+            icon: cancelLabel ? <X size={14} /> : <ListMinus size={14} />,
+            disabled: !cancelLabel,
             onClick: handleCancelLogin,
           }] : [{
             kind: 'item',
             id: 'login',
-            label: keep ? safeLoginLabel : l('Войти в Steam', 'Sign in to Steam'),
+            label: settings.unsubscribeWorkshopOnLogin
+              ? getWorkshopLoginLabel(keep, lang)
+              : l('Войти в Steam', 'Sign in to Steam'),
             icon: <LogIn size={14} />,
             accent: true,
             disabled: anyBusy,
@@ -2284,7 +2295,7 @@ export const App = () => {
             if (!keep) loginItems.push({
               kind: 'item',
               id: 'skip-workshop',
-              label: safeLoginLabel,
+              label: getWorkshopLoginLabel(true, lang),
               icon: <Shield size={14} />,
               hint: 'Shift+Enter',
               disabled: anyBusy,

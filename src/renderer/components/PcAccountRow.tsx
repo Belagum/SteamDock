@@ -11,7 +11,7 @@ import {
   X,
 } from 'lucide-react';
 import { useMemo } from 'react';
-import { getCancelLoginLabel, getLoginStepLabel, useI18n } from '../i18n';
+import { getCancelLoginLabel, getLoginStepLabel, getWorkshopLoginLabel, useI18n } from '../i18n';
 import { avatarStyleFor, initialsFor } from './accountAvatar';
 import { AccountPinBadge } from './AccountPinBadge';
 import { AccountWorkshopBadge } from './AccountWorkshopBadge';
@@ -88,7 +88,8 @@ export const PcAccountRow = ({
   const lastUsed = useMemo(() => formatLastUsed(account.lastUsedAt, lang), [account.lastUsedAt, lang]);
 
   const isLoggingIn = loginProgress !== null;
-  const cancelLabel = getCancelLoginLabel(loginProgress?.step, lang);
+  const cancelLabel = getCancelLoginLabel(loginProgress, lang);
+  const loginLabel = workshopEnabled ? getWorkshopLoginLabel(account.keepWorkshopSubscriptions, lang) : undefined;
   const title = account.personaName || account.login;
   const subParts: { key: string; node: React.ReactNode }[] = [];
 
@@ -308,22 +309,26 @@ export const PcAccountRow = ({
                 {getLoginStepLabel(loginProgress.step, lang, 'pc', loginProgress.message)}
               </span>
             </button>
-            <Tooltip title={cancelLabel} placement="top" align="right">
-              <button
-                type="button"
-                className="icon-btn"
-                disabled={loginProgress.step === 'launching-steam' || loginProgress.step === 'done'}
-                onClick={onCancelLogin}
-                aria-label={cancelLabel}
-              >
-                <X size={14} />
-              </button>
-            </Tooltip>
+            {cancelLabel && (
+              <Tooltip title={cancelLabel} placement="top" align="right">
+                <button
+                  type="button"
+                  className="icon-btn"
+                  disabled={loginProgress.step === 'launching-steam' || loginProgress.step === 'done'}
+                  onClick={onCancelLogin}
+                  aria-label={cancelLabel}
+                >
+                  <X size={14} />
+                </button>
+              </Tooltip>
+            )}
           </div>
         ) : (
           <button
             type="button"
             className="login-btn"
+            title={loginLabel}
+            aria-label={loginLabel}
             disabled={anyBusy}
             onClick={(event) => onLogin(account, event.shiftKey)}
           >

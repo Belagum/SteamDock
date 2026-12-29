@@ -24,7 +24,7 @@ import {
 } from 'lucide-react';
 import { type RefObject, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { useI18n } from '../../i18n';
+import { getWorkshopLoginLabel, useI18n } from '../../i18n';
 import { Cs2FriendCodeButton } from '../Cs2FriendCodeButton';
 import type { MafileSelection } from '../mafileInput';
 import { GuardConfirmationDetailsModal } from './GuardConfirmationDetailsModal';
@@ -70,6 +70,7 @@ interface GuardViewProps {
   onReloadVault: () => Promise<void>;
   onLaunchAccount: (account: SteamAccountView, skipWorkshop: boolean) => void;
   onLaunchPcAccount: (account: PcSteamAccountView, skipWorkshop: boolean) => void;
+  workshopEnabled: boolean;
   launchBusy: boolean;
   onToast: (kind: 'ok' | 'err', text: string) => void;
   onCopyCs2Code: (code: string) => Promise<boolean>;
@@ -100,6 +101,7 @@ export const GuardView = ({
   onReloadVault,
   onLaunchAccount,
   onLaunchPcAccount,
+  workshopEnabled,
   launchBusy,
   onToast,
   onCopyCs2Code,
@@ -109,7 +111,9 @@ export const GuardView = ({
   appModalOpen,
   onModalStateChange,
 }: GuardViewProps) => {
-  const { l } = useI18n();
+  const { l, lang } = useI18n();
+  const loginLabel = (account?: SteamAccountView | PcSteamAccountView) =>
+    workshopEnabled && account ? getWorkshopLoginLabel(account.keepWorkshopSubscriptions, lang) : undefined;
   const [selection, setSelection] = useState<GuardSelection>(() =>
     entries.length > 0
       ? { kind: 'entry', id: entries[0]!.id }
@@ -814,6 +818,7 @@ export const GuardView = ({
                   <>
                     <GuardHeroCard
                       entry={selectedEntry}
+                      launchLabel={loginLabel(linkedAcc ?? linkedPcAcc)}
                       code={clock.codes[selectedEntry.id] ?? null}
                       timeOffsetSec={clock.timeOffsetSec}
                       timeSyncedAt={clock.timeSyncedAt}
@@ -1070,6 +1075,8 @@ export const GuardView = ({
                       <button
                         type="button"
                         className="btn btn-secondary guard-btn-sm"
+                        aria-label={loginLabel(selectedUnlinked.vaultAccount)}
+                        title={loginLabel(selectedUnlinked.vaultAccount)}
                         disabled={launchBusy}
                         onClick={(event) => onLaunchAccount(selectedUnlinked.vaultAccount!, event.shiftKey)}
                       >
@@ -1080,6 +1087,8 @@ export const GuardView = ({
                       <button
                         type="button"
                         className="btn btn-secondary guard-btn-sm"
+                        aria-label={loginLabel(selectedUnlinked.pcAccount)}
+                        title={loginLabel(selectedUnlinked.pcAccount)}
                         disabled={launchBusy}
                         onClick={(event) => onLaunchPcAccount(selectedUnlinked.pcAccount!, event.shiftKey)}
                       >
