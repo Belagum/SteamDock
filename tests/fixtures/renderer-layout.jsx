@@ -192,7 +192,7 @@ const testInvisibleSettings = async () => {
   let invisible = false;
   let vaultRequests = 0;
   let settingsRequests = 0;
-  const snapshot = () => ({ language: 'en', steamPaths: [], steamInvisible: invisible });
+  const snapshot = () => ({ language: 'en', steamPaths: [], steamInvisible: invisible, unsubscribeWorkshopOnLogin: false });
   window.steamDock = {
     accounts: { list: async () => { vaultRequests++; return [account]; } },
     pc: {
@@ -278,6 +278,232 @@ const testInvisibleSettings = async () => {
   press('Enter', document.body);
   check(launches[2] === steamId, 'The failed save blocked a later explicit On PC login');
   render(null);
+};
+
+const testWorkshopSettings = async (language) => {
+  const ru = language === 'ru';
+  const subscribe = () => noop;
+  const save = deferred();
+  const vault = deferred();
+  const pc = deferred();
+  const launches = [];
+  const patches = [];
+  const results = [
+    { status: 'incomplete', removed: 7, remaining: 3 },
+    { status: 'no-session', removed: 0 },
+    { status: 'rate-limited', removed: 2 },
+    { status: 'done', removed: 0 },
+  ];
+  let onProgress;
+  let settings = { language, steamPaths: [], steamInvisible: true, unsubscribeWorkshopOnLogin: false };
+  const login = async (id) => {
+    launches.push(id);
+    onProgress({ accountId: id, step: 'workshop' });
+    if (id === account.id) return vault.promise;
+    if (launches.length === 2) return pc.promise;
+    return { ok: true, workshop: results.shift() };
+  };
+  window.steamDock = {
+    accounts: { list: async () => [account] },
+    pc: { list: async () => [pcAccount], login },
+    guard: { list: async () => [], onTimeSynced: subscribe, onRefreshProgress: subscribe },
+    settings: {
+      get: async () => settings,
+      update: async (patch) => {
+        patches.push(patch);
+        await save.promise;
+        settings = { ...settings, ...patch };
+        return settings;
+      },
+    },
+    steam: {
+      login, status: async () => ({ found: true, detectedPaths: [] }),
+      cancelLogin: () => pc.resolve({ ok: true, workshop: { status: 'canceled', removed: 5 } }),
+      onLoginProgress: (listener) => { onProgress = listener; return noop; },
+      onGuardPrompt: subscribe, onGuardPromptDismiss: subscribe, onCheckProgress: subscribe,
+    },
+    updates: { onState: subscribe, get: async () => undefined },
+    window: { onMaximizedChanged: subscribe, isMaximized: async () => false },
+  };
+  render(<App />);
+  const button = () => find('.account-row .login-btn:not(.busy)');
+  await waitFor(button, 'Workshop test account did not load');
+  check(!find('.workshop-chip'), 'Workshop warning is showing while disabled');
+  click(find('.settings-gear-btn'));
+  const toggle = find('.modal [role="switch"][aria-describedby="workshop-description"]');
+  const warning = find('#workshop-description');
+  check(toggle?.getAttribute('aria-checked') === 'false' &&
+    toggle.getAttribute('aria-label').includes(ru ? 'Мастерской' : 'Workshop'), 'Workshop must be opt-in');
+  check(warning.textContent.includes(ru ? 'во всех играх' : 'across all games') &&
+    warning.textContent.includes(ru ? 'нельзя' : 'can’t be undone') &&
+    warning.scrollWidth <= warning.clientWidth + 1 && warning.scrollHeight <= warning.clientHeight + 1,
+    `${language} Workshop warning is missing or clipped`);
+  flushSync(() => { toggle.click(); toggle.click(); });
+  check(toggle.disabled && patches.length === 1 && patches[0].unsubscribeWorkshopOnLogin === true &&
+    Object.keys(patches[0]).length === 1, 'Workshop toggle duplicated the save or changed unrelated settings');
+  click(find('.modal-footer button'));
+  await waitFor(() => !find('.modal'), 'Workshop settings failed to close');
+  click(button());
+  check(!launches.length, 'Login ignored a pending Workshop save');
+  save.resolve();
+  await waitFor(() => find('.login-btn.busy')?.textContent.includes(ru ? 'Мастерская' : 'Workshop'),
+    'Workshop progress did not start after saving');
+  flushSync(() => onProgress({ accountId: account.id, step: 'workshop', message: '9999/10000' }));
+  const stop = ru ? 'Остановить отписку' : 'Stop unsubscribing';
+  check(find('.workshop-chip')?.getAttribute('aria-label') === stop && find('.workshop-chip').textContent.includes('9999/10000'),
+    'Workshop progress should remain accessible across tabs');
+  const stopButton = () => find(`.account-row button[aria-label="${stop}"]`);
+  check(launches[0] === account.id && find('.login-btn.busy')?.textContent.includes('9999/10000') &&
+    stopButton() && !stopButton().disabled, 'Vault Workshop progress or cancellation is unavailable');
+  check(find('.login-btn.busy').scrollWidth <= find('.login-btn.busy').clientWidth + 1 &&
+    stopButton().getBoundingClientRect().right <= innerWidth, 'Workshop progress or cancel button is clipped');
+  vault.resolve({ ok: true, workshop: { status: 'done', removed: 10000 } });
+  await waitFor(() => button() && find('.toast.ok')?.textContent.includes(ru ? 'сняты все подписки (10000)' : '10000 Workshop items'),
+    'Workshop success was not reported');
+  check(find('.toast.ok').textContent.includes(account.login), 'Workshop result hid the account launch');
+  check(find('.workshop-chip')?.textContent.includes(ru ? 'Автоотписка' : 'Auto-unsubscribe'),
+    'The global setting must stay visible between logins');
+
+  switchTab(1);
+  await waitFor(button, 'Workshop On PC account did not load');
+  click(button());
+  await waitFor(stopButton, 'On PC Workshop stop button is missing');
+  flushSync(() => rightClick(find('.account-row')));
+  check(action(stop), 'Context menu would incorrectly offer to cancel the completed login');
+  click(action(stop));
+  await waitFor(() => button() && find('.toast.err')?.textContent.includes(ru ? 'остановлена' : 'Stopped unsubscribing'),
+    'Workshop cancellation was not reported');
+  check(launches[1] === steamId && find('.toast.err').textContent.includes(pcAccount.login) &&
+    find('.toast.err').textContent.includes('5'), 'Canceling Workshop hid the account switch or removal count');
+  for (const [kind, message] of [
+    ['err', ru ? 'снято 7, осталось 3' : '7 removed, 3 remaining'],
+    ['err', ru ? 'Нет сессии Steam' : 'no Steam session'],
+    ['err', ru ? 'ограничил запросы' : 'rate limit'],
+    ['ok', ru ? 'Нет подписок в Мастерской' : 'No Workshop subscriptions'],
+  ]) {
+    click(button());
+    await waitFor(() => button() && find(`.toast.${kind}`)?.textContent.includes(message),
+      `Missing ${language} Workshop result: ${message}`);
+  }
+  await testWorkshopExceptions(ru, button);
+  click(find('.workshop-chip'));
+  const disable = find('.modal [aria-describedby="workshop-description"]');
+  check(disable?.getAttribute('aria-checked') === 'true', 'Workshop shortcut did not reopen the saved setting');
+  click(disable);
+  await waitFor(() => !find('.workshop-chip'), 'Workshop warning persisted after disabling the feature');
+  render(null);
+};
+
+// Continue with auto-unsubscribe enabled on the On PC tab.
+const testWorkshopExceptions = async (ru, button) => {
+  const dock = window.steamDock;
+  const once = ru ? 'Войти без отписки' : 'Sign in, keep subscriptions';
+  const always = ru ? 'Всегда без отписки' : 'Always keep subscriptions';
+  const undo = ru ? 'Убрать из исключений' : 'Remove Workshop exception';
+  const openMenu = () => flushSync(() => rightClick(find('.account-row')));
+  const shiftClick = (node) => flushSync(() =>
+    node.dispatchEvent(new MouseEvent('click', { bubbles: true, shiftKey: true })));
+  const badge = () => find('.acc-workshop-badge');
+  const save = deferred();
+  const failed = deferred();
+  let keep = false;
+  const requests = [];
+  const launches = [];
+  dock.workshop = {
+    setPreference: async (request) => {
+      requests.push(request);
+      if (requests.length === 1) await save.promise;
+      if (requests.length === 2) return failed.promise;
+      keep = request.keep;
+      return { ok: true, key: request.expectedKey, keep };
+    },
+  };
+  dock.accounts.list = async () => [
+    { ...account, keepWorkshopSubscriptions: keep },
+    { ...account, id: 'other', steamId: null, pinKey: 'vault:other' },
+  ];
+  dock.pc.list = async () => [{ ...pcAccount, keepWorkshopSubscriptions: keep }];
+  dock.pc.login = dock.steam.login = async (...args) => {
+    launches.push(args);
+    const status = keep || args.at(-1)?.skipWorkshop ? 'skipped' : 'done';
+    return { ok: true, workshop: { status, removed: 0 } };
+  };
+  const expectLogin = async (run, args) => {
+    const count = launches.length;
+    run();
+    await waitFor(() => launches.length > count && !find('.login-btn.busy'), 'Workshop login did not finish');
+    check(launches.length === count + 1 && JSON.stringify(launches.at(-1)) === JSON.stringify(args),
+      `Unexpected login arguments ${JSON.stringify(launches.at(-1))}`);
+  };
+  const skip = { skipWorkshop: true };
+  document.activeElement?.blur();
+  await expectLogin(() => press('Enter', document.body, true), [steamId, pcAccount.login, skip]);
+  check(find('.toast.ok')?.textContent.includes(ru ? 'Подписки в Мастерской сохранены' : 'Workshop subscriptions kept'),
+    'Shift+Enter should confirm Workshop subscriptions were kept');
+  document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, repeat: true }));
+  check(launches.length === 1, 'Releasing Shift while still holding Enter triggered ordinary cleanup');
+  await expectLogin(() => click(button()), [steamId, pcAccount.login]);
+  switchTab(0);
+  await expectLogin(() => shiftClick(button()), [account.id, skip]);
+  openMenu();
+  const label = action(once)?.querySelector('.context-menu-label');
+  check(label && label.scrollWidth <= label.clientWidth + 1 &&
+    action(once).querySelector('.context-menu-hint')?.textContent === 'Shift+Enter', 'Missing or clipped one-time sign-in');
+  await expectLogin(() => click(action(once)), [account.id, skip]);
+  check(!badge() && !requests.length, 'One-time login changed a saved preference');
+
+  openMenu();
+  click(action(always));
+  check(!badge() && requests[0]?.source === 'vault' && requests[0].id === account.id &&
+    requests[0].expectedLogin === account.login && requests[0].expectedKey === account.pinKey && requests[0].keep,
+    'Saving a Workshop exception changed the wrong account or committed early');
+  await expectLogin(() => {
+    click(button());
+    check(launches.length === 4, 'Sign-in did not wait for a pending exception');
+    save.resolve();
+  }, [account.id]);
+  check(document.querySelectorAll('.acc-workshop-badge').length === 1 &&
+    badge().getAttribute('aria-label').includes(ru ? 'Мастерской' : 'Workshop'),
+    'Workshop exception badge missing or inherited by a same-login row with a different key');
+
+  const stale = deferred();
+  const listPc = dock.pc.list;
+  dock.pc.list = () => { dock.pc.list = listPc; return stale.promise; };
+  switchTab(1);
+  check(badge(), 'Saved exception was not shared with the On PC row');
+  openMenu();
+  check(action(once)?.querySelector('.context-menu-hint')?.textContent === 'Enter', 'Protected login was not the default');
+  click(action(undo));
+  click(button());
+  failed.resolve({ ok: false, error: 'Workshop save failed' });
+  await waitFor(() => find('.toast.err')?.textContent === 'Workshop save failed', 'Failed exception save was hidden');
+  check(badge() && launches.length === 5, 'Failed exception save changed the row or started a queued login');
+  openMenu();
+  click(action(undo));
+  await waitFor(() => !badge(), 'Removing the Workshop exception did not update On PC');
+  check(requests[2]?.source === 'pc' && requests[2].id === steamId && requests[2].expectedLogin === pcAccount.login &&
+    requests[2].expectedKey === pcAccount.pinKey && requests[2].keep === false, 'Incorrect On PC exception request');
+  stale.resolve([{ ...pcAccount, keepWorkshopSubscriptions: true }]);
+  await delay(16);
+  check(!badge(), 'An old On PC scan restored a removed exception');
+  switchTab(0);
+  check(!badge(), 'Removing an exception on PC did not update Vault');
+
+  // A Guard entry with a known SteamID must not pick the first PC row with the same login.
+  const otherId = '76561197960287930';
+  dock.pc.list = async () => [{ ...pcAccount, steamId: otherId, pinKey: `steam:${otherId}` }, pcAccount];
+  dock.guard.list = async () => [{
+    id: 'guard', source: 'standalone', accountId: null, steamId, onPc: true, pcSteamId: steamId,
+    login: account.login, pcLogin: account.login, label: 'Workshop guard', note: '', capabilities: {},
+    pinKey: account.pinKey, pinnedAt: null,
+  }];
+  dock.guard.codesSnapshot = async () => ({ codes: {}, timeOffsetSec: 0, epochSlot: Math.floor(Date.now() / 30_000) });
+  await expectLogin(() => click(button()), [account.id]);
+  switchTab(2);
+  const guardLaunch = () => find('.guard-hero-actions .guard-btn-sm');
+  await waitFor(guardLaunch, 'Guard launch shortcut missing');
+  await expectLogin(() => shiftClick(guardLaunch()), [steamId, account.login, skip]);
+  await waitFor(() => !guardLaunch()?.disabled, 'Guard launch did not finish');
 };
 
 const testPcLoginAfterPathChange = async (operation) => {
@@ -1197,7 +1423,7 @@ const run = async () => {
       <div style={{ width: 676, marginLeft: 104 }}>
         <AccountRow account={account} index={0} isActiveSteamUser isSelected
           isDeleting={false} isChecking={false} guardCode="WWWWW" guardTimeOffsetSec={0}
-          onCopyGuardCode={async () => true} pendingConfirmations={0} loginStep={null}
+          onCopyGuardCode={async () => true} pendingConfirmations={0} loginProgress={null}
           anyBusy={false} onSelect={noop} onLogin={noop} onCancelLogin={noop}
           onCheck={noop} onOpenGuard={noop} onEdit={noop} onDelete={noop} onCopyLogin={noop}
           onContextMenu={noop}
@@ -1212,7 +1438,7 @@ const run = async () => {
     <I18nProvider lang="ru">
       <div style={{ width: 676, marginLeft: 104 }}>
         <PcAccountRow account={pcAccount} index={0} isActiveSteamUser isSelected
-          isDeleting={false} isChecking={false} loginStep={null} anyBusy={false}
+          isDeleting={false} isChecking={false} loginProgress={null} anyBusy={false}
           onSelect={noop} onLogin={noop} onCancelLogin={noop} onCheck={noop}
           onLinkToken={noop} onDelete={noop} onCopyLogin={noop} onContextMenu={noop}
         />
@@ -1272,6 +1498,7 @@ const run = async () => {
     scrollMenu.dispatchEvent(new WheelEvent('wheel', { bubbles: true, deltaY: 45 }));
     check(!find('.context-menu.closing'), 'Scrolling within the menu closed it');
     await testAppPins(lang);
+    await testWorkshopSettings(lang);
   }
   await testAppRaces();
   await testInvisibleSettings();

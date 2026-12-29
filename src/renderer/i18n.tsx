@@ -1,4 +1,4 @@
-import type { AppLanguage, LoginStep } from '@shared/types';
+import type { AppLanguage, LoginStep, WorkshopResult } from '@shared/types';
 import { createContext, useContext } from 'react';
 
 interface I18nContextValue {
@@ -82,6 +82,7 @@ export const getLoginStepLabel = (
   step: LoginStep,
   lang: AppLanguage,
   variant: 'vault' | 'pc' = 'vault',
+  progress?: string,
 ): string => {
   const ru = lang === 'ru';
   switch (step) {
@@ -100,7 +101,42 @@ export const getLoginStepLabel = (
       return ru ? 'Шифрование…' : 'Encrypting…';
     case 'launching-steam':
       return ru ? 'Запуск Steam…' : 'Starting Steam…';
+    case 'workshop':
+      if (progress) return ru ? `Отписка ${progress}` : `Workshop ${progress}`;
+      return ru ? 'Мастерская…' : 'Workshop…';
     case 'done':
       return ru ? 'Готово' : 'Done';
+  }
+};
+
+export const getCancelLoginLabel = (step: LoginStep | undefined, lang: AppLanguage): string => {
+  if (step === 'workshop') return lang === 'ru' ? 'Остановить отписку' : 'Stop unsubscribing';
+  return lang === 'ru' ? 'Отменить вход' : 'Cancel sign-in';
+};
+
+export const workshopResultMessage = ({ status, removed, remaining }: WorkshopResult, lang: AppLanguage): string => {
+  const ru = lang === 'ru';
+  const count = removed ? (ru ? ` (снято ${removed})` : ` (${removed} removed)`) : '';
+  switch (status) {
+    case 'skipped':
+      return ru ? 'Подписки в Мастерской сохранены' : 'Workshop subscriptions kept';
+    case 'done':
+      if (!removed) return ru ? 'Нет подписок в Мастерской' : 'No Workshop subscriptions';
+      return ru
+        ? `В Мастерской сняты все подписки (${removed})`
+        : `Unsubscribed from ${removed} Workshop ${removed === 1 ? 'item' : 'items'}`;
+    case 'incomplete':
+      if (remaining !== undefined) {
+        return ru
+          ? `Мастерская — снято ${removed}, осталось ${remaining}`
+          : `Workshop — ${removed} removed, ${remaining} remaining`;
+      }
+      return (ru ? 'Не удалось завершить отписку в Мастерской' : 'Couldn’t remove all Workshop subscriptions') + count;
+    case 'canceled':
+      return (ru ? 'Отписка в Мастерской остановлена' : 'Stopped unsubscribing from Workshop items') + count;
+    case 'no-session':
+      return (ru ? 'Нет сессии Steam для отписки в Мастерской' : 'Workshop unavailable — no Steam session') + count;
+    case 'rate-limited':
+      return (ru ? 'Steam ограничил запросы к Мастерской' : 'Workshop rate limit reached') + count;
   }
 };

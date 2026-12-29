@@ -1,4 +1,4 @@
-import type { AppLanguage, LoginStep, PcSteamAccountView } from '@shared/types';
+import type { AppLanguage, LoginProgressEvent, PcSteamAccountView } from '@shared/types';
 import {
   Check,
   Copy,
@@ -11,9 +11,10 @@ import {
   X,
 } from 'lucide-react';
 import { useMemo } from 'react';
-import { getLoginStepLabel, useI18n } from '../i18n';
+import { getCancelLoginLabel, getLoginStepLabel, useI18n } from '../i18n';
 import { avatarStyleFor, initialsFor } from './accountAvatar';
 import { AccountPinBadge } from './AccountPinBadge';
+import { AccountWorkshopBadge } from './AccountWorkshopBadge';
 import { BanBadge } from './BanBadge';
 import { Tooltip } from './Tooltip';
 
@@ -43,10 +44,11 @@ interface PcAccountRowProps {
   isDeleting: boolean;
   isChecking: boolean;
   showCancelCheck?: boolean;
-  loginStep: LoginStep | null;
+  loginProgress: LoginProgressEvent | null;
   anyBusy: boolean;
   onSelect: () => void;
-  onLogin: (account: PcSteamAccountView) => void;
+  workshopEnabled: boolean;
+  onLogin: (account: PcSteamAccountView, skipWorkshop: boolean) => void;
   onCancelLogin: () => void;
   onCheck: (account: PcSteamAccountView) => void;
   onCancelCheck?: () => void;
@@ -64,9 +66,10 @@ export const PcAccountRow = ({
   isDeleting,
   isChecking,
   showCancelCheck,
-  loginStep,
+  loginProgress,
   anyBusy,
   onSelect,
+  workshopEnabled,
   onLogin,
   onCancelLogin,
   onCheck,
@@ -84,7 +87,8 @@ export const PcAccountRow = ({
   );
   const lastUsed = useMemo(() => formatLastUsed(account.lastUsedAt, lang), [account.lastUsedAt, lang]);
 
-  const isLoggingIn = loginStep !== null;
+  const isLoggingIn = loginProgress !== null;
+  const cancelLabel = getCancelLoginLabel(loginProgress?.step, lang);
   const title = account.personaName || account.login;
   const subParts: { key: string; node: React.ReactNode }[] = [];
 
@@ -129,6 +133,7 @@ export const PcAccountRow = ({
           <div className="acc-title-line">
             <span className="acc-label">{title}</span>
             {account.pinnedAt !== null && <AccountPinBadge className="acc-pin-badge" />}
+            {workshopEnabled && account.keepWorkshopSubscriptions && <AccountWorkshopBadge />}
             {isActiveSteamUser && <span className="acc-active-pill">{l('Активен', 'Active')}</span>}
           </div>
           <div className="acc-sub">
@@ -299,17 +304,17 @@ export const PcAccountRow = ({
           <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
             <button type="button" className="login-btn busy" disabled>
               <Loader2 size={13.5} className="spin" />
-              <span key={loginStep} className="step-label-anim">
-                {getLoginStepLabel(loginStep, lang, 'pc')}
+              <span key={loginProgress.step} className="step-label-anim">
+                {getLoginStepLabel(loginProgress.step, lang, 'pc', loginProgress.message)}
               </span>
             </button>
-            <Tooltip title={l('Отменить', 'Cancel')} placement="top" align="right">
+            <Tooltip title={cancelLabel} placement="top" align="right">
               <button
                 type="button"
                 className="icon-btn"
-                disabled={loginStep === 'launching-steam' || loginStep === 'done'}
+                disabled={loginProgress.step === 'launching-steam' || loginProgress.step === 'done'}
                 onClick={onCancelLogin}
-                aria-label={l('Отменить', 'Cancel')}
+                aria-label={cancelLabel}
               >
                 <X size={14} />
               </button>
@@ -320,7 +325,7 @@ export const PcAccountRow = ({
             type="button"
             className="login-btn"
             disabled={anyBusy}
-            onClick={() => onLogin(account)}
+            onClick={(event) => onLogin(account, event.shiftKey)}
           >
             <LogIn size={13.5} className="login-arrow" />
             <span>{l('Войти', 'Sign in')}</span>

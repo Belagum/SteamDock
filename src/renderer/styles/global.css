@@ -1162,6 +1162,7 @@ button.ban-badge:active:not(:disabled) {
 }
 
 .acc-pin-badge,
+.acc-workshop-badge,
 .guard-pin-badge {
   display: inline-flex;
   align-items: center;
@@ -1176,6 +1177,11 @@ button.ban-badge:active:not(:disabled) {
 
 .account-row.is-pinned .acc-pin-badge {
   color: var(--text-primary);
+}
+
+.acc-workshop-badge {
+  color: var(--ok);
+  background: var(--ok-dim);
 }
 
 .acc-active-pill {
@@ -2038,6 +2044,16 @@ button.ban-badge:active:not(:disabled) {
   transform: scale(1.08);
 }
 
+.status-chip.workshop-chip {
+  color: var(--amber);
+  border-color: var(--amber-border);
+  font-variant-numeric: tabular-nums;
+}
+
+.workshop-chip:hover {
+  background: var(--amber-dim);
+}
+
 .status-count {
   padding: 0 6px;
   font-size: 11.5px;
@@ -2404,6 +2420,11 @@ button.ban-badge:active:not(:disabled) {
 .setting-desc.mono {
   font-family: var(--font-mono);
   font-size: 11px;
+}
+
+.setting-desc.workshop-desc {
+  white-space: normal;
+  color: var(--text-secondary);
 }
 
 /* Tactile switch (stretches slightly on press) */

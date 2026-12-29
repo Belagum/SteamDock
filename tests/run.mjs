@@ -36,6 +36,7 @@ try {
           const source = importer.replaceAll('\\', '/');
           if (source.endsWith('/steam/index.ts') ||
               source.endsWith('/steam/local-scanner.ts') ||
+              (path === './paths' && source.endsWith('/steam/connect-cache.ts')) ||
               (path === './control' && source.endsWith('/steam/login-transaction.ts'))) {
             return { path: join(testDir, 'fixtures', 'steam-login.ts') };
           }

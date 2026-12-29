@@ -15,10 +15,12 @@ import type {
   GuardEntryConfirmationsResult,
   GuardEntryView,
   GuardPromptRequest,
-  LoginStep,
+  LoginProgressEvent,
   PcSteamAccountView,
   SteamAccountView,
   SteamStatus,
+  WorkshopPreferenceRequest,
+  WorkshopResult,
 } from '@shared/types';
 import {
   AlertCircle,
@@ -27,6 +29,7 @@ import {
   EyeOff,
   Fingerprint,
   KeyRound,
+  ListMinus,
   ListPlus,
   Lock,
   LogIn,
@@ -38,6 +41,7 @@ import {
   Search,
   Shield,
   ShieldCheck,
+  ShieldOff,
   Trash2,
   UserRoundPlus,
   X,
@@ -56,15 +60,21 @@ import { useNextBanExpiry } from './components/sharedClock';
 import { ModeRail } from './components/ModeRail';
 import { PcAccountRow } from './components/PcAccountRow';
 import { getUnlinkedAccounts } from './components/guard/unlinkedAccounts';
-import { SettingsModal } from './components/SettingsModal';
+import { type LoginSetting, SettingsModal } from './components/SettingsModal';
 import { UpdateDialog, useUpdates } from './components/UpdateDialog';
 import { SteamPathPopover } from './components/SteamPathPopover';
 import { TitleBar } from './components/TitleBar';
 import { Tooltip } from './components/Tooltip';
-import { guardCodeCopiedMessage, I18nProvider, pluralAccounts, pluralConfirmations, pluralGuards, steamInvisibleDescription } from './i18n';
+import {
+  getCancelLoginLabel, guardCodeCopiedMessage, I18nProvider, pluralAccounts, pluralConfirmations, pluralGuards,
+  steamInvisibleDescription, workshopResultMessage,
+} from './i18n';
 import { beginLatestRequest } from './latest-request';
 
 type FilterKind = 'all' | 'token' | 'password';
+
+const loginSettings = ({ steamInvisible, unsubscribeWorkshopOnLogin }: AppSettings) =>
+  ({ steamInvisible, unsubscribeWorkshopOnLogin });
 
 interface ToastState {
   id: number;
@@ -118,12 +128,13 @@ export const App = () => {
     steamPath: null,
     steamPaths: [],
     steamInvisible: false,
+    unsubscribeWorkshopOnLogin: false,
     minimizeToTray: false,
     language: detectLanguageFromLocale(typeof navigator !== 'undefined' ? navigator.language : 'en'),
   }));
-  const [savingInvisible, setSavingInvisible] = useState(false);
-  const invisibleSavePending = useRef(false);
-  const invisibleRevision = useRef(0);
+  const [savingLoginSetting, setSavingLoginSetting] = useState(false);
+  const loginSettingSavePending = useRef(false);
+  const loginSettingsRevision = useRef(0);
   const pendingSettingsSaves = useRef(new Set<Promise<boolean>>());
   const pendingSteamPathSaves = useRef(0);
   const steamPathRevision = useRef(0);
@@ -158,8 +169,12 @@ export const App = () => {
   const updatesOpenedFromSettings = useRef(false);
   const updates = useUpdates();
 
-  const [loggingInId, setLoggingInId] = useState<string | null>(null);
-  const [loginStep, setLoginStep] = useState<LoginStep | null>(null);
+  const [loginProgress, setLoginProgress] = useState<LoginProgressEvent | null>(null);
+  const loggingInId = loginProgress?.accountId ?? null;
+  const unsubscribing = loginProgress?.step === 'workshop';
+  const workshopAction = unsubscribing
+    ? getCancelLoginLabel('workshop', lang)
+    : l('Автоотписка от Мастерской включена. Открыть настройки', 'Workshop auto-unsubscribe is on. Open Settings');
   const [checkingIds, setCheckingIds] = useState<ReadonlySet<string>>(() => new Set());
   const [bulkCheck, setBulkCheck] = useState<{
     scope: AppMode;
@@ -198,6 +213,7 @@ export const App = () => {
   }, [menuTarget, contextMenu]);
   const pendingPinKeys = useRef(new Set<AccountPinKey>());
   const [pendingPins, setPendingPins] = useState<ReadonlySet<AccountPinKey>>(() => new Set());
+  const [savingWorkshopPreference, setSavingWorkshopPreference] = useState(false);
 
   const searchRef = useRef<HTMLInputElement | null>(null);
   const guardSearchRef = useRef<HTMLInputElement | null>(null);
@@ -237,9 +253,15 @@ export const App = () => {
     toastTimer.current = setTimeout(() => setToast(null), 3400);
   }, []);
 
+  const showLoginResult = useCallback((message: string, workshop?: WorkshopResult) => {
+    if (!workshop) return showToast('ok', message);
+    const success = workshop.status === 'done' || workshop.status === 'skipped';
+    showToast(success ? 'ok' : 'err', `${message} · ${workshopResultMessage(workshop, lang)}`);
+  }, [lang, showToast]);
+
   const applySettingsSnapshot = useCallback((snapshot: AppSettings, revision: number) => {
-    if (revision === invisibleRevision.current) setSettings(snapshot);
-    else setSettings((current) => ({ ...snapshot, steamInvisible: current.steamInvisible }));
+    if (revision === loginSettingsRevision.current) setSettings(snapshot);
+    else setSettings((current) => ({ ...snapshot, ...loginSettings(current) }));
   }, []);
 
   const trackSettingsSave = (save: () => Promise<void>, mayChangeSteamPath = false) => {
@@ -317,7 +339,7 @@ export const App = () => {
 
   const refreshAll = useCallback(async (reportLoadError = false) => {
     const isCurrent = beginLatestRequest(refreshSeq);
-    const settingsRevision = invisibleRevision.current;
+    const settingsRevision = loginSettingsRevision.current;
     const progressChecks = new Set<AccountCheckResult>();
     checksDuringRefresh.current = progressChecks;
     const pcRequest = refreshPcList().catch(() => undefined);
@@ -345,6 +367,7 @@ export const App = () => {
             steamId: previous.steamId,
             pinKey: previous.pinKey,
             pinnedAt: previous.pinnedAt,
+            keepWorkshopSubscriptions: previous.keepWorkshopSubscriptions,
           } : item;
         });
       });
@@ -366,6 +389,32 @@ export const App = () => {
       if (isCurrent()) checksDuringRefresh.current = null;
     }
   }, [applySettingsSnapshot, refreshPcList]);
+
+  const handleWorkshopPreference = async (request: WorkshopPreferenceRequest) => {
+    if (savingWorkshopPreference || loginPending.current) return;
+    setSavingWorkshopPreference(true);
+    try {
+      await trackSettingsSave(async () => {
+        const result = await window.steamDock.workshop.setPreference(request);
+        if (!result.ok) throw new Error(result.error);
+
+        // A scan started before this write may still contain the old preference.
+        const refreshing = checksDuringRefresh.current !== null || pcChecksDuringRefresh.current !== null;
+        refreshSeq.current++;
+        pcRefreshSeq.current++;
+        const apply = <T extends SteamAccountView | PcSteamAccountView>(rows: T[]) =>
+          rows.map((row) => row.pinKey === result.key ? { ...row, keepWorkshopSubscriptions: result.keep } : row);
+        setAccounts(apply);
+        setPcAccounts(apply);
+        showToast('ok', result.keep
+          ? l(`${request.expectedLogin} · Всегда без отписки`, `${request.expectedLogin} · Always keep subscriptions`)
+          : l(`${request.expectedLogin} · Исключение снято`, `${request.expectedLogin} · Workshop exception removed`));
+        if (refreshing) void refreshAll().catch(() => {});
+      });
+    } finally {
+      setSavingWorkshopPreference(false);
+    }
+  };
 
   const handleSetPin = async (request: AccountPinRequest) => {
     const key = request.expectedKey;
@@ -432,10 +481,7 @@ export const App = () => {
   }, [loadAccounts]);
 
   useEffect(() => {
-    const offProgress = window.steamDock.steam.onLoginProgress((evt) => {
-      setLoggingInId(evt.accountId);
-      setLoginStep(evt.step);
-    });
+    const offProgress = window.steamDock.steam.onLoginProgress(setLoginProgress);
     const offGuard = window.steamDock.steam.onGuardPrompt((req) => {
       setGuardPrompts((prompts) => [...prompts, req]);
     });
@@ -461,16 +507,18 @@ export const App = () => {
             prev.map((a) => {
               if (a.id === evt.accountId) {
                 if ((a.lastCheck?.checkedAt ?? 0) > res.checkedAt) return a;
-                return projection
-                  ? { ...a, steamId: projection.steamId, pinKey: projection.pinKey, pinnedAt: projection.pinnedAt, lastCheck: res }
-                  : { ...a, lastCheck: res };
+                return projection ? {
+                  ...a, steamId: projection.steamId, pinKey: projection.pinKey, pinnedAt: projection.pinnedAt,
+                  keepWorkshopSubscriptions: projection.keepWorkshopSubscriptions, lastCheck: res,
+                } : { ...a, lastCheck: res };
               }
               return projection?.pinKeyChanged && a.pinKey === projection.pinKey
-                ? { ...a, pinnedAt: projection.pinnedAt } : a;
+                ? { ...a, pinnedAt: projection.pinnedAt, keepWorkshopSubscriptions: projection.keepWorkshopSubscriptions } : a;
             }),
           );
           if (projection?.pinKeyChanged) {
-            setPcAccounts((rows) => applyCommittedPin(rows, projection));
+            setPcAccounts((rows) => rows.map((row) => row.pinKey === projection.pinKey
+              ? { ...row, pinnedAt: projection.pinnedAt, keepWorkshopSubscriptions: projection.keepWorkshopSubscriptions } : row));
             setGuardEntries((rows) => applyCommittedPin(rows, projection).map((row) =>
               row.accountId === evt.accountId
                 ? { ...row, steamId: projection.steamId, pinKey: projection.pinKey, pinnedAt: projection.pinnedAt } : row,
@@ -768,16 +816,17 @@ export const App = () => {
   }, []);
 
   const handleLoginVault = useCallback(
-    async (account: SteamAccountView) => {
+    async (account: SteamAccountView, skipWorkshop = false) => {
       if (loginPending.current) return;
       loginPending.current = true;
       try {
         if (pendingSettingsSaves.current.size > 0 && !(await waitForSettingsSaves())) return;
-        setLoggingInId(account.id);
-        setLoginStep(account.authKind === 'token' ? 'killing-steam' : 'acquiring-token');
-        const res = await window.steamDock.steam.login(account.id);
+        setLoginProgress({ accountId: account.id, step: account.authKind === 'token' ? 'killing-steam' : 'acquiring-token' });
+        const res = skipWorkshop
+          ? await window.steamDock.steam.login(account.id, { skipWorkshop: true })
+          : await window.steamDock.steam.login(account.id);
         if (res.ok) {
-          showToast('ok', l(`Steam запущен для ${account.login}`, `Started Steam for ${account.login}`));
+          showLoginResult(l(`Steam запущен для ${account.login}`, `Started Steam for ${account.login}`), res.workshop);
           await refreshAll();
         } else {
           showToast('err', res.error ?? l('Не удалось войти в аккаунт', 'Failed to sign in'));
@@ -786,30 +835,30 @@ export const App = () => {
         showToast('err', err instanceof Error ? err.message : l('Ошибка входа', 'Sign-in error'));
       } finally {
         loginPending.current = false;
-        setLoggingInId(null);
-        setLoginStep(null);
+        setLoginProgress(null);
       }
     },
-    [l, refreshAll, showToast, waitForSettingsSaves],
+    [l, refreshAll, showLoginResult, showToast, waitForSettingsSaves],
   );
 
   const handleLoginPc = useCallback(
-    async (account: PcSteamAccountView) => {
+    async (account: PcSteamAccountView, skipWorkshop = false) => {
       if (loginPending.current) return;
       loginPending.current = true;
       try {
         if (pendingSettingsSaves.current.size > 0 && !(await waitForSettingsSaves())) return;
         // The clicked row belongs to the revision captured by this render.
         if (pcAccountsPathRevision !== steamPathRevision.current || pendingSteamPathSaves.current > 0) return;
-        setLoggingInId(account.steamId);
-        setLoginStep('killing-steam');
-        const res = await window.steamDock.pc.login(account.steamId, account.login);
+        setLoginProgress({ accountId: account.steamId, step: 'killing-steam' });
+        const res = skipWorkshop
+          ? await window.steamDock.pc.login(account.steamId, account.login, { skipWorkshop: true })
+          : await window.steamDock.pc.login(account.steamId, account.login);
         if (res.ok) {
-          showToast(
-            'ok',
+          showLoginResult(
             account.hasSavedSession
               ? l(`Переключено на ${account.login}`, `Switched to ${account.login}`)
               : l(`Открыт Steam для ${account.login}`, `Opened Steam for ${account.login}`),
+            res.workshop,
           );
           await refreshAll();
         } else {
@@ -819,11 +868,10 @@ export const App = () => {
         showToast('err', err instanceof Error ? err.message : l('Ошибка переключения', 'Switch error'));
       } finally {
         loginPending.current = false;
-        setLoggingInId(null);
-        setLoginStep(null);
+        setLoginProgress(null);
       }
     },
-    [l, pcAccountsPathRevision, refreshAll, showToast, waitForSettingsSaves],
+    [l, pcAccountsPathRevision, refreshAll, showLoginResult, showToast, waitForSettingsSaves],
   );
 
   // Global keyboard shortcuts (layout-independent via KeyboardEvent.code)
@@ -897,15 +945,20 @@ export const App = () => {
           setSelectedId(nextId);
         }
       } else if (e.key === 'Enter' && !loggingInId) {
+        // Releasing Shift while holding Enter must not start a second, ordinary sign-in.
+        if (e.repeat) {
+          if (document.activeElement?.matches('.login-btn')) e.preventDefault();
+          return;
+        }
         const active = document.activeElement;
         if (active && active.tagName === 'BUTTON') return;
         e.preventDefault();
         if (mode === 'vault') {
           const target = filteredVault[selectedIndex];
-          if (target) void handleLoginVault(target);
+          if (target) void handleLoginVault(target, e.shiftKey);
         } else {
           const target = filteredPc[selectedIndex];
-          if (target) void handleLoginPc(target);
+          if (target) void handleLoginPc(target, e.shiftKey);
         }
       }
     };
@@ -1215,7 +1268,7 @@ export const App = () => {
   };
 
   const handleUpdateSettings = async (patch: Partial<AppSettings>) => {
-    const settingsRevision = invisibleRevision.current;
+    const settingsRevision = loginSettingsRevision.current;
     const saved = await trackSettingsSave(async () => {
       const next = await window.steamDock.settings.update(patch);
       if (next.language !== lang) {
@@ -1235,19 +1288,19 @@ export const App = () => {
     }
   };
 
-  const handleToggleInvisible = async () => {
-    if (invisibleSavePending.current) return;
-    invisibleSavePending.current = true;
-    setSavingInvisible(true);
+  const handleToggleLoginSetting = async (setting: LoginSetting) => {
+    if (loginSettingSavePending.current) return;
+    loginSettingSavePending.current = true;
+    setSavingLoginSetting(true);
     try {
       await trackSettingsSave(async () => {
-        const next = await window.steamDock.settings.update({ steamInvisible: !settings.steamInvisible });
-        invisibleRevision.current++;
-        setSettings((current) => ({ ...current, steamInvisible: next.steamInvisible }));
+        const next = await window.steamDock.settings.update({ [setting]: !settings[setting] });
+        loginSettingsRevision.current++;
+        setSettings((current) => ({ ...current, ...loginSettings(next) }));
       });
     } finally {
-      invisibleSavePending.current = false;
-      setSavingInvisible(false);
+      loginSettingSavePending.current = false;
+      setSavingLoginSetting(false);
     }
   };
 
@@ -1273,7 +1326,7 @@ export const App = () => {
   };
 
   const handleRemoveSavedSteamPath = async (dir: string) => {
-    const settingsRevision = invisibleRevision.current;
+    const settingsRevision = loginSettingsRevision.current;
     const saved = await trackSettingsSave(async () => {
       const next = await window.steamDock.steam.removeSavedDir(dir);
       applySettingsSnapshot(next, settingsRevision);
@@ -1386,8 +1439,8 @@ export const App = () => {
               importTriggerSeq={guardImportSeq}
               searchRef={guardSearchRef}
               onReloadVault={async () => { await refreshAll(); }}
-              onLaunchAccount={(acc) => void handleLoginVault(acc)}
-              onLaunchPcAccount={(acc) => void handleLoginPc(acc)}
+              onLaunchAccount={handleLoginVault}
+              onLaunchPcAccount={handleLoginPc}
               launchBusy={loggingInId !== null}
               onToast={showToast}
               onCopyCs2Code={handleCopyCs2Code}
@@ -1657,10 +1710,11 @@ export const App = () => {
                         guardTimeOffsetSec={guardClock.timeOffsetSec}
                         onCopyGuardCode={(code) => copyDisplayedGuardCode(acc.id, code)}
                         pendingConfirmations={guardPendingById[acc.id] ?? 0}
-                        loginStep={loggingInId === acc.id ? loginStep : null}
+                        loginProgress={loggingInId === acc.id ? loginProgress : null}
                         anyBusy={loggingInId !== null}
                         onSelect={() => setSelectedId(acc.id)}
-                        onLogin={(a) => void handleLoginVault(a)}
+                        workshopEnabled={settings.unsubscribeWorkshopOnLogin}
+                        onLogin={handleLoginVault}
                         onCancelLogin={handleCancelLogin}
                         onCheck={(a) => void handleCheckVaultOne(a)}
                         onOpenGuard={(a) => openAccountInGuard(a.id)}
@@ -1845,10 +1899,11 @@ export const App = () => {
                       isDeleting={deletingIds.has(acc.steamId)}
                       isChecking={checkingIds.has(acc.steamId)}
                       showCancelCheck={!bulkCheck}
-                      loginStep={loggingInId === acc.steamId ? loginStep : null}
+                      loginProgress={loggingInId === acc.steamId ? loginProgress : null}
                       anyBusy={loggingInId !== null}
                       onSelect={() => setSelectedId(acc.steamId)}
-                      onLogin={(a) => void handleLoginPc(a)}
+                      workshopEnabled={settings.unsubscribeWorkshopOnLogin}
+                      onLogin={handleLoginPc}
                       onCancelLogin={handleCancelLogin}
                       onCheck={(a) => void handleCheckPcOne(a)}
                       onCancelCheck={handleCancelCheck}
@@ -1889,6 +1944,30 @@ export const App = () => {
                 : l('Доступно обновление', 'Update available')}
             </button>
           )}
+          {(settings.unsubscribeWorkshopOnLogin || unsubscribing) && (
+            <Tooltip
+              title={workshopAction}
+              description={unsubscribing ? undefined : l(
+                'Shift+Enter или Shift+клик по «Войти» — без отписки. Чтобы сохранить исключение, нажмите на аккаунт правой кнопкой.',
+                'Use Shift+Enter or Shift+click Sign in to keep subscriptions once. Right-click an account to save an exception.',
+              )}
+              placement="top"
+              align="right"
+            >
+              <button
+                type="button"
+                className="status-chip workshop-chip"
+                disabled={modalOpen}
+                aria-label={workshopAction}
+                onClick={unsubscribing ? handleCancelLogin : () => setSettingsOpen(true)}
+              >
+                {unsubscribing ? <X size={13} /> : <ListMinus size={13} />}
+                <span>{unsubscribing
+                  ? loginProgress.message ?? l('Отписка…', 'Unsubscribing…')
+                  : l('Автоотписка', 'Auto-unsubscribe')}</span>
+              </button>
+            </Tooltip>
+          )}
           <Tooltip
             title={
               settings.steamInvisible
@@ -1902,8 +1981,8 @@ export const App = () => {
             <button
               type="button"
               className={`status-chip ${settings.steamInvisible ? 'on' : ''}`}
-              disabled={savingInvisible}
-              onClick={() => void handleToggleInvisible()}
+              disabled={savingLoginSetting}
+              onClick={() => void handleToggleLoginSetting('steamInvisible')}
               aria-pressed={settings.steamInvisible}
             >
               <EyeOff size={12.5} />
@@ -2111,8 +2190,8 @@ export const App = () => {
           }}
           settings={settings}
           steamStatus={steamStatus}
-          savingInvisible={savingInvisible}
-          onToggleInvisible={handleToggleInvisible}
+          savingLoginSetting={savingLoginSetting}
+          onToggleLoginSetting={handleToggleLoginSetting}
           onUpdate={handleUpdateSettings}
           onPickFolder={handlePickSteamFolder}
           onClearSession={handleClearSession}
@@ -2174,7 +2253,61 @@ export const App = () => {
               />
             );
           }
-          const cs2FriendCode = encodeCs2FriendCode(contextMenu.account.steamId);
+          const loginTarget = contextMenu.account;
+          const loginId = 'id' in loginTarget ? loginTarget.id : loginTarget.steamId;
+          const isLogging = loggingInId === loginId;
+          const anyBusy = loggingInId !== null;
+          const isChecking = checkingIds.has(loginId);
+          const keep = settings.unsubscribeWorkshopOnLogin && loginTarget.keepWorkshopSubscriptions;
+          const signIn = (skipWorkshop = false) => {
+            if (contextMenu.kind === 'vault') void handleLoginVault(contextMenu.account, skipWorkshop);
+            else void handleLoginPc(contextMenu.account, skipWorkshop);
+          };
+          const safeLoginLabel = l('Войти без отписки', 'Sign in, keep subscriptions');
+          const loginItems: ContextMenuEntry[] = isLogging ? [{
+            kind: 'item',
+            id: 'cancel-login',
+            label: getCancelLoginLabel(loginProgress?.step, lang),
+            icon: <X size={14} />,
+            onClick: handleCancelLogin,
+          }] : [{
+            kind: 'item',
+            id: 'login',
+            label: keep ? safeLoginLabel : l('Войти в Steam', 'Sign in to Steam'),
+            icon: <LogIn size={14} />,
+            accent: true,
+            disabled: anyBusy,
+            hint: 'Enter',
+            onClick: signIn,
+          }];
+          if (settings.unsubscribeWorkshopOnLogin && !isLogging) {
+            if (!keep) loginItems.push({
+              kind: 'item',
+              id: 'skip-workshop',
+              label: safeLoginLabel,
+              icon: <Shield size={14} />,
+              hint: 'Shift+Enter',
+              disabled: anyBusy,
+              onClick: () => signIn(true),
+            });
+            loginItems.push({
+              kind: 'item',
+              id: 'workshop-preference',
+              label: keep
+                ? l('Убрать из исключений', 'Remove Workshop exception')
+                : l('Всегда без отписки', 'Always keep subscriptions'),
+              icon: keep ? <ShieldOff size={14} /> : <ShieldCheck size={14} />,
+              disabled: anyBusy || savingWorkshopPreference,
+              onClick: () => void handleWorkshopPreference({
+                source: contextMenu.kind,
+                id: loginId,
+                expectedKey: loginTarget.pinKey,
+                expectedLogin: loginTarget.login,
+                keep: !keep,
+              }),
+            });
+          }
+          const cs2FriendCode = encodeCs2FriendCode(loginTarget.steamId);
           const copyCs2Code: ContextMenuEntry | null = cs2FriendCode ? {
             kind: 'item',
             id: 'copy-cs2-code',
@@ -2186,28 +2319,8 @@ export const App = () => {
 
           if (contextMenu.kind === 'vault') {
             const acc = contextMenu.account;
-            const isLogging = loggingInId === acc.id;
-            const anyBusy = loggingInId !== null;
-            const isChecking = checkingIds.has(acc.id);
             const items: ContextMenuEntry[] = [
-              isLogging
-                ? {
-                    kind: 'item',
-                    id: 'cancel-login',
-                    label: l('Отменить вход', 'Cancel sign-in'),
-                    icon: <X size={14} />,
-                    onClick: handleCancelLogin,
-                  }
-                : {
-                    kind: 'item',
-                    id: 'login',
-                    label: l('Войти в Steam', 'Sign in to Steam'),
-                    icon: <LogIn size={14} />,
-                    accent: true,
-                    disabled: anyBusy,
-                    hint: 'Enter',
-                    onClick: () => void handleLoginVault(acc),
-                  },
+              ...loginItems,
               pinAction({ ...pin, source: 'vault', id: acc.id, expectedLogin: acc.login }),
               {
                 kind: 'item',
@@ -2301,28 +2414,8 @@ export const App = () => {
           }
 
           const acc = contextMenu.account;
-          const isLogging = loggingInId === acc.steamId;
-          const anyBusy = loggingInId !== null;
-          const isChecking = checkingIds.has(acc.steamId);
           const items: ContextMenuEntry[] = [
-            isLogging
-              ? {
-                  kind: 'item',
-                  id: 'cancel-login',
-                  label: l('Отменить вход', 'Cancel sign-in'),
-                  icon: <X size={14} />,
-                  onClick: handleCancelLogin,
-                }
-              : {
-                  kind: 'item',
-                  id: 'login',
-                  label: l('Войти в Steam', 'Sign in to Steam'),
-                  icon: <LogIn size={14} />,
-                  accent: true,
-                  disabled: anyBusy,
-                  hint: 'Enter',
-                  onClick: () => void handleLoginPc(acc),
-                },
+            ...loginItems,
             pinAction({ ...pin, source: 'pc', id: acc.steamId }),
             isChecking && !bulkCheck
               ? {

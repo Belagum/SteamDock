@@ -31,7 +31,7 @@ interface GuardHeroCardProps {
   onOpenConnectSession: () => void;
   onOpenPromote: () => void;
   onOpenFinalize: () => void;
-  onLaunchSteam?: () => void;
+  onLaunchSteam?: (skipWorkshop: boolean) => void;
   launchDisabled?: boolean;
 }
 
@@ -254,7 +254,7 @@ export const GuardHeroCard = ({
                 <button
                   type="button"
                   className="btn btn-secondary guard-btn-sm"
-                  onClick={onLaunchSteam}
+                  onClick={(event) => onLaunchSteam(event.shiftKey)}
                   disabled={launchDisabled}
                 >
                   <LogIn size={12.5} />
@@ -275,7 +275,7 @@ export const GuardHeroCard = ({
               <button
                 type="button"
                 className="btn btn-secondary guard-btn-sm"
-                onClick={onLaunchSteam}
+                onClick={(event) => onLaunchSteam(event.shiftKey)}
                 disabled={launchDisabled}
               >
                 <LogIn size={12.5} />

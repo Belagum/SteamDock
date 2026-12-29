@@ -12,6 +12,7 @@ import type {
   GuardCodeInfo,
   GuardPromptReply,
   GuardPromptRequest,
+  LoginOptions,
   LoginProgressEvent,
   LoginResult,
   PcRemoveResult,
@@ -19,9 +20,10 @@ import type {
   PickSteamDirResult,
   SteamAccountInput,
   SteamStatus,
+  WorkshopPreferenceResult,
 } from '@shared/types';
 import { BrowserWindow, app, clipboard, dialog, session } from 'electron';
-import { isPinRequest, resolvePinKey, steamIdFromPinKey } from './account-pins';
+import { isPinRequest, normalizePinLogin, pcPinKey, resolvePinKey, steamIdFromPinKey } from './account-pins';
 import { createClipboardWriter } from './clipboard';
 import { m } from './i18n';
 import { mainWindowIpcHandler } from './ipc';
@@ -50,6 +52,8 @@ import {
 import { checkPcSteamAccount } from './steam/pc-check';
 import { readAutoLoginUser } from './steam/registry';
 import { invalidMafileInput, isMafileContent, resolveMafileItems, stagedMafiles, stagedMafileUnavailable } from './steam/staged-mafiles';
+import { unsubscribeWorkshopOnLogin } from './steam/workshop';
+import { isLoginOptions, isWorkshopPreferenceRequest } from './workshop-preferences';
 import {
   bulkImportAccounts,
   deleteAccount,
@@ -66,6 +70,7 @@ import {
   saveAccountCheck,
   savePcCheck,
   setAccountPin,
+  setWorkshopPreference,
   updateSettings,
   upsertAccount,
   verifyLoginSnapshot,
@@ -75,6 +80,7 @@ const __dirname = fileURLToPath(new URL('.', import.meta.url));
 
 let mainWindow: BrowserWindow | null = null;
 let activeLoginAbort: AbortController | null = null;
+let activeWorkshopAbort: AbortController | null = null;
 let activeCheckAbort: AbortController | null = null;
 type GuardPromptOwner = 'login' | 'guard-connect';
 const pendingGuardPrompts = new Map<string, {
@@ -156,6 +162,7 @@ const createWindow = () => {
   });
 
   mainWindow.on('closed', () => {
+    activeWorkshopAbort?.abort();
     stagedMafiles.clear();
     for (const prompt of pendingGuardPrompts.values()) prompt.resolve(null);
     mainWindow = null;
@@ -195,8 +202,9 @@ const matchVaultAccount = (
 let steamChangeInProgress = false;
 const busySteamMessage = () => m('Операция Steam уже выполняется', 'Another Steam operation is in progress');
 
-const isAccountOnPc = async (steamId: string, steamPath: string | null): Promise<boolean> =>
-  (await scanPcSteamAccounts(steamPath).catch(() => [])).some((account) => account.steamId === steamId);
+const isAccountOnPc = async (steamId: string, steamPath: string | null, login?: string): Promise<boolean> =>
+  (await scanPcSteamAccounts(steamPath).catch(() => [])).some((account) =>
+    account.steamId === steamId && (login === undefined || normalizePinLogin(account.login) === normalizePinLogin(login)));
 
 let pendingPcAccountChange = Promise.resolve();
 const withPcAccountChange = <Result>(run: () => Promise<Result>): Promise<Result> => {
@@ -302,6 +310,18 @@ const registerIpc = () => {
     }
   });
 
+  handle('workshop:set-preference', async (_e, request: unknown): Promise<WorkshopPreferenceResult> => {
+    if (!isWorkshopPreferenceRequest(request)) {
+      return { ok: false, error: m('Некорректная настройка Мастерской', 'Invalid Workshop preference') };
+    }
+    if (steamChangeInProgress) return { ok: false, error: busySteamMessage() };
+    try {
+      return await setWorkshopPreference(request, isAccountOnPc);
+    } catch {
+      return { ok: false, error: m('Не удалось сохранить исключение Мастерской', 'Could not save the Workshop exception') };
+    }
+  });
+
   handle('accounts:guard-code', async (_e, id: string): Promise<GuardCodeInfo | null> => {
     const acc = await getStoredAccount(id);
     const secret = acc?.guard?.sharedSecret ?? acc?.sharedSecret;
@@ -324,7 +344,11 @@ const registerIpc = () => {
   });
 
   handle('settings:get', () => getSettings());
-  handle('settings:update', (_e, patch: Partial<AppSettings>) => updateSettings(patch));
+  handle('settings:update', async (_e, patch: Partial<AppSettings>) => {
+    const settings = await updateSettings(patch);
+    if (!settings.unsubscribeWorkshopOnLogin) activeWorkshopAbort?.abort();
+    return settings;
+  });
 
   handle('steam:status', async (): Promise<SteamStatus> => {
     const settings = await getSettings();
@@ -547,28 +571,66 @@ const registerIpc = () => {
 
   handle('pc:list', () => buildPcAccountList());
 
+  const sendLoginProgress = (evt: LoginProgressEvent) => {
+    if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('steam:login-progress', evt);
+  };
+
+  const invalidLoginOptions = () => ({ ok: false, error: m('Некорректные параметры входа', 'Invalid sign-in options') });
+
+  // The launch has already committed. A failed or canceled cleanup must not roll it back.
+  const finishLogin = async (
+    target: { steamId: string; login: string },
+    settings: Awaited<ReturnType<typeof getLoginSettings>>,
+    controller: AbortController,
+    options?: LoginOptions,
+    account?: StoredSteamAccount,
+  ): Promise<LoginResult> => {
+    const accountId = account?.id ?? target.steamId;
+    const result: LoginResult = { ok: true };
+    // A first password sign-in may only have a vault key until the login resolves its SteamID.
+    const steamKey = pcPinKey(target.steamId);
+    const originalKey = account ? resolvePinKey(account) : steamKey;
+    const isExcluded = (snapshot: typeof settings) =>
+      snapshot.workshopExclusions.has(originalKey) || snapshot.workshopExclusions.has(steamKey);
+    if (settings.unsubscribeWorkshopOnLogin && (options?.skipWorkshop || isExcluded(settings))) {
+      result.workshop = { status: 'skipped', removed: 0 };
+    } else if (settings.unsubscribeWorkshopOnLogin) {
+      activeWorkshopAbort = controller;
+      try {
+        sendLoginProgress({ accountId, step: 'workshop' });
+        result.workshop = await unsubscribeWorkshopOnLogin(target, controller.signal, async () => {
+          const current = await getLoginSettings();
+          return !!mainWindow && current.unsubscribeWorkshopOnLogin && !isExcluded(current) && current.steamPath === settings.steamPath &&
+            (!account || await verifyLoginSnapshot(account, target.steamId));
+        }, (done, total) => sendLoginProgress({ accountId, step: 'workshop', message: `${done}/${total}` }));
+      } finally {
+        activeWorkshopAbort = null;
+      }
+    }
+    sendLoginProgress({ accountId, step: 'done' });
+    return result;
+  };
+
   handle(
     'pc:login',
-    (_e, req: { steamId: string; login: string }): Promise<LoginResult> => withSteamChange(
+    (_e, req: { steamId: string; login: string }, options?: LoginOptions): Promise<LoginResult> => withSteamChange(
       { ok: false, error: busySteamMessage() },
       async () => {
+        if (!isLoginOptions(options)) return invalidLoginOptions();
         const controller = new AbortController();
         activeLoginAbort = controller;
-        const sendProgress = (evt: LoginProgressEvent) => {
-          if (mainWindow && !mainWindow.isDestroyed()) {
-            mainWindow.webContents.send('steam:login-progress', evt);
-          }
-        };
         try {
           const settings = await getLoginSettings();
-          return await switchToPcSteamAccount({
+          const result = await switchToPcSteamAccount({
             steamId: req.steamId,
             login: req.login,
             customSteamPath: settings.steamPath,
             invisible: settings.steamInvisible,
-            onProgress: sendProgress,
+            onProgress: sendLoginProgress,
             signal: controller.signal,
           });
+          if (!result.ok) return result;
+          return await finishLogin(req, settings, controller, options);
         } finally {
           if (activeLoginAbort === controller) activeLoginAbort = null;
         }
@@ -730,17 +792,16 @@ const registerIpc = () => {
     dismissGuardPrompts('login', controller.signal);
   });
 
-  handle('steam:login', (_e, accountId: string): Promise<LoginResult> => withSteamChange(
+  handle('steam:login', (_e, accountId: string, options?: LoginOptions): Promise<LoginResult> => withSteamChange(
     { ok: false, error: busySteamMessage() },
     async () => {
+      if (!isLoginOptions(options)) return invalidLoginOptions();
       const controller = new AbortController();
       activeLoginAbort = controller;
 
       const sendProgress = (evt: LoginProgressEvent) => {
         if (evt.step !== 'waiting-guard') dismissGuardPrompts('login', controller.signal);
-        if (mainWindow && !mainWindow.isDestroyed()) {
-          mainWindow.webContents.send('steam:login-progress', evt);
-        }
+        sendLoginProgress(evt);
       };
 
       try {
@@ -762,7 +823,7 @@ const registerIpc = () => {
         if (!result.ok) return result;
         await markLastLogin(acc, result.steamId)
           .catch((err) => console.warn('[steam] could not save last login', err));
-        return { ok: true };
+        return await finishLogin(result, settings, controller, options, acc);
       } finally {
         if (activeLoginAbort === controller) activeLoginAbort = null;
         dismissGuardPrompts('login', controller.signal);

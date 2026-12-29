@@ -68,8 +68,8 @@ interface GuardViewProps {
   importTriggerSeq: number;
   searchRef: RefObject<HTMLInputElement | null>;
   onReloadVault: () => Promise<void>;
-  onLaunchAccount: (account: SteamAccountView) => void;
-  onLaunchPcAccount: (account: PcSteamAccountView) => void;
+  onLaunchAccount: (account: SteamAccountView, skipWorkshop: boolean) => void;
+  onLaunchPcAccount: (account: PcSteamAccountView, skipWorkshop: boolean) => void;
   launchBusy: boolean;
   onToast: (kind: 'ok' | 'err', text: string) => void;
   onCopyCs2Code: (code: string) => Promise<boolean>;
@@ -800,14 +800,11 @@ export const GuardView = ({
                 const linkedAcc = selectedEntry.accountId
                   ? accounts.find((a) => a.id === selectedEntry.accountId)
                   : undefined;
+                const pcId = selectedEntry.pcSteamId ?? selectedEntry.steamId;
                 const linkedPcAcc = !linkedAcc && selectedEntry.onPc
-                  ? pcAccounts.find(
-                      (p) =>
-                        (selectedEntry.pcSteamId && p.steamId === selectedEntry.pcSteamId) ||
-                        (selectedEntry.steamId && p.steamId === selectedEntry.steamId) ||
-                        (selectedEntry.pcLogin &&
-                          p.login.toLowerCase() === selectedEntry.pcLogin.toLowerCase()),
-                    )
+                  ? pcAccounts.find((p) => pcId
+                    ? p.steamId === pcId
+                    : p.login.toLowerCase() === selectedEntry.pcLogin?.toLowerCase())
                   : undefined;
                 const tabIndex =
                   detailTab === 'confirmations' ? 0 : detailTab === 'devices' ? 1 : 2;
@@ -837,9 +834,9 @@ export const GuardView = ({
                       }
                       onLaunchSteam={
                         linkedAcc
-                          ? () => onLaunchAccount(linkedAcc)
+                          ? (skip) => onLaunchAccount(linkedAcc, skip)
                           : linkedPcAcc
-                            ? () => onLaunchPcAccount(linkedPcAcc)
+                            ? (skip) => onLaunchPcAccount(linkedPcAcc, skip)
                             : undefined
                       }
                       launchDisabled={launchBusy}
@@ -1074,7 +1071,7 @@ export const GuardView = ({
                         type="button"
                         className="btn btn-secondary guard-btn-sm"
                         disabled={launchBusy}
-                        onClick={() => onLaunchAccount(selectedUnlinked.vaultAccount!)}
+                        onClick={(event) => onLaunchAccount(selectedUnlinked.vaultAccount!, event.shiftKey)}
                       >
                         <LogIn size={12.5} />
                         <span>{l('Войти', 'Sign in')}</span>
@@ -1084,7 +1081,7 @@ export const GuardView = ({
                         type="button"
                         className="btn btn-secondary guard-btn-sm"
                         disabled={launchBusy}
-                        onClick={() => onLaunchPcAccount(selectedUnlinked.pcAccount!)}
+                        onClick={(event) => onLaunchPcAccount(selectedUnlinked.pcAccount!, event.shiftKey)}
                       >
                         <LogIn size={12.5} />
                         <span>{l('Войти', 'Sign in')}</span>

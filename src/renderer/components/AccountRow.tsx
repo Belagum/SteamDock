@@ -1,4 +1,4 @@
-import type { LoginStep, SteamAccountView } from '@shared/types';
+import type { LoginProgressEvent, SteamAccountView } from '@shared/types';
 import {
   Bell,
   Check,
@@ -14,9 +14,10 @@ import {
   X,
 } from 'lucide-react';
 import { useMemo } from 'react';
-import { getLoginStepLabel, useI18n } from '../i18n';
+import { getCancelLoginLabel, getLoginStepLabel, useI18n } from '../i18n';
 import { avatarStyleFor, initialsFor } from './accountAvatar';
 import { AccountPinBadge } from './AccountPinBadge';
+import { AccountWorkshopBadge } from './AccountWorkshopBadge';
 import { BanBadge } from './BanBadge';
 import { useGuardCopy } from './guard/useGuardCopy';
 import { useGuardRemainingSeconds } from './guard/useGuardRemainingSeconds';
@@ -73,10 +74,11 @@ interface AccountRowProps {
   guardTimeOffsetSec: number;
   onCopyGuardCode: (code: string) => Promise<boolean>;
   pendingConfirmations: number;
-  loginStep: LoginStep | null;
+  loginProgress: LoginProgressEvent | null;
   anyBusy: boolean;
   onSelect: () => void;
-  onLogin: (account: SteamAccountView) => void;
+  workshopEnabled: boolean;
+  onLogin: (account: SteamAccountView, skipWorkshop: boolean) => void;
   onCancelLogin: () => void;
   onCheck: (account: SteamAccountView) => void;
   onOpenGuard: (account: SteamAccountView) => void;
@@ -97,9 +99,10 @@ export const AccountRow = ({
   guardTimeOffsetSec,
   onCopyGuardCode,
   pendingConfirmations,
-  loginStep,
+  loginProgress,
   anyBusy,
   onSelect,
+  workshopEnabled,
   onLogin,
   onCancelLogin,
   onCheck,
@@ -114,7 +117,8 @@ export const AccountRow = ({
   const avatarStyle = useMemo(() => avatarStyleFor(account.login), [account.login]);
   const initials = useMemo(() => initialsFor(account.label, account.login), [account.label, account.login]);
 
-  const isLoggingIn = loginStep !== null;
+  const isLoggingIn = loginProgress !== null;
+  const cancelLabel = getCancelLoginLabel(loginProgress?.step, lang);
   const subParts: { key: string; node: React.ReactNode }[] = [];
 
   if (account.label !== account.login) {
@@ -160,6 +164,7 @@ export const AccountRow = ({
           <div className="acc-title-line">
             <span className="acc-label">{account.label}</span>
             {account.pinnedAt !== null && <AccountPinBadge className="acc-pin-badge" />}
+            {workshopEnabled && account.keepWorkshopSubscriptions && <AccountWorkshopBadge />}
             {isActiveSteamUser && <span className="acc-active-pill">{l('Активен', 'Active')}</span>}
           </div>
           {subParts.length > 0 && (
@@ -296,17 +301,17 @@ export const AccountRow = ({
           <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
             <button type="button" className="login-btn busy" disabled>
               <Loader2 size={13.5} className="spin" />
-              <span key={loginStep} className="step-label-anim">
-                {getLoginStepLabel(loginStep, lang, 'vault')}
+              <span key={loginProgress.step} className="step-label-anim">
+                {getLoginStepLabel(loginProgress.step, lang, 'vault', loginProgress.message)}
               </span>
             </button>
-            <Tooltip title={l('Отменить вход', 'Cancel sign-in')} placement="top" align="right">
+            <Tooltip title={cancelLabel} placement="top" align="right">
               <button
                 type="button"
                 className="icon-btn"
-                disabled={loginStep === 'launching-steam' || loginStep === 'done'}
+                disabled={loginProgress.step === 'launching-steam' || loginProgress.step === 'done'}
                 onClick={onCancelLogin}
-                aria-label={l('Отменить вход', 'Cancel sign-in')}
+                aria-label={cancelLabel}
               >
                 <X size={14} />
               </button>
@@ -317,7 +322,7 @@ export const AccountRow = ({
             type="button"
             className="login-btn"
             disabled={anyBusy}
-            onClick={() => onLogin(account)}
+            onClick={(event) => onLogin(account, event.shiftKey)}
           >
             <LogIn size={13.5} className="login-arrow" />
             <span>{l('Войти', 'Sign in')}</span>

@@ -4,6 +4,8 @@ import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { setImmediate } from 'node:timers/promises';
 import { LoginSession } from 'steam-session';
+import SteamUser from 'steam-user';
+import schema from 'steam-user/protobufs/generated/_load.js';
 import '../src/main/index';
 import { loginSteamAccount, type StoredSteamAccount } from '../src/main/steam/index';
 import { parseGuardInput } from '../src/main/steam/mafile';
@@ -86,7 +88,7 @@ const setUpSteam = async () => {
   const root = app.getPath();
   await fs.mkdir(root, { recursive: true });
   const steamPath = await fs.mkdtemp(join(root, 'steam-'));
-  await updateSettings({ steamPath, language: 'en', steamInvisible: false });
+  await updateSettings({ steamPath, language: 'en', steamInvisible: false, unsubscribeWorkshopOnLogin: false });
   steamProcessCalls.length = 0;
   steamLaunches.length = 0;
   return steamPath;
@@ -1072,4 +1074,253 @@ test('settings IPC rejects non-boolean Invisible values and retains settings aft
   assert.equal((await ipc('settings:get') as AppSettings).steamInvisible, false);
   failure.mock.restore();
   assert.equal((await save(true)).steamInvisible, true);
+});
+
+test('Workshop cleanup accepts only an explicit boolean and persists the setting', async () => {
+  await setUpSteam();
+  for (const value of ['true', 'false', 1, null, undefined, {}, []]) {
+    await assert.rejects(ipc('settings:update', { unsubscribeWorkshopOnLogin: value }) as Promise<unknown>,
+      /Workshop setting must be a boolean/);
+  }
+  assert.equal((await ipc('settings:get') as AppSettings).unsubscribeWorkshopOnLogin, false);
+  await ipc('settings:update', { unsubscribeWorkshopOnLogin: true });
+  const vault = JSON.parse((await fs.readFile(join(app.getPath(), 'steamdock-vault.dat'))).subarray(4).toString());
+  assert.equal(vault.settings.unsubscribeWorkshopOnLogin, true);
+});
+
+const mockWorkshopLogin = (t: TestContext, signedInId = steamId) => {
+  const logOn = t.mock.method(SteamUser.prototype, 'logOn', function (this: SteamUser) {
+    this.steamID = { accountid: Number(steam64ToSteam32(signedInId)), getSteamID64: () => signedInId, toString: () => signedInId };
+    this.emit('loggedOn');
+  });
+  const logOff = t.mock.method(SteamUser.prototype, 'logOff', () => {});
+  const items = [{ publishedfileid: '456', consumer_appid: 4000 }];
+  const reply: SteamUser['_send'] = (header, _, callback) => {
+    if (header.proto.target_job_name === 'PublishedFile.Unsubscribe#1') {
+      items.pop();
+      callback(Buffer.alloc(0), { proto: { eresult: 1 } });
+      return;
+    }
+    const body = schema.CPublishedFile_GetUserFiles_Response.encode({
+      total: items.length, publishedfiledetails: items,
+    }).finish();
+    callback(body, { proto: { eresult: 1 } });
+  };
+  const send = t.mock.method(SteamUser.prototype, '_send', reply);
+  return { logOn, logOff, send };
+};
+
+for (const mode of ['token', 'password', 'pc'] as const) {
+  test(`${mode} cleans only on an opted-in login and only after a successful launch`, async (t) => {
+    const steamPath = await setUpSteam();
+    const { logOn, logOff, send } = mockWorkshopLogin(t);
+    const first = await startLogin(mode === 'pc' ? 'token' : mode, steamPath, t);
+    // Populate the test Steam install with a saved session, including for the On PC switch.
+    assert.deepEqual(await first(), { ok: true });
+    assert.equal(logOn.mock.callCount(), 0);
+    const login = mode === 'pc' ? () => ipc('pc:login', { steamId, login: 'friends-token' }) : first;
+    await ipc('settings:update', { unsubscribeWorkshopOnLogin: true });
+    const progress: Array<{ step: string; message?: string }> = [];
+    t.mock.method(BrowserWindow.current.webContents, 'send', (name: string, event: { step: string }) => {
+      if (name === 'steam:login-progress') progress.push(event);
+    });
+    t.mock.method(steamProcessHooks, 'beforeLaunch', async () => assert.equal(logOn.mock.callCount(), 0));
+    assert.deepEqual(await login(), { ok: true, workshop: { status: 'done', removed: 1, remaining: 0 } });
+    assert.equal(logOn.mock.callCount(), 1);
+    assert.equal(logOn.mock.calls[0]?.arguments[0]?.logonID, process.pid);
+    assert.equal(logOff.mock.callCount(), 1);
+    assert.equal(send.mock.callCount(), 3);
+    assert.deepEqual(progress.slice(-4).map(({ step }) => step), ['launching-steam', 'workshop', 'workshop', 'done']);
+    assert.equal(progress.at(-2)?.message, '1/1');
+  });
+}
+
+test('a failed Steam launch never starts Workshop cleanup', async (t) => {
+  const login = await startLogin('token', await setUpSteam(), t);
+  const { logOn } = mockWorkshopLogin(t);
+  await updateSettings({ unsubscribeWorkshopOnLogin: true });
+  t.mock.method(steamProcessHooks, 'beforeLaunch', async () => { throw new Error('test launch failure'); });
+  assert.equal((await login()).ok, false);
+  assert.equal(logOn.mock.callCount(), 0);
+});
+
+test('a PC account without a saved session opens Steam without touching subscriptions', async (t) => {
+  const login = await startLogin('pc', await setUpSteam(), t);
+  const { logOn } = mockWorkshopLogin(t);
+  await updateSettings({ unsubscribeWorkshopOnLogin: true });
+  assert.deepEqual(await login(), { ok: true, workshop: { status: 'no-session', removed: 0 } });
+  assert.equal(logOn.mock.callCount(), 0);
+  await assertSingleLaunch();
+});
+
+test('a different signed-in SteamID blocks all Workshop requests', async (t) => {
+  const login = await startLogin('token', await setUpSteam(), t);
+  const { send, logOff } = mockWorkshopLogin(t, otherSteamId);
+  await updateSettings({ unsubscribeWorkshopOnLogin: true });
+  const result = await login();
+  assert.equal(result.ok, true);
+  assert.notEqual(result.workshop?.status, 'done');
+  assert.equal(send.mock.callCount(), 0);
+  assert.equal(logOff.mock.callCount(), 1);
+});
+
+for (const action of ['cancel', 'disable'] as const) {
+  test(`${action} during Workshop cleanup stops further requests without undoing login`, async (t) => {
+    const login = await startLogin('token', await setUpSteam(), t);
+    const { send, logOff } = mockWorkshopLogin(t);
+    await updateSettings({ unsubscribeWorkshopOnLogin: true });
+    const started = signal();
+    send.mock.mockImplementation(() => { started.resolve(); });
+    const pending = login();
+    await Promise.race([started.promise, pending.then(() => assert.fail('No Workshop request'))]);
+    if (action === 'cancel') await ipc('steam:cancel-login');
+    else await ipc('settings:update', { unsubscribeWorkshopOnLogin: false });
+    assert.deepEqual(await pending, { ok: true, workshop: { status: 'canceled', removed: 0 } });
+    assert.equal(send.mock.callCount(), 1);
+    assert.equal(logOff.mock.callCount(), 1);
+    await assertSingleLaunch();
+  });
+}
+
+const keptSubscriptions = { ok: true, workshop: { status: 'skipped', removed: 0 } };
+const pcWorkshopPreference = (id: string, login: string, keep: boolean) => ipc('workshop:set-preference', {
+  source: 'pc', id, expectedKey: `steam:${id}`, expectedLogin: login, keep,
+});
+
+for (const mode of ['token', 'password', 'pc'] as const) {
+  test(`${mode} can skip Workshop for just one sign-in without changing any saved setting`, async (t) => {
+    await setUpSteam();
+    const login = 'one-time-' + mode;
+    const { logOn, send } = mockWorkshopLogin(t);
+    if (mode === 'password') mockPasswordSignIn(t);
+    const created = await upsertAccount({ login, secret: mode === 'password' ? 'test-password' : token(steamId, 'client') });
+    assert.ok(created.ok);
+    if (mode === 'pc') assert.deepEqual(await ipc('steam:login', created.account.id), { ok: true });
+    const signIn = (options?: { skipWorkshop: boolean }) => mode === 'pc'
+      ? ipc('pc:login', { steamId, login }, options)
+      : ipc('steam:login', created.account.id, options);
+    await updateSettings({ unsubscribeWorkshopOnLogin: true });
+    const progress = t.mock.method(BrowserWindow.current.webContents, 'send');
+    assert.deepEqual(await signIn({ skipWorkshop: true }), keptSubscriptions);
+    assert.equal(logOn.mock.callCount(), 0);
+    assert.equal(send.mock.callCount(), 0);
+    assert.ok(!progress.mock.calls.some(({ arguments: [channel, event] }) =>
+      channel === 'steam:login-progress' && (event as { step: string }).step === 'workshop'));
+    assert.equal((await ipc('settings:get') as AppSettings).unsubscribeWorkshopOnLogin, true);
+    assert.deepEqual(await signIn(), { ok: true, workshop: { status: 'done', removed: 1, remaining: 0 } });
+    assert.equal(logOn.mock.callCount(), 1);
+  });
+}
+
+test('a saved Workshop exception follows the first password sign-in into On PC and can be removed there', async (t) => {
+  await setUpSteam();
+  const account = await createAccount('keep-first-login');
+  mockPasswordSignIn(t);
+  const { logOn } = mockWorkshopLogin(t);
+  const key = `vault:${account.id}`;
+  const preference = { source: 'vault', id: account.id, expectedKey: key, expectedLogin: account.login, keep: true };
+  assert.deepEqual(await ipc('workshop:set-preference', preference), { ok: true, key, keep: true });
+  await updateSettings({ unsubscribeWorkshopOnLogin: true });
+  // A last-login write failure must not discard the provisional exception.
+  const rename = fs.rename;
+  const failSave = t.mock.method(fs, 'rename', async (from: string, to: string) => {
+    if (to === join(app.getPath(), 'steamdock-vault.dat')) throw new Error('test last-login write failure');
+    return rename(from, to);
+  });
+  t.mock.method(console, 'warn', () => {});
+  assert.deepEqual(await ipc('steam:login', account.id), keptSubscriptions);
+  assert.equal((await getStoredAccount(account.id))?.steamId, null);
+  failSave.mock.restore();
+  assert.deepEqual(await ipc('steam:login', account.id), keptSubscriptions);
+  assert.equal((await getStoredAccount(account.id))?.steamId, steamId);
+  const target = { steamId, login: account.login };
+  assert.equal((await pcRows()).find((row) => row.steamId === steamId)?.keepWorkshopSubscriptions, true);
+  assert.deepEqual(await ipc('pc:login', target, { skipWorkshop: false }), keptSubscriptions);
+  assert.equal(logOn.mock.callCount(), 0);
+  assert.equal((await ipc('workshop:set-preference', { ...preference, keep: false }) as { ok: boolean }).ok, false);
+  assert.deepEqual(await pcWorkshopPreference(steamId, account.login, false), { ok: true, key: `steam:${steamId}`, keep: false });
+  assert.deepEqual(await ipc('steam:login', account.id), { ok: true, workshop: { status: 'done', removed: 1, remaining: 0 } });
+  assert.equal(logOn.mock.callCount(), 1);
+});
+
+test('a PC exception applies on first password login by resolved SteamID and leaves other accounts alone', async (t) => {
+  const path = await setUpSteam();
+  const account = await createAccount('pc-excluded');
+  await writePcRow(path, account.login, steamId);
+  const protectedKey = `steam:${steamId}`;
+  assert.deepEqual(await pcWorkshopPreference(steamId, account.login, true), { ok: true, key: protectedKey, keep: true });
+  mockPasswordSignIn(t);
+  const { logOn } = mockWorkshopLogin(t, otherSteamId);
+  await updateSettings({ unsubscribeWorkshopOnLogin: true });
+  assert.deepEqual(await ipc('steam:login', account.id), keptSubscriptions);
+  assert.equal(logOn.mock.callCount(), 0);
+  const second = await upsertAccount({ login: 'other-unprotected', secret: token(otherSteamId, 'client') });
+  assert.ok(second.ok);
+  assert.deepEqual(await ipc('steam:login', second.account.id), { ok: true, workshop: { status: 'done', removed: 1, remaining: 0 } });
+  assert.equal(logOn.mock.callCount(), 1);
+  await updateSettings({ unsubscribeWorkshopOnLogin: false });
+  await updateSettings({ unsubscribeWorkshopOnLogin: true });
+  assert.deepEqual(await ipc('steam:login', account.id), keptSubscriptions);
+  assert.equal(logOn.mock.callCount(), 1);
+  assert.deepEqual(await ipc('workshop:set-preference', {
+    source: 'vault', id: account.id, expectedKey: protectedKey, expectedLogin: account.login, keep: false,
+  }), { ok: true, key: protectedKey, keep: false });
+});
+
+test('invalid skip options and stale Workshop preference requests cannot start login or change protection', async () => {
+  const path = await setUpSteam();
+  const account = await createAccount('stale-preference');
+  await writePcRow(path, account.login, steamId);
+  const request = { source: 'vault', id: account.id, expectedKey: `vault:${account.id}`, expectedLogin: account.login, keep: true };
+  const vault = join(app.getPath(), 'steamdock-vault.dat');
+  const before = await fs.readFile(vault);
+  for (const invalid of [null, [], { ...request, keep: 'false' }, { ...request, expectedLogin: 'different' },
+    { ...request, expectedKey: `steam:${steamId}` }, { ...request, source: 'guard' }]) {
+    assert.equal((await ipc('workshop:set-preference', invalid) as { ok: boolean }).ok, false);
+  }
+  assert.equal((await pcWorkshopPreference(steamId, 'different', true) as { ok: boolean }).ok, false);
+  assert.equal((await pcWorkshopPreference(otherSteamId, account.login, true) as { ok: boolean }).ok, false);
+  for (const options of [null, true, { skipWorkshop: 1 }, { skipWorkshop: 'true' }, { skipWorkshop: false, force: true }]) {
+    assert.equal((await ipc('steam:login', account.id, options) as LoginResult).ok, false);
+    assert.equal((await ipc('pc:login', { steamId, login: account.login }, options) as LoginResult).ok, false);
+  }
+  assert.deepEqual(steamProcessCalls, []);
+  assert.deepEqual(await fs.readFile(vault), before);
+});
+
+test('a sign-in queued while a Workshop exception is being saved uses the committed preference', async (t) => {
+  await setUpSteam();
+  const { logOn } = mockWorkshopLogin(t);
+  const login = 'save-before-launch';
+  const result = await upsertAccount({ login, secret: token(steamId, 'client') });
+  assert.ok(result.ok);
+  await updateSettings({ unsubscribeWorkshopOnLogin: true });
+  const { id, pinKey: expectedKey } = result.account;
+  const writing = signal();
+  const release = signal();
+  const rename = fs.rename;
+  t.mock.method(fs, 'rename', async (from: string, to: string) => {
+    if (to === join(app.getPath(), 'steamdock-vault.dat')) {
+      writing.resolve();
+      await release.promise;
+    }
+    return rename(from, to);
+  });
+  const request = { source: 'vault', id, expectedKey, expectedLogin: login, keep: true };
+  const save = ipc('workshop:set-preference', request);
+  await writing.promise;
+  const pending = ipc('steam:login', id);
+  try {
+    await setImmediate();
+    assert.deepEqual(steamProcessCalls, []);
+    assert.deepEqual(await ipc('workshop:set-preference', { ...request, keep: false }),
+      { ok: false, error: 'Another Steam operation is in progress' });
+  } finally {
+    release.resolve();
+  }
+  assert.deepEqual(await save, { ok: true, key: expectedKey, keep: true });
+  assert.deepEqual(await pending, keptSubscriptions);
+  assert.equal(logOn.mock.callCount(), 0);
+  await assertSingleLaunch();
+  assert.deepEqual(await ipc('workshop:set-preference', { ...request, keep: false }), { ok: true, key: expectedKey, keep: false });
 });

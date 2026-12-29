@@ -83,9 +83,22 @@ export type AccountPinResult =
   | { ok: true; pinKey: AccountPinKey; pinnedAt: number | null }
   | { ok: false; error: string };
 
+export interface WorkshopPreferenceRequest {
+  source: 'vault' | 'pc';
+  id: string;
+  expectedKey: AccountPinKey;
+  expectedLogin: string;
+  keep: boolean;
+}
+
+export type WorkshopPreferenceResult =
+  | { ok: true; key: AccountPinKey; keep: boolean }
+  | { ok: false; error: string };
+
 export interface PcSteamAccountView {
   pinKey: AccountPinKey;
   pinnedAt: number | null;
+  keepWorkshopSubscriptions?: boolean;
   steamId: string;
   login: string;
   personaName: string;
@@ -404,13 +417,14 @@ export interface CheckProgressEvent {
   total: number;
   result?: AccountCheckResult;
   pcResult?: AccountCheckResult;
-  vaultAccount?: Pick<SteamAccountView, 'steamId' | 'pinKey' | 'pinnedAt'> & { pinKeyChanged: boolean };
+  vaultAccount?: Pick<SteamAccountView, 'steamId' | 'pinKey' | 'pinnedAt' | 'keepWorkshopSubscriptions'> & { pinKeyChanged: boolean };
 }
 
 /** Safe account shape sent to the renderer (secrets stay in main). */
 export interface SteamAccountView {
   pinKey: AccountPinKey;
   pinnedAt: number | null;
+  keepWorkshopSubscriptions?: boolean;
   id: string;
   label: string;
   login: string;
@@ -459,6 +473,7 @@ export interface AppSettings {
   steamPath: string | null;
   steamPaths: string[];
   steamInvisible: boolean;
+  unsubscribeWorkshopOnLogin: boolean;
   minimizeToTray: boolean;
   language: AppLanguage;
 }
@@ -471,6 +486,7 @@ export type LoginStep =
   | 'writing-vdf'
   | 'encrypting-token'
   | 'launching-steam'
+  | 'workshop'
   | 'done';
 
 export interface LoginProgressEvent {
@@ -491,9 +507,21 @@ export interface GuardPromptRequest {
   kind: 'totp' | 'email';
 }
 
+export interface LoginOptions {
+  /** Applies only to this sign-in and can never override a saved exception. */
+  skipWorkshop: boolean;
+}
+
+export interface WorkshopResult {
+  status: 'done' | 'skipped' | 'incomplete' | 'canceled' | 'no-session' | 'rate-limited';
+  removed: number;
+  remaining?: number;
+}
+
 export interface LoginResult {
   ok: boolean;
   error?: string;
+  workshop?: WorkshopResult;
 }
 
 export interface SteamStatus {

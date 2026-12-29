@@ -12,7 +12,7 @@ export type ContextMenuEntry =
       accent?: boolean;
       disabled?: boolean;
       hint?: string;
-      onClick: () => void;
+      onClick: (shiftKey: boolean) => void;
     };
 
 interface ContextMenuProps {
@@ -109,7 +109,7 @@ export const ContextMenu = ({
       const buttons = Array.from(menuRef.current?.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:enabled') ?? []);
       const index = buttons.findIndex((button) => button === document.activeElement);
       if (e.key === 'Enter') {
-        buttons[index]?.click();
+        buttons[index]?.dispatchEvent(new MouseEvent('click', { bubbles: true, shiftKey: e.shiftKey }));
         return;
       }
       if (buttons.length === 0) return;
@@ -172,10 +172,10 @@ export const ContextMenu = ({
             className={`context-menu-item ${entry.danger ? 'danger' : ''} ${
               entry.accent ? 'accent' : ''
             }`}
-            onClick={() => {
+            onClick={(event) => {
               if (entry.disabled || closeTimer.current !== null) return;
               onClose();
-              entry.onClick();
+              entry.onClick(event.shiftKey);
             }}
           >
             <span className="context-menu-icon">{entry.icon}</span>

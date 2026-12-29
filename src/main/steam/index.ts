@@ -68,7 +68,7 @@ export interface LoginSteamOptions {
   signal: AbortSignal;
 }
 
-type SteamLoginResult = { ok: true; steamId: string } | { ok: false; error: string };
+type SteamLoginResult = { ok: true; steamId: string; login: string } | { ok: false; error: string };
 
 export const loginSteamAccount = async (opts: LoginSteamOptions): Promise<SteamLoginResult> => {
   const { account, customSteamPath, invisible, onProgress, askGuardCode, verifyAccount, signal } = opts;
@@ -189,6 +189,5 @@ export const loginSteamAccount = async (opts: LoginSteamOptions): Promise<SteamL
     if (verifyAccount && !await verifyAccount(steamId)) throw new Error(accountChanged().error);
   });
   if (!result.ok) return result;
-  onProgress({ accountId: account.id, step: 'done' });
-  return { ok: true, steamId };
+  return { ok: true, steamId, login };
 };

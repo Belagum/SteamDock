@@ -4,11 +4,13 @@ import { useEffect, useState } from 'react';
 import { steamInvisibleDescription, useI18n } from '../i18n';
 import { Tooltip } from './Tooltip';
 
+export type LoginSetting = 'steamInvisible' | 'unsubscribeWorkshopOnLogin';
+
 interface SettingsModalProps {
   settings: AppSettings;
   steamStatus: SteamStatus | null;
-  savingInvisible: boolean;
-  onToggleInvisible: () => Promise<void>;
+  savingLoginSetting: boolean;
+  onToggleLoginSetting: (setting: LoginSetting) => Promise<void>;
   onUpdate: (patch: Partial<AppSettings>) => Promise<boolean>;
   onPickFolder: () => Promise<void>;
   onClearSession: () => Promise<void>;
@@ -20,8 +22,8 @@ interface SettingsModalProps {
 export const SettingsModal = ({
   settings,
   steamStatus,
-  savingInvisible,
-  onToggleInvisible,
+  savingLoginSetting,
+  onToggleLoginSetting,
   onUpdate,
   onPickFolder,
   onClearSession,
@@ -32,6 +34,7 @@ export const SettingsModal = ({
   const { l } = useI18n();
   const [clearing, setClearing] = useState(false);
   const [closing, setClosing] = useState(false);
+  const workshopTitle = l('Отписываться от всего в Мастерской при входе', 'Unsubscribe from all Workshop items on sign-in');
 
   const requestClose = () => {
     if (closing) return;
@@ -179,8 +182,30 @@ export const SettingsModal = ({
               aria-label={l('Входить в режиме «Невидимка»', 'Sign in as Invisible')}
               aria-checked={settings.steamInvisible}
               className={`toggle ${settings.steamInvisible ? 'on' : ''}`}
-              disabled={savingInvisible}
-              onClick={() => void onToggleInvisible()}
+              disabled={savingLoginSetting}
+              onClick={() => void onToggleLoginSetting('steamInvisible')}
+            />
+          </div>
+
+          <div className="setting-row">
+            <div className="setting-info">
+              <span className="setting-name">{workshopTitle}</span>
+              <span className="setting-desc workshop-desc" id="workshop-description">
+                {l(
+                  'При входе снимает подписки выбранного аккаунта во всех играх. Отменить это нельзя. Для исключения нажмите на аккаунт правой кнопкой.',
+                  'Removes the selected account’s subscriptions across all games on sign-in. This can’t be undone. Right-click an account to add an exception.',
+                )}
+              </span>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-label={workshopTitle}
+              aria-describedby="workshop-description"
+              aria-checked={settings.unsubscribeWorkshopOnLogin}
+              className={`toggle ${settings.unsubscribeWorkshopOnLogin ? 'on' : ''}`}
+              disabled={savingLoginSetting}
+              onClick={() => void onToggleLoginSetting('unsubscribeWorkshopOnLogin')}
             />
           </div>
 

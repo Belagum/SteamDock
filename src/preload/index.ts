@@ -22,6 +22,7 @@ import type {
   GuardPromptReply,
   GuardPromptRequest,
   GuardRefreshProgressEvent,
+  LoginOptions,
   LoginProgressEvent,
   LoginResult,
   MafileImportRequestItem,
@@ -38,6 +39,8 @@ import type {
   SteamTimeSyncInfo,
   TransferChallengeResult,
   TwoFactorStatusView,
+  WorkshopPreferenceRequest,
+  WorkshopPreferenceResult,
 } from '@shared/types';
 import { contextBridge, ipcRenderer } from 'electron';
 import type { UpdateState } from '@shared/updates';
@@ -45,6 +48,10 @@ import type { UpdateState } from '@shared/updates';
 const api = {
   pins: {
     set: (request: AccountPinRequest) => ipcRenderer.invoke('pins:set', request) as Promise<AccountPinResult>,
+  },
+  workshop: {
+    setPreference: (request: WorkshopPreferenceRequest) =>
+      ipcRenderer.invoke('workshop:set-preference', request) as Promise<WorkshopPreferenceResult>,
   },
   updates: {
     get: () => ipcRenderer.invoke('updates:get') as Promise<UpdateState>,
@@ -277,8 +284,8 @@ const api = {
   },
   pc: {
     list: () => ipcRenderer.invoke('pc:list') as Promise<PcSteamAccountView[]>,
-    login: (steamId: string, login: string) =>
-      ipcRenderer.invoke('pc:login', { steamId, login }) as Promise<LoginResult>,
+    login: (steamId: string, login: string, options?: LoginOptions) =>
+      ipcRenderer.invoke('pc:login', { steamId, login }, options) as Promise<LoginResult>,
     remove: (steamId: string, login: string) =>
       ipcRenderer.invoke('pc:remove', { steamId, login }) as Promise<PcRemoveResult>,
     check: (steamId: string, login: string) =>
@@ -313,7 +320,8 @@ const api = {
         ipcRenderer.removeListener('steam:check-progress', handler);
       };
     },
-    login: (accountId: string) => ipcRenderer.invoke('steam:login', accountId) as Promise<LoginResult>,
+    login: (accountId: string, options?: LoginOptions) =>
+      ipcRenderer.invoke('steam:login', accountId, options) as Promise<LoginResult>,
     cancelLogin: () => ipcRenderer.invoke('steam:cancel-login') as Promise<void>,
     replyGuard: (reply: GuardPromptReply | string | null) =>
       ipcRenderer.invoke('steam:guard-reply', reply) as Promise<void>,

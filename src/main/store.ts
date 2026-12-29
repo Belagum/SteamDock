@@ -4,6 +4,7 @@ import { basename, dirname, join } from 'node:path';
 import { detectLanguageFromLocale, normalizeLanguage } from '@shared/i18n';
 import type {
   AccountCheckResult,
+  AccountPinKey,
   AccountPinRequest,
   AccountPinResult,
   AppLanguage,
@@ -18,6 +19,8 @@ import type {
   SteamAccountInput,
   SteamAccountView,
   TokenPlatform,
+  WorkshopPreferenceRequest,
+  WorkshopPreferenceResult,
 } from '@shared/types';
 import { app, safeStorage } from 'electron';
 import {
@@ -50,6 +53,7 @@ import {
 } from './steam/mafile';
 import { normalizeSteamDir, samePath } from './steam/paths';
 import { inspectSteamJwt, parseSteamTokenInput } from './steam/token';
+import { reconcileWorkshopExclusions } from './workshop-preferences';
 
 interface PersistedData {
   version: 1;
@@ -58,6 +62,7 @@ interface PersistedData {
   guards?: StoredStandaloneGuard[];
   pcChecks?: Record<string, AccountCheckResult>;
   pins?: PersistedPins;
+  workshopExclusions?: AccountPinKey[];
 }
 
 export type GuardTarget =
@@ -103,6 +108,7 @@ const makeDefaultSettings = (): AppSettings => ({
   steamPath: null,
   steamPaths: [],
   steamInvisible: false,
+  unsubscribeWorkshopOnLogin: false,
   minimizeToTray: false,
   language: detectSystemLanguage(),
 });
@@ -197,6 +203,18 @@ const saveData = async (
   return true;
 };
 
+const reconcileAccountPreferences = (
+  data: PersistedData,
+  next: PersistedData,
+  transfers?: readonly PinTransfer[],
+  confirmedPcSteamId?: string,
+) => {
+  next.pins = reconcilePins(data, next, transfers, confirmedPcSteamId);
+  if (data.workshopExclusions?.length) {
+    next.workshopExclusions = reconcileWorkshopExclusions(data.workshopExclusions, next, transfers);
+  }
+};
+
 const saveRecordChanges = async (
   data: PersistedData,
   changes: Pick<Partial<PersistedData>, 'accounts' | 'guards'>,
@@ -204,7 +222,7 @@ const saveRecordChanges = async (
   confirmedPcSteamId?: string,
 ): Promise<PersistedData> => {
   const next = { ...data, ...changes };
-  next.pins = reconcilePins(data, next, transfers, confirmedPcSteamId);
+  reconcileAccountPreferences(data, next, transfers, confirmedPcSteamId);
   await saveData(next);
   return next;
 };
@@ -435,6 +453,7 @@ const decodeVault = (raw: Buffer): { data: PersistedData; legacy: boolean } => {
         ...defaults,
         ...parsed.settings,
         steamInvisible: parsed.settings.steamInvisible === true,
+        unsubscribeWorkshopOnLogin: parsed.settings.unsubscribeWorkshopOnLogin === true,
         language: normalizeLanguage(parsed.settings.language) ?? defaults.language,
       },
       guards,
@@ -501,6 +520,7 @@ const readVault = async (): Promise<PersistedData> => {
       }, guard?.steamId ?? null);
     });
     data.pins = readPins(data.pins, data);
+    data.workshopExclusions = reconcileWorkshopExclusions(data.workshopExclusions, data);
   } catch (err) {
     throw new Error(
       m(
@@ -537,11 +557,18 @@ const loadData = async (): Promise<PersistedData> => {
   return loading;
 };
 
-export const toAccountView = (a: StoredSteamAccount, pins?: PersistedPins): SteamAccountView => {
+const accountPreferences = (key: AccountPinKey, pins?: PersistedPins, exclusions?: ReadonlySet<AccountPinKey>) => ({
+  ...pinView(pins, key),
+  ...(exclusions?.has(key) && { keepWorkshopSubscriptions: true }),
+});
+
+export const toAccountView = (
+  a: StoredSteamAccount, pins?: PersistedPins, exclusions?: ReadonlySet<AccountPinKey>,
+): SteamAccountView => {
   const guard = a.guard ?? null;
   const hasGuard = Boolean(guard?.sharedSecret ?? a.sharedSecret);
   return {
-    ...pinView(pins, resolvePinKey(a)),
+    ...accountPreferences(resolvePinKey(a), pins, exclusions),
     id: a.id,
     label: a.label,
     login: a.login,
@@ -613,7 +640,8 @@ export const toGuardEntryViewFromStandalone = (g: StoredStandaloneGuard, pins?: 
 
 export const listAccounts = async (): Promise<SteamAccountView[]> => {
   const data = await loadData();
-  return data.accounts.map((account) => toAccountView(account, data.pins));
+  const exclusions = new Set(data.workshopExclusions);
+  return data.accounts.map((account) => toAccountView(account, data.pins, exclusions));
 };
 
 export const listGuardEntries = async (): Promise<GuardEntryView[]> => {
@@ -626,9 +654,37 @@ export const listGuardEntries = async (): Promise<GuardEntryView[]> => {
 };
 
 export const getPcPinViews = async () => {
-  const { pins } = await loadData();
-  return (steamId: string) => pinView(pins, pcPinKey(steamId));
+  const { pins, workshopExclusions } = await loadData();
+  const exclusions = new Set(workshopExclusions);
+  return (steamId: string) => accountPreferences(pcPinKey(steamId), pins, exclusions);
 };
+
+export const setWorkshopPreference = withVaultWrite(async (
+  request: WorkshopPreferenceRequest,
+  isOnPc?: (steamId: string, steamPath: string | null, login: string) => Promise<boolean>,
+): Promise<WorkshopPreferenceResult> => {
+  const data = await loadData();
+  const stale: WorkshopPreferenceResult = {
+    ok: false,
+    error: m('Аккаунт изменился или больше недоступен. Обновите список.', 'The account changed or is no longer available. Refresh the list.'),
+  };
+  const key = request.expectedKey;
+  if (request.source === 'vault') {
+    const account = data.accounts.find((row) => row.id === request.id);
+    if (!account || normalizePinLogin(account.login) !== normalizePinLogin(request.expectedLogin) ||
+        resolvePinKey(account) !== key) return stale;
+  } else if (pcPinKey(request.id) !== key || !await isOnPc?.(request.id, data.settings.steamPath, request.expectedLogin)) {
+    return stale;
+  }
+
+  const keys = new Set(data.workshopExclusions);
+  if (keys.has(key) !== request.keep) {
+    if (request.keep) keys.add(key);
+    else keys.delete(key);
+    await saveData({ ...data, workshopExclusions: [...keys] });
+  }
+  return { ok: true, key, keep: request.keep };
+});
 
 export const setAccountPin = withVaultWrite(async (
   request: AccountPinRequest,
@@ -957,7 +1013,7 @@ export const upsertAccount = withVaultWrite(
       if (linkedGuard) transfers.push([linkedGuard, saved]);
       const next = await saveRecordChanges(data, { accounts: nextAccounts, guards: nextGuards }, transfers);
       return {
-        ok: true, account: toAccountView(saved, next.pins), linkedStandaloneGuard: Boolean(linkedGuard),
+        ok: true, account: toAccountView(saved, next.pins, new Set(next.workshopExclusions)), linkedStandaloneGuard: Boolean(linkedGuard),
         ...(preservedGuard ? { preservedOldGuardAsStandalone: true } : {}),
       };
     }
@@ -979,7 +1035,9 @@ export const upsertAccount = withVaultWrite(
       accounts: [created, ...data.accounts],
       guards: nextGuards,
     }, linkedGuard ? [[linkedGuard, created]] : []);
-    return { ok: true, account: toAccountView(created, next.pins), linkedStandaloneGuard: Boolean(linkedGuard) };
+    return {
+      ok: true, account: toAccountView(created, next.pins, new Set(next.workshopExclusions)), linkedStandaloneGuard: Boolean(linkedGuard),
+    };
   },
 );
 
@@ -1646,7 +1704,7 @@ export const saveMobileRefreshToken = withVaultWrite(
     const next = account
       ? { ...data, accounts: data.accounts.map((a) => a === account ? { ...a, guard: updated } : a) }
       : { ...data, guards: guards.map((g) => g === standalone ? { ...g, guard: updated } : g) };
-    next.pins = reconcilePins(data, next);
+    reconcileAccountPreferences(data, next);
     return saveData(next, opts?.canWrite ? { canWrite: opts.canWrite, previous: data } : undefined);
   },
 );
@@ -1752,7 +1810,7 @@ export const promoteStandaloneGuard = withVaultWrite(
       accounts: [created, ...data.accounts],
       guards: guards.filter((g) => g.id !== standaloneId),
     }, [[sg, created]]);
-    return { ok: true, account: toAccountView(created, next.pins) };
+    return { ok: true, account: toAccountView(created, next.pins, new Set(next.workshopExclusions)) };
   },
 );
 
@@ -1824,7 +1882,7 @@ export const saveAccountCheck = withVaultWrite(
     return {
       result: saved,
       vaultAccount: {
-        ...pinView(committed.pins, pinKey),
+        ...accountPreferences(pinKey, committed.pins, new Set(committed.workshopExclusions)),
         steamId: verified.steamId,
         pinKeyChanged: pinKey !== resolvePinKey(current),
       },
@@ -1872,9 +1930,9 @@ export const getSettings = async (): Promise<AppSettings> => {
   return data.settings;
 };
 
-export const getLoginSettings = withVaultWrite(async (): Promise<AppSettings> => {
+export const getLoginSettings = withVaultWrite(async () => {
   const data = await loadData();
-  return { ...data.settings };
+  return { ...data.settings, workshopExclusions: new Set(data.workshopExclusions) };
 });
 
 export const updateSettings = withVaultWrite(
@@ -1883,6 +1941,12 @@ export const updateSettings = withVaultWrite(
       throw new Error(m(
         'Настройка «Невидимка» должна иметь логическое значение',
         'The Invisible setting must be a boolean',
+      ));
+    }
+    if (Object.hasOwn(patch, 'unsubscribeWorkshopOnLogin') && typeof patch.unsubscribeWorkshopOnLogin !== 'boolean') {
+      throw new Error(m(
+        'Настройка отписки от Мастерской должна иметь логическое значение',
+        'The Workshop setting must be a boolean',
       ));
     }
     const data = await loadData();

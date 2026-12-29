@@ -336,6 +336,7 @@ export const withCmClient = async <T>(
   target: GuardTarget,
   run: (client: SteamUser, steamId: string) => Promise<T>,
   signal?: AbortSignal,
+  options?: { logonID: number },
 ): Promise<GuardSessionOutcome<T>> => {
   if (signal?.aborted) {
     return { ok: false, error: makeErr('STEAM_ERROR', m('Операция отменена', 'Canceled')) };
@@ -454,6 +455,7 @@ export const withCmClient = async <T>(
 
       if (cmToken && isCmClientRefreshToken(cmToken)) {
         client.logOn({
+          ...options,
           refreshToken: cmToken,
           machineName: 'SteamDock',
           autoRelogin: false,
@@ -464,6 +466,7 @@ export const withCmClient = async <T>(
           ? generateSteamGuardCode(secret, Date.now(), getCachedTimeOffsetSec())
           : undefined;
         client.logOn({
+          ...options,
           accountName: target.account.login,
           password: target.account.secret,
           ...(twoFactorCode ? { twoFactorCode } : {}),

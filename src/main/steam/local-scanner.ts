@@ -178,12 +178,10 @@ export const switchToPcSteamAccount = async (opts: {
   onProgress({ accountId: steamId, step: 'writing-vdf' });
   const localConfig = join(userConfigDir(layout, steamId32), 'localconfig.vdf');
   const loginUsers = join(layout.configDir, 'loginusers.vdf');
-  const result = await commitSteamLogin(install, login, [
+  return commitSteamLogin(install, login, [
     { path: localConfig, write: () => writeLocalConfigVdf(localConfig, steamId32, invisible) },
     { path: loginUsers, write: () => mergeLoginUsersVdf(loginUsers, login, steamId, layout.flavor) },
   ], signal, () => onProgress({ accountId: steamId, step: 'launching-steam' }));
-  if (result.ok) onProgress({ accountId: steamId, step: 'done' });
-  return result;
 };
 
 

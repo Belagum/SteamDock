@@ -23,7 +23,7 @@ const steamPath = await fs.mkdtemp(join(root, 'steam-'));
 const vaultPath = join(root, 'steamdock-vault.dat');
 await fs.writeFile(vaultPath, 'SDJ1' + JSON.stringify({
   version: 1,
-  settings: { language: 'en', steamPath, steamInvisible: 'true' },
+  settings: { language: 'en', steamPath, steamInvisible: 'true', unsubscribeWorkshopOnLogin: 'true' },
   accounts: [
     account('inconsistent-token', { authKind: 'token', secret: token, steamId: guardSteamId }),
     account('legacy-guard', {
@@ -50,8 +50,10 @@ await fs.writeFile(vaultPath, 'SDJ1' + JSON.stringify({
 }));
 await import('../src/main/index');
 
-test('a persisted non-boolean Invisible setting defaults to false', async () => {
-  assert.equal((await getSettings()).steamInvisible, false);
+test('non-boolean login settings never enable Invisible or Workshop cleanup', async () => {
+  const settings = await getSettings();
+  assert.equal(settings.steamInvisible, false);
+  assert.equal(settings.unsubscribeWorkshopOnLogin, false);
 });
 
 test('a persisted token account with a conflicting JWT subject cannot touch Steam', async () => {

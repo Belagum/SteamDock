@@ -24,6 +24,8 @@ Minimalist desktop Steam account switcher with refresh token (JWT) login, live S
   - Global communication mute, CS2 trade bans, Prime status, level, and invalid/expired tokens
   - Local PC accounts are checked the same way by reading their cached refresh token from `local.vdf`
 - **Invisible mode** — Steam signs in to Friends as Invisible during SteamDock-managed launches and account switches when enabled. When disabled, Steam keeps Friends signed out.
+- **Workshop unsubscribe on sign-in** — enable **Settings → Unsubscribe from all Workshop items on sign-in** to remove the selected account’s Workshop subscriptions across all games each time you sign in through SteamDock. This global setting is off by default. It applies to Tokens and On PC and requires a valid Steam client session for the selected account. Background checks never trigger it.
+- **Workshop exceptions** — with auto-unsubscribe enabled, right-click an account in Tokens or On PC. Choose **Sign in, keep subscriptions** for one sign-in or **Always keep subscriptions** to save an exception. A green shield marks protected accounts. The exception follows the SteamID across lists and applies to launches from Guard too. For a first password sign-in, SteamDock remembers the exception on the saved entry until it learns the SteamID. Choose **Remove Workshop exception** to resume normal cleanup on future sign-ins.
 - **Encrypted local storage** — vault (`steamdock-vault.dat`) is encrypted with Electron `safeStorage` (Windows DPAPI).
 - **English & Russian UI** — auto-detected from OS locale on first launch, switchable anytime in Settings.
 
@@ -45,12 +47,14 @@ Minimalist desktop Steam account switcher with refresh token (JWT) login, live S
 | `Ctrl+F` / `Ctrl+K` | Focus search |
 | `Ctrl+1` / `Ctrl+2` / `Ctrl+3` | Switch between **Tokens**, **On PC**, and **Guard** |
 | `↑` / `↓`, `Enter` | Select and sign into account (Tokens & On PC) |
+| `Shift+Enter` or `Shift+click` on Sign in | Keep Workshop subscriptions for this sign-in without changing saved preferences |
 | `Right-click` / `Shift+F10` | Account context menu, including Pin account and Unpin account |
 
 ## How it works
 
 - **Session injection:** closes Steam, updates `loginusers.vdf`, `config.vdf`, `localconfig.vdf`, sets `AutoLoginUser`, and writes the encrypted refresh token into `local.vdf` (`ConnectCache`) using Windows DPAPI (`CurrentUser` scope, account login as entropy) or Valve's AES-256 `SymmetricEncrypt` on Linux/macOS.
 - **CS2 checks:** connects over `steam-user` with the refresh token (without setting Online persona), queries CS2 GC protobuf messages and GCPD matchmaking data, and surfaces only active CS2 flags on account badges.
+- **Workshop subscriptions** — after Steam launches, SteamDock verifies the session’s SteamID, lists subscriptions across all pages, unsubscribes each item and checks the remaining count. The amber **Auto-unsubscribe** button opens Settings between sign-ins. During cleanup, it shows progress and lets you stop from any tab without closing Steam. Completed removals cannot be undone in SteamDock. Favorites, published items and followed creators are unaffected.
 
 ## Download
 
